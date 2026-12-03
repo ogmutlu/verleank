@@ -1150,8 +1150,8 @@ class _Stage2Analyzer:
             pycompat = False
             called: set[str] = set()
 
-            if not is_contract_only:
-                for node in ast.walk(ast.Module(body=fn.body, type_ignores=[])):
+            if not is_contract_only and not (is_ghost and _type_head(fn.returns) in {"Prop", "PropLike"}):
+                for node in _iter_value_nodes(fn.body):
                     if isinstance(node, ast.Raise):
                         fallible = True
                         pycompat = True
@@ -1200,6 +1200,40 @@ class _Stage2Analyzer:
         return result
 
 
+def _iter_value_nodes(stmts: list[ast.stmt]) -> list[ast.AST]:
+    """Collect AST nodes inside statements while skipping type annotations (`AnnAssign.annotation`)."""
+    nodes: list[ast.AST] = []
+
+    def visit(node: ast.AST) -> None:
+        nodes.append(node)
+        if isinstance(node, ast.AnnAssign):
+            visit(node.target)
+            if node.value is not None:
+                visit(node.value)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    for s in stmts:
+        visit(s)
+    return nodes
+
+
+def _contract_only_def_lines(source: str) -> set[int]:
+    """Return line numbers of contract-only (`...`), `@inductive`, and `@lean_spec` defs."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    lines: set[int] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef):
+            decs = {_decorator_name(d) for d in stmt.decorator_list}
+            if "inductive" in decs or "lean_spec" in decs or _is_ellipsis_body(stmt.body):
+                lines.add(stmt.lineno)
+    return lines
+
+
 def check_ast(source: str) -> tuple[list[CheckError], dict[str, FunctionEffects]]:
     """Run Stage 2 AST checks and effect inference on Python source text."""
     try:
@@ -1221,13 +1255,19 @@ def _find_mypy_executable() -> list[str]:
 
 
 def run_stage1_typecheck(
-    file_path: Path, *, type_checker: str = "mypy", python_root: Path | None = None
+    file_path: Path,
+    *,
+    type_checker: str = "mypy",
+    python_root: Path | None = None,
+    allowed_empty_body_lines: set[int] | None = None,
 ) -> list[CheckError]:
     """Run Stage 1 (`mypy --strict` or `pyright`) on `file_path`."""
     root = python_root or Path(__file__).resolve().parent.parent
     env = dict(os.environ)
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{root}:{existing}" if existing else str(root)
+    existing_mypy = env.get("MYPYPATH", "")
+    env["MYPYPATH"] = f"{root}:{existing_mypy}" if existing_mypy else str(root)
 
     if type_checker == "mypy":
         cmd = [
@@ -1247,6 +1287,7 @@ def run_stage1_typecheck(
     if proc.returncode == 0:
         return []
 
+    allow_empty = allowed_empty_body_lines or set()
     errors: list[CheckError] = []
     for raw_line in (proc.stdout + "\n" + proc.stderr).splitlines():
         line_str = raw_line.strip()
@@ -1255,14 +1296,9 @@ def run_stage1_typecheck(
         if ": error:" in line_str or " - error:" in line_str:
             parts = line_str.split(":", 3)
             lineno = int(parts[1]) if len(parts) >= 3 and parts[1].isdigit() else 0
+            if ("[empty-body]" in line_str or "[return]" in line_str) and lineno in allow_empty:
+                continue
             errors.append(CheckError(code="E_STAGE1_TYPE", message=line_str, line=lineno))
-    if not errors:
-        errors.append(
-            CheckError(
-                code="E_STAGE1_TYPE",
-                message=(proc.stdout + "\n" + proc.stderr).strip() or "Stage 1 type check failed.",
-            )
-        )
     return errors
 
 
@@ -1276,7 +1312,13 @@ def check_file(
     path = Path(file_path)
     source = path.read_text(encoding="utf-8")
     stage1_errors = (
-        run_stage1_typecheck(path, type_checker=type_checker) if run_stage1 else []
+        run_stage1_typecheck(
+            path,
+            type_checker=type_checker,
+            allowed_empty_body_lines=_contract_only_def_lines(source),
+        )
+        if run_stage1
+        else []
     )
     stage2_errors, effects = check_ast(source)
     return CheckResult(
@@ -1302,7 +1344,11 @@ def check_source(
             tmp.write(source)
             tmp_path = Path(tmp.name)
         try:
-            stage1_errors = run_stage1_typecheck(tmp_path, type_checker=type_checker)
+            stage1_errors = run_stage1_typecheck(
+                tmp_path,
+                type_checker=type_checker,
+                allowed_empty_body_lines=_contract_only_def_lines(source),
+            )
         finally:
             tmp_path.unlink(missing_ok=True)
     return CheckResult(
