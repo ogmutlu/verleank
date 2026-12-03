@@ -10,3 +10,6 @@ import Benchmarks.Sort.Proof
 import Benchmarks.PrefixSums.Spec
 import Benchmarks.PrefixSums.Impl
 import Benchmarks.PrefixSums.Proof
+import Benchmarks.PyDivIndexing.Spec
+import Benchmarks.PyDivIndexing.Impl
+import Benchmarks.PyDivIndexing.Proof

@@ -107,4 +107,17 @@ theorem pySlice_size_le {α : Type} (a : Array α) (start? stop? : Option Int) :
   simp [Array.size_extract]
   omega
 
+/-- Extract an `Except.ok` result and its postcondition from a non-throwing `Std.WP` triple. -/
+theorem except_ok_of_triple {α : Type} {prog : Except PyError α} {P : Prop} {Q : α → Prop}
+    (ht : ⦃ P ⦄ prog ⦃ Q ⦄) (hP : P) : ∃ r, prog = Except.ok r ∧ Q r := by
+  have h := ht.le_wp hP
+  cases hprog : prog with
+  | error e =>
+    rw [hprog] at h
+    have hf : (Lean.Order.bot : PyError → Prop) e := h
+    simp [Lean.Order.bot_apply, Lean.Order.bot_prop_eq] at hf
+  | ok r =>
+    rw [hprog] at h
+    exact ⟨r, rfl, h⟩
+
 end PyCompat

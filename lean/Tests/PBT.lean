@@ -9,6 +9,8 @@ import Benchmarks.Sort.Spec
 import Benchmarks.Sort.Impl
 import Benchmarks.PrefixSums.Spec
 import Benchmarks.PrefixSums.Impl
+import Benchmarks.PyDivIndexing.Spec
+import Benchmarks.PyDivIndexing.Impl
 
 open SpecCore SpecCore.PBT
 open PyCompat
@@ -16,6 +18,7 @@ open Benchmarks.ISqrt
 open Benchmarks.BinarySearch
 open Benchmarks.Sort
 open Benchmarks.PrefixSums
+open Benchmarks.PyDivIndexing
 
 def main : IO Unit := do
   runSuite [
@@ -80,5 +83,16 @@ def main : IO Unit := do
     checkPropIO "PrefixSums: prefixSumsImpl refines prefixSumsSpec"
       (∀ (xs : Array Int), prefixSumsImpl xs = prefixSumsSpec xs),
     checkPropIO "PrefixSums: maxWindowSumImpl refines maxWindowSumSpec"
-      (∀ (xs : Array Int) (k : Nat), maxWindowSumImpl xs k = maxWindowSumSpec xs k)
+      (∀ (xs : Array Int) (k : Nat), maxWindowSumImpl xs k = maxWindowSumSpec xs k),
+
+    -- Benchmark 5: PyDivIndexing (PyCompat + UInt64 conditional refinement)
+    checkPropIO "PyDivIndexing: fastTransformImpl refines pyTransformSpec on valid inputs"
+      (∀ (xs : Array Nat) (d : Nat),
+        let ixs : Array Int := (xs.push 1).map (fun (n : Nat) => (n : Int))
+        let id : Int := ((d + 1 : Nat) : Int)
+        Except.ok (fastTransformImpl ixs id) = pyTransformSpec ixs id),
+    checkPropIO "PyDivIndexing: empty array raises IndexError"
+      (∀ (d : Int), pyTransformSpec #[] d = Except.error .indexError),
+    checkPropIO "PyDivIndexing: zero divisor raises ZeroDivisionError"
+      (∀ (xs : Array Int), 0 < xs.size → pyTransformSpec xs 0 = Except.error .zeroDivisionError)
   ]
