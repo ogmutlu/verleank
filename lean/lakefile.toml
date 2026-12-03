@@ -1,0 +1,22 @@
+name = "antigravity"
+version = "0.1.0"
+defaultTargets = ["SpecCore", "PyCompat", "Benchmarks"]
+testDriver = "pbt_tests"
+
+[[require]]
+name = "plausible"
+git = "https://github.com/leanprover-community/plausible"
+rev = "v4.36.0"
+
+[[lean_lib]]
+name = "SpecCore"
+
+[[lean_lib]]
+name = "PyCompat"
+
+[[lean_lib]]
+name = "Benchmarks"
+
+[[lean_exe]]
+name = "pbt_tests"
+root = "Tests.PBT"

@@ -1,0 +1,84 @@
+# AGENTS.md — Antigravity Engineering & Verification Contract
+
+Read `PLAN.md`, `STATUS.md`, and `DECISIONS.md` before modifying any file. Every agent working in this repository owns code quality, proof soundness, and clean handoff state.
+
+---
+
+## 1. Environment, MCP Workflow & Canonical Commands
+
+* **Lean toolchain (pinned, do not change):** `leanprover/lean4:v4.36.0` (commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Lake `5.0.0-src+611c117`)
+* **`Plausible` dependency (pinned):** `leanprover-community/plausible` @ tag `v4.36.0` (rev `054b228ce0ac61d767c6e71ba73a24728f191b72`)
+* **Verified Lean options & imports:**
+  * `import Std.WP` + `open Std.WP` (Hoare triples `⦃ P ⦄ prog ⦃ Q ⦄` / `⦃ P ⦄ prog ⦃ Q; E ⦄`)
+  * `set_option experimental.vcgen true` (silences `vcgen` experimental warning; use `vcgen [...] with finish` or `vcgen with (try finish)`)
+  * `set_option experimental.intrinsic true` (enables `given`/`requires`/`ensures`/`throws (e : ε) => ...` on monadic `def`s such as `Id α` / `Except ε α`, `while ... invariant exit => ... decreasing ... do`, `for ... invariant pref suff => ... do`, `assert P`, and optional `where finally | spec => ...`)
+* **Inner proving loop (primary):** Use `lean-lsp-mcp` tools directly instead of running slow CLI rebuilds on every edit:
+  * `lean_goal`, `lean_diagnostic_messages`, `lean_multi_attempt`, `lean_code_actions`, `lean_local_search` for tactic development and lemma discovery.
+  * `lean_verify` to audit each completed theorem's axioms and scan for source-level soundness escapes (`unsafe`, `@[implemented_by]`, `set_option debug.*`).
+  * `lean_build` only when dependency modules change and need recompilation / LSP refresh.
+  * `lean_run_code` for quick standalone smoke tests.
+* **Outer acceptance gate (before committing / handoff):** `./scripts/verify_lean.sh` (13-line executable script):
+  1. Static check verifying no file under `lean/SpecCore/` or `lean/SpecCore.lean` imports `PyCompat`.
+  2. `cd lean && lake build`
+  3. `cd lean && lake check` (uses `bwrap` `0.12.0` to independently export & replay default targets through Lean's kernel, rejecting any non-standard axioms)
+  4. `cd lean && lake test` (executes the `pbt_tests` `testDriver` running `Plausible` PBT checks)
+  * *Spec-vs-impl comparator (optional per-benchmark audit):* `cd lean && lake comparator --config=<file>` (available locally with `bwrap 0.12.0`)
+* **Python checks & PBT (Phase 2+):** `[TBD — e.g., pytest python/tests]`
+
+### Lean 4.36.0 Toolchain Notes
+* **Do not switch toolchains with `elan`.** Pin `lean/lean-toolchain` to `leanprover/lean4:v4.36.0` and use the system-installed Lean 4.36.0.
+* **`Plausible` dependency:** Pin `leanprover-community/plausible` in `lean/lakefile.toml` to a `v4.36.0`-compatible tag/revision and verify it builds in the initial smoke test. Keep `Plausible` properties to at most 4–5 top-level quantified variables (or bundle inputs into a `structure`/tuple) to avoid the Lean 4.36 LCNF specialization regression (#16723).
+* **`Decidable` instances:** `Decidable` is a `Bool`-backed structure in Lean 4.35+; write instances using `inferInstanceAs` or `decidable_of_iff` rather than assuming the legacy inductive definition.
+* **Experimental option stability:** Only enable `experimental.vcgen` / `experimental.intrinsic` where needed, and log any 4.36.0 syntax quirks in `DECISIONS.md`.
+
+Never mark a task complete without running `lean_verify` on new theorems and observing exit code `0` from `./scripts/verify_lean.sh`.
+
+---
+
+## 2. Hard Architecture & Module Boundary Rules
+
+1. **Strict `SpecCore` / `PyCompat` split:**
+   * `SpecCore` must be 100% idiomatic Lean 4 with **zero** Pythonisms (`PyError`, floored division helpers, negative-index quirks).
+   * `SpecCore` must **never** import `PyCompat`. Enforce this automatically in `scripts/verify_lean.sh`.
+   * Standalone Lean benchmarks must build and verify importing only `SpecCore`.
+2. **Keep `SpecCore` ultra-thin:**
+   * Use native Lean 4.36 `do`-notation, `vcgen`, `requires`/`ensures`, `grind`, and `Plausible`.
+   * Do **not** invent a custom imperative control-flow DSL or heap model inside Lean.
+3. **Read-only specification trust boundary:**
+   * Separate every benchmark or synthesis task into dedicated `Spec.lean`, `Impl.lean`, and `Proof.lean` files.
+   * During implementation, optimization, and proof work, treat `Spec.lean` as **strictly read-only**. Never weaken a precondition, postcondition, or reference spec to make a proof pass.
+4. **Python front-end discipline (Phase 2+):**
+   * Wrap `pyright` or `mypy --strict` as Stage 1; never fork a type checker.
+   * Keep Stage 2 (`checker.py`) small, conservative, and strict: ban `Any`, `cast`, `eval`/`exec`, mutable globals, `int`/`bool` conflation, and aliased mutable containers (`list`/`dict`).
+   * Python `//` and `%` must map to floored division (`Int.fdiv` / `Int.fmod`) via `PyCompat`, never truncating division.
+
+---
+
+## 3. Lean 4 Verification Standards & Proof Anti-Patterns
+
+### Required for Every Proof
+* **Allowed axioms ONLY:** `propext`, `Classical.choice`, `Quot.sound`.
+* Every benchmark theorem must pass `lean_verify` (during development) and `lake check` (via `./scripts/verify_lean.sh`, plus `lake comparator` where available).
+* Every finite `SpecCore` predicate must ship with:
+  1. A `Decidable` instance (so `Plausible` PBT works automatically), and
+  2. `@[grind]` / `@[simp]` / `@[spec]` lemmas validated against real benchmark proofs—do not add speculative, unused lemmas.
+* Run `Plausible` PBT checks on decidable specs and executable refinements before investing in long proofs.
+
+### Strictly Banned Anti-Patterns
+* **No `sorry`, `admit`, or custom `axiom`s** anywhere in committed code.
+* **No `native_decide`, `Lean.ofReduceBool`, `Lean.trustCompiler`, `@[implemented_by]`, `unsafe`, or `set_option debug.*` smuggling** in theorems.
+* **No weakening `Spec.lean`** or sneaking extra preconditions into `Impl.lean` to dodge proof obligations.
+* **No 200-line brittle tactic scripts** working around an awkward `SpecCore` definition. If a lemma fights `vcgen` or `grind`, simplify the `SpecCore` abstraction and log the reason in `DECISIONS.md`.
+* **No silent performance regressions in `Impl.lean`:** Prefer single-owner `Array` updates (refcount = 1), `UInt64`/`USize` where appropriate, and tail recursion.
+
+---
+
+## 4. Multi-Agent Handoff Protocol
+
+* **Check state first:** Read `STATUS.md` and `DECISIONS.md` before writing code so you do not duplicate work or undo an intentional design choice.
+* **Log decisions:** Whenever you deviate from `PLAN.md`, work around a Lean 4.36.0 quirk, or change a `SpecCore` / `PyCompat` API, append a concise ADR to `DECISIONS.md` (Context, Decision, Consequence).
+* **Atomic commits:** Commit logical milestones with clear messages (e.g., `feat(SpecCore): add Order predicates with Decidable and grind lemmas`). Leave zero untracked scratch files, debug `#eval` noise, or dead code.
+* **Before stopping:**
+  1. Run `lean_verify` on every benchmark theorem and run `./scripts/verify_lean.sh` (and Python tests once Phase 2 exists) to confirm 100% pass.
+  2. Update `STATUS.md` with completed items, exact verification outputs, known issues, and the concrete starting task for the next agent.
+  3. Update Section 1 of `AGENTS.md` if any verified option or command changed.
