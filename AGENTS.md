@@ -24,8 +24,9 @@ Read `PLAN.md`, `STATUS.md`, and `DECISIONS.md` before modifying any file. Every
   4. `cd lean && lake test` (executes the `pbt_tests` `testDriver` running `Plausible` PBT checks)
   * *Spec-vs-impl comparator (optional per-benchmark audit):* `cd lean && lake comparator --config=<file>` (available locally with `bwrap 0.12.0`)
 * **Python checks, PBT & round-trip generation (Phase 2+):**
-  * Virtualenv: `python/.venv` (Python 3.13+, `mypy`, `hypothesis`, `pytest`).
-  * Static type check: `python/.venv/bin/mypy --config-file python/pyproject.toml --follow-imports=silent python/pyspec python/scripts python/tests`
+  * Virtualenv: `python/.venv` (Python 3.13+, `ty 1.1.0`, `hypothesis`, `pytest`, optional `mypy`).
+  * Static type check (primary, Stage 1 default): `python/.venv/bin/ty check --project python --error-on-warning python/pyspec python/scripts python/tests`
+  * Optional secondary type check: `python/.venv/bin/mypy --config-file python/pyproject.toml --follow-imports=silent python/pyspec python/scripts python/tests`
   * Unit, checker, PBT & round-trip suite: `python/.venv/bin/pytest -v python/tests` (includes CPython-vs-Lean `#eval` differential tests in `python/tests/test_differential.py` whenever `lake` is on `PATH`)
   * Regenerate Lean specs from Python benchmarks: `python/.venv/bin/python python/scripts/generate_specs.py`
 
@@ -52,7 +53,7 @@ Never mark a task complete without running `lean_verify` on new theorems and obs
    * Separate every benchmark or synthesis task into dedicated `Spec.lean`, `Impl.lean`, and `Proof.lean` files.
    * During implementation, optimization, and proof work, treat `Spec.lean` as **strictly read-only**. Never weaken a precondition, postcondition, or reference spec to make a proof pass.
 4. **Python front-end discipline (Phase 2+):**
-   * Wrap `pyright` or `mypy --strict` as Stage 1; never fork a type checker.
+   * Wrap `ty` (default, with `mypy --strict` / `pyright` also supported) as Stage 1; never fork a type checker.
    * Keep Stage 2 (`checker.py`) small, conservative, and strict: ban `Any`, `cast`, `eval`/`exec`, mutable globals, `int`/`bool` conflation, and aliased mutable containers (`list`/`dict`).
    * Python `//` and `%` must map to floored division (`Int.fdiv` / `Int.fmod`) via `PyCompat`, never truncating division.
 

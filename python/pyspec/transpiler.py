@@ -112,7 +112,7 @@ def _transpile_type(ann: ast.expr | None) -> str:
 
 
 def _format_doc_comment(doc: str | None) -> list[str]:
-    if not doc:
+    if doc is None or doc == "":
         return []
     cleaned = doc.strip()
     if "\n" not in cleaned:
@@ -228,7 +228,7 @@ class _LeanEmitter:
             header.append("import PyCompat")
 
         mod_doc = ast.get_docstring(self.tree)
-        if mod_doc:
+        if mod_doc is not None and mod_doc != "":
             header.append("")
             header.append("/-!")
             header.append(mod_doc.strip())
@@ -238,7 +238,7 @@ class _LeanEmitter:
             header.append("")
             header.append("set_option experimental.intrinsic true")
 
-        if self.options.namespace:
+        if self.options.namespace is not None and self.options.namespace != "":
             header.append("")
             header.append(f"namespace {self.options.namespace}")
 
@@ -249,7 +249,7 @@ class _LeanEmitter:
         header.append("open " + " ".join(opens))
 
         out_parts = ["\n".join(header)] + [b for b in body_blocks if b.strip()]
-        if self.options.namespace:
+        if self.options.namespace is not None and self.options.namespace != "":
             out_parts.append(f"end {self.options.namespace}")
         return "\n\n".join(out_parts) + "\n"
 

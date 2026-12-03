@@ -52,6 +52,11 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
   3. Emit `Int.toNat (<expr>)` everywhere in `py2lean`, lower `for i in range(lo, hi)` to total `for _i_off in [0:Int.toNat ((hi) - (lo))] do let i : Int := (lo) + (_i_off : Int)`, prefix unused `_pre`/`_post` parameters with `_`, and emit `import PyCompat` strictly when Python ops/errors are referenced.
 * **Consequence:** All 6 Phase 1 benchmarks round-trip deterministically from `python/benchmarks/*.py` to warning-free `lean/GeneratedSpecs/*.lean` (only `PyDivIndexing` imports `PyCompat`), pass Hypothesis PBT and CPython-vs-Lean differential fuzzing, and re-prove against the Phase 1 Lean implementations in `lean/Benchmarks/PyRoundtrip.lean` under standard axioms only.
 
+## ADR-008: Adopt Astral `ty` (`>=1.0.0`) as Stage 1 Default Type Checker
+* **Context:** Cold-starting `mypy --strict` per file/snippet adds ~0.5–1s latency to `check_source` / `transpile_file` and will slow down Phase 3's iterative synthesis loop, while `pyright` requires a Node.js runtime. Astral's Rust-native `ty` (`1.1.0`) ships as a standalone wheel with millisecond startup, concise structured rule codes, and opt-in soundness rules (`missing-type-argument`, `unsound-assignment`, `unsound-return`, `blanket-ignore-comment`, `possibly-unresolved-reference`, `possibly-missing-attribute`, `truthiness-test-of-none-union`), while Stage 2 already enforces explicit parameter/return annotations and bans `Any`/`cast`.
+* **Decision:** Make `ty` the Stage 1 default in `python/pyspec/checker.py` (retaining `type_checker="mypy"` and `"pyright"` as selectable backends), enable all soundness rules above plus `--error-on-warning` and `-c analysis.respect-type-ignore-comments=false` (preventing `# type: ignore` and `# ty: ignore` smuggling), and filter only `invalid-implicit-return-in-function-with-stub-body` / `invalid-implicit-return` on AST-verified contract-only/`@inductive`/`@lean_spec` lines.
+* **Consequence:** Stage 1 checking is ~20× faster with zero Node.js dependency, tighter ignore-comment lockdown, and full compatibility with both `ty` and `mypy --strict` across the codebase (`59/59` Python tests passing).
+
 ---
 
 <!-- Template for new entries:

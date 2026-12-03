@@ -1,4 +1,4 @@
-"""Stage 1 (`mypy --strict`) and Stage 2 (AST soundness, aliasing, positivity) checker tests."""
+"""Stage 1 (`ty` default + `mypy` optional) and Stage 2 (AST soundness, aliasing, positivity) checker tests."""
 
 from __future__ import annotations
 
@@ -87,17 +87,17 @@ def reachable(g: Graph, u: int, v: int) -> Prop:
     assert res.effects["has_edge"].is_ghost
 
 
-# --- Stage 1 type-checking rejections ---
+# --- Stage 1 (`ty`) type-checking & soundness rejections ---
 
 
-def test_stage1_rejects_untyped_function() -> None:
+def test_rejects_untyped_function() -> None:
     src = """
 def untyped(x):
     return x + 1
 """
     res = check_source(src, run_stage1=True)
     assert not res.ok
-    assert any(e.code == "E_STAGE1_TYPE" for e in res.stage1_errors)
+    assert any(e.code == "E_TYPE" for e in res.stage2_errors)
 
 
 def test_stage1_rejects_type_mismatch() -> None:
@@ -106,6 +106,54 @@ def bad_ret(x: int) -> str:
     return x + 1
 """
     res = check_source(src, run_stage1=True)
+    assert not res.ok
+    assert any(e.code == "E_STAGE1_TYPE" for e in res.stage1_errors)
+
+
+def test_stage1_ty_rejects_missing_type_argument() -> None:
+    src = """
+def raw_list(xs: list) -> int:
+    return len(xs)
+"""
+    res = check_source(src, run_stage1=True)
+    assert not res.ok
+    assert any(e.code == "E_STAGE1_TYPE" for e in res.stage1_errors)
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "# type: ignore",
+        "# ty: ignore",
+    ],
+)
+def test_stage1_ty_rejects_ignore_comment_smuggling(comment: str) -> None:
+    src = f"""
+def bad_ret(x: int) -> str:
+    return x  {comment}
+"""
+    res = check_source(src, run_stage1=True)
+    assert not res.ok
+    assert any(e.code == "E_STAGE1_TYPE" for e in res.stage1_errors)
+
+
+def test_stage1_ty_rejects_missing_return_in_real_function() -> None:
+    src = """
+def forgot_return(x: int) -> int:
+    if x > 0:
+        return x
+"""
+    res = check_source(src, run_stage1=True)
+    assert not res.ok
+    assert any(e.code == "E_STAGE1_TYPE" for e in res.stage1_errors)
+
+
+def test_stage1_mypy_fallback_supported() -> None:
+    src = """
+def bad_ret(x: int) -> str:
+    return x + 1
+"""
+    res = check_source(src, run_stage1=True, type_checker="mypy")
     assert not res.ok
     assert any(e.code == "E_STAGE1_TYPE" for e in res.stage1_errors)
 

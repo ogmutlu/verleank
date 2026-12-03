@@ -3,11 +3,12 @@
 * **Active Phase:** Phase 2 **COMPLETE** — Ready for Phase 3 (AI Optimization & Proof Loop in `agent/`)
 * **Pinned Toolchain:** `leanprover/lean4:v4.36.0` (commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Lake `5.0.0-src+611c117`)
 * **Pinned `Plausible`:** `leanprover-community/plausible` @ `v4.36.0` (`054b228ce0ac61d767c6e71ba73a24728f191b72`)
-* **Python Environment:** `python/.venv` (Python 3.13.5, `mypy 2.4.1`, `hypothesis 6.170.27`, `pytest 9.2.0`)
+* **Python Environment:** `python/.venv` (Python 3.13.5, `ty 1.1.0`, `hypothesis 6.170.27`, `pytest 9.2.0`, optional `mypy 2.4.1`)
 * **Last Verification Gate Runs:**
   * `./scripts/verify_lean.sh` — **PASS** (exit code `0`, 81 jobs, kernel accepted with `{Classical.choice, propext, Quot.sound}`, 25/25 `Plausible` PBT passed)
+  * `python/.venv/bin/ty check --project python --error-on-warning python/pyspec python/scripts python/tests` — **PASS** (`All checks passed!`)
   * `python/.venv/bin/mypy --config-file python/pyproject.toml --follow-imports=silent python/pyspec python/scripts python/tests` — **PASS** (`Success: no issues found in 12 source files`)
-  * `python/.venv/bin/pytest -v python/tests` — **PASS** (`54 passed, 0 failed, 0 skipped`: 50 unit/checker/PBT/round-trip + 4 CPython-vs-Lean `#eval` differential tests)
+  * `python/.venv/bin/pytest -v python/tests` — **PASS** (`59 passed, 0 failed, 0 skipped`: 55 unit/checker/PBT/round-trip + 4 CPython-vs-Lean `#eval` differential tests)
 
 ---
 
@@ -50,16 +51,16 @@
 ## Phase 2 Checklist (COMPLETE)
 
 ### Strict Python Front End (`python/pyspec/`)
-- [x] `python/pyproject.toml` + `python/pyspec/py.typed` (PEP 561) + `python/.venv` (`mypy`, `hypothesis`, `pytest`)
+- [x] `python/pyproject.toml` + `python/pyspec/py.typed` (PEP 561) + `python/.venv` (`ty`, `hypothesis`, `pytest`, optional `mypy`)
 - [x] `python/pyspec/logic.py` (`Prop`, `PropLike`, 1–5 arg overloaded typed `forall`/`exists`, `implies`, `iff`, `Multiset`, `MathSet`, `Seq`)
 - [x] `python/pyspec/predicates.py` (1-to-1 executable Python mirror of all `SpecCore` predicates and aggregates)
 - [x] `python/pyspec/decorators.py` (`@requires`, `@ensures`, `@spec`, `@inductive`, `@rule`, `@lean_spec`, `@strategy`, `invariant`, `variant`; `@inductive`/`-> Prop` `@lean_spec` return `Prop` sentinels at runtime for PBT)
-- [x] `python/pyspec/checker.py` (Stage 1: `mypy --strict`; Stage 2: conservative AST checker for single-ownership/no-aliasing on mutable `list`/`dict`, soundness lockdown banning `Any`/`cast`/`eval`/`exec`/mutable globals/non-frozen classes, `int`/`bool` conflation ban, strict positivity of `@inductive`, and `Except PyError` effect inference)
+- [x] `python/pyspec/checker.py` (Stage 1: `ty` default with strict soundness rules & ignore-comment lockdown, plus optional `mypy`/`pyright`; Stage 2: conservative AST checker for single-ownership/no-aliasing on mutable `list`/`dict`, soundness lockdown banning `Any`/`cast`/`eval`/`exec`/mutable globals/non-frozen classes, `int`/`bool` conflation ban, strict positivity of `@inductive`, and `Except PyError` effect inference)
 - [x] `python/pyspec/pbt.py` (Hypothesis PBT runner with auto-derived strategies, `@strategy` overrides, original-input preservation, explicit skipped-`Prop` reporting, and `check_differential`)
 - [x] `python/pyspec/transpiler.py` (deterministic `py2lean` emitting `SpecCore` + optional `PyCompat`, total `for` loops, `Int.toNat`, `@inductive`, `@lean_spec`, `@dataclass(frozen=True)`, docstrings, zero unused-variable warnings)
 
 ### Test Suites & 6-Benchmark Round-Trip
-- [x] `python/tests/test_checker.py` (32 tests covering valid subset, Stage 1 rejections, aliasing/move violations, soundness lockdown, `int`/`bool` conflation, strict positivity, effect propagation)
+- [x] `python/tests/test_checker.py` (37 tests covering valid subset, Stage 1 `ty` soundness & ignore-comment rejections + `mypy` fallback, aliasing/move violations, soundness lockdown, `int`/`bool` conflation, strict positivity, effect propagation)
 - [x] `python/tests/test_pbt.py` (6 tests covering passing/failing specs, skipped-`Prop` reporting, mutation safety, differential fuzzing, predicates/containers)
 - [x] `python/tests/test_differential.py` (4 batched Hypothesis differential suites comparing CPython vs. Lean 4.36.0 `lake env lean` `#eval`: 111 `pyDiv`/`pyMod` cases, 171 `pyGet`/`pySet`/`pySlice` cases, 60×11 `pyspec.predicates` vs. `SpecCore` cases, 79 end-to-end `py2lean`-transpiled `transform_tail` cases)
 - [x] `python/benchmarks/{isqrt,binary_search,sort,prefix_sums,py_div_indexing,graph_reachability}.py` + `python/scripts/generate_specs.py` -> `lean/GeneratedSpecs/{ISqrt,BinarySearch,Sort,PrefixSums,PyDivIndexing,GraphReachability}.lean` (added to `lean/lakefile.toml` `defaultTargets`)
@@ -99,14 +100,17 @@ PBT Summary: 25 passed, 0 failed.
 
 ### Python Static & Test Suite Outputs
 ```text
+$ python/.venv/bin/ty check --project python --error-on-warning python/pyspec python/scripts python/tests
+All checks passed!
+
 $ python/.venv/bin/mypy --config-file python/pyproject.toml --follow-imports=silent python/pyspec python/scripts python/tests
 Success: no issues found in 12 source files
 
 $ python/.venv/bin/pytest -v python/tests/test_checker.py python/tests/test_pbt.py python/tests/test_roundtrip.py
-50 passed in 7.59s
+55 passed in 4.25s
 
 $ python/.venv/bin/pytest -v python/tests/test_differential.py
-4 passed in 10.26s
+4 passed in 10.40s
 ```
 
 ---

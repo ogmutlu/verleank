@@ -97,7 +97,7 @@ def inductive(fn: Callable[P, Prop]) -> Callable[P, Prop]:
     @functools.wraps(fn)
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> Prop:
         _ = (args, kwargs)
-        return Prop(fn.__name__)
+        return Prop(str(getattr(fn, "__name__", "inductive")))
 
     setattr(wrapper, "__pyspec__", existing)
     return wrapper

@@ -1,7 +1,8 @@
 """Two-stage static checker for the strict `pyspec` Python subset.
 
-Stage 1 wraps `mypy --strict` (or `pyright` if requested) to resolve types and reject
-untyped or ill-typed Python.
+Stage 1 wraps Astral's `ty` (default, with `mypy` and `pyright` also supported) to resolve
+types, check overloads/generics, and enforce soundness rules (`missing-type-argument`,
+`unsound-assignment`, `unsound-return`, `blanket-ignore-comment`, etc.).
 
 Stage 2 is a small, conservative, auditable AST checker enforcing:
 1. Allowed type subset (`int`, `bool`, `str`, `list[T]`, `dict[K, V]`, `tuple[...]`,
@@ -20,6 +21,8 @@ from __future__ import annotations
 
 import ast
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1247,6 +1250,36 @@ def check_ast(source: str) -> tuple[list[CheckError], dict[str, FunctionEffects]
     return analyzer.run()
 
 
+TY_STRICT_RULES: tuple[str, ...] = (
+    "missing-type-argument",
+    "unsound-assignment",
+    "unsound-return",
+    "possibly-unresolved-reference",
+    "possibly-missing-attribute",
+    "blanket-ignore-comment",
+    "truthiness-test-of-none-union",
+)
+
+_TY_ALLOWED_STUB_RULES: frozenset[str] = frozenset(
+    {
+        "invalid-implicit-return-in-function-with-stub-body",
+        "invalid-implicit-return",
+    }
+)
+
+_TY_CONCISE_RE = re.compile(r"^.+?:(\d+):(\d+):\s+(error|warning)\[([^\]]+)\]\s*(.*)$")
+
+
+def _find_ty_executable() -> list[str]:
+    venv_ty = Path(sys.executable).parent / "ty"
+    if venv_ty.exists():
+        return [str(venv_ty)]
+    found = shutil.which("ty")
+    if found is not None:
+        return [found]
+    return [sys.executable, "-m", "ty"]
+
+
 def _find_mypy_executable() -> list[str]:
     venv_mypy = Path(sys.executable).parent / "mypy"
     if venv_mypy.exists():
@@ -1257,11 +1290,11 @@ def _find_mypy_executable() -> list[str]:
 def run_stage1_typecheck(
     file_path: Path,
     *,
-    type_checker: str = "mypy",
+    type_checker: str = "ty",
     python_root: Path | None = None,
     allowed_empty_body_lines: set[int] | None = None,
 ) -> list[CheckError]:
-    """Run Stage 1 (`mypy --strict` or `pyright`) on `file_path`."""
+    """Run Stage 1 (`ty` by default; `mypy` and `pyright` also supported) on `file_path`."""
     root = python_root or Path(__file__).resolve().parent.parent
     env = dict(os.environ)
     existing = env.get("PYTHONPATH", "")
@@ -1269,7 +1302,29 @@ def run_stage1_typecheck(
     existing_mypy = env.get("MYPYPATH", "")
     env["MYPYPATH"] = f"{root}:{existing_mypy}" if existing_mypy else str(root)
 
-    if type_checker == "mypy":
+    if type_checker == "ty":
+        cmd = [
+            *_find_ty_executable(),
+            "check",
+            "--project",
+            str(root),
+            "--python",
+            sys.executable,
+            "--extra-search-path",
+            str(root),
+            "--output-format",
+            "concise",
+            "--color",
+            "never",
+            "--no-progress",
+            "--error-on-warning",
+            "-c",
+            "analysis.respect-type-ignore-comments=false",
+        ]
+        for rule in TY_STRICT_RULES:
+            cmd.extend(["--error", rule])
+        cmd.append(str(file_path))
+    elif type_checker == "mypy":
         cmd = [
             *_find_mypy_executable(),
             "--strict",
@@ -1289,16 +1344,42 @@ def run_stage1_typecheck(
 
     allow_empty = allowed_empty_body_lines or set()
     errors: list[CheckError] = []
-    for raw_line in (proc.stdout + "\n" + proc.stderr).splitlines():
+    combined = proc.stdout + "\n" + proc.stderr
+    matched_any_diag = False
+
+    if type_checker == "ty":
+        for raw_line in combined.splitlines():
+            line_str = raw_line.strip()
+            if not line_str:
+                continue
+            m = _TY_CONCISE_RE.match(line_str)
+            if m is not None:
+                matched_any_diag = True
+                lineno = int(m.group(1))
+                col = int(m.group(2))
+                rule = m.group(4)
+                if rule in _TY_ALLOWED_STUB_RULES and lineno in allow_empty:
+                    continue
+                errors.append(
+                    CheckError(code="E_STAGE1_TYPE", message=line_str, line=lineno, col=col)
+                )
+        if not matched_any_diag and combined.strip():
+            errors.append(CheckError(code="E_STAGE1_TYPE", message=combined.strip()))
+        return errors
+
+    for raw_line in combined.splitlines():
         line_str = raw_line.strip()
         if not line_str:
             continue
         if ": error:" in line_str or " - error:" in line_str:
+            matched_any_diag = True
             parts = line_str.split(":", 3)
             lineno = int(parts[1]) if len(parts) >= 3 and parts[1].isdigit() else 0
             if ("[empty-body]" in line_str or "[return]" in line_str) and lineno in allow_empty:
                 continue
             errors.append(CheckError(code="E_STAGE1_TYPE", message=line_str, line=lineno))
+    if not matched_any_diag and combined.strip():
+        errors.append(CheckError(code="E_STAGE1_TYPE", message=combined.strip()))
     return errors
 
 
@@ -1306,7 +1387,7 @@ def check_file(
     file_path: str | Path,
     *,
     run_stage1: bool = True,
-    type_checker: str = "mypy",
+    type_checker: str = "ty",
 ) -> CheckResult:
     """Run the full two-stage checker (Stage 1 + Stage 2) on a Python file."""
     path = Path(file_path)
@@ -1332,7 +1413,7 @@ def check_source(
     source: str,
     *,
     run_stage1: bool = True,
-    type_checker: str = "mypy",
+    type_checker: str = "ty",
 ) -> CheckResult:
     """Run the full two-stage checker on an in-memory Python source string."""
     stage2_errors, effects = check_ast(source)

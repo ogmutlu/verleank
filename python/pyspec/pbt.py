@@ -85,6 +85,10 @@ def strategy_for_type(tp: object, *, int_min: int = -40, int_max: int = 40) -> S
     raise TypeError(f"Cannot automatically synthesize Hypothesis strategy for type {tp!r}.")
 
 
+def _fn_name(fn: Callable[..., Any]) -> str:
+    return str(getattr(fn, "__name__", "<callable>"))
+
+
 def _clause_label(clause: ContractClause, idx: int) -> str:
     return clause.label or f"{clause.kind}[{idx}]"
 
@@ -107,7 +111,7 @@ def check_function(
     param_names = list(sig.parameters.keys())
     param_strategies: dict[str, SearchStrategy[Any]] = {}
     for pname in param_names:
-        if strategies and pname in strategies:
+        if strategies is not None and pname in strategies:
             param_strategies[pname] = strategies[pname]
         elif pname in meta.strategies:
             strat = meta.strategies[pname]
@@ -116,7 +120,9 @@ def check_function(
             param_strategies[pname] = strat
         else:
             if pname not in hints:
-                raise TypeError(f"Parameter '{pname}' of '{fn.__name__}' lacks a type annotation.")
+                raise TypeError(
+                    f"Parameter '{pname}' of '{_fn_name(fn)}' lacks a type annotation."
+                )
             param_strategies[pname] = strategy_for_type(hints[pname])
 
     executed_req_indices: set[int] = set()
@@ -171,7 +177,7 @@ def check_function(
     try:
         _prop()
         return PBTReport(
-            function_name=fn.__name__,
+            function_name=_fn_name(fn),
             passed=True,
             examples_tested=examples_tested,
             executed_requires=len(executed_req_indices),
@@ -181,7 +187,7 @@ def check_function(
         )
     except Exception as exc:  # noqa: BLE001
         return PBTReport(
-            function_name=fn.__name__,
+            function_name=_fn_name(fn),
             passed=False,
             examples_tested=examples_tested,
             executed_requires=len(executed_req_indices),
@@ -249,13 +255,13 @@ def check_differential(
     try:
         _prop()
         return PBTReport(
-            function_name=f"{fn_reference.__name__} vs {fn_candidate.__name__}",
+            function_name=f"{_fn_name(fn_reference)} vs {_fn_name(fn_candidate)}",
             passed=True,
             examples_tested=examples_tested,
         )
     except Exception as exc:  # noqa: BLE001
         return PBTReport(
-            function_name=f"{fn_reference.__name__} vs {fn_candidate.__name__}",
+            function_name=f"{_fn_name(fn_reference)} vs {_fn_name(fn_candidate)}",
             passed=False,
             examples_tested=examples_tested,
             failure_message=str(exc),
