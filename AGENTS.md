@@ -23,7 +23,11 @@ Read `PLAN.md`, `STATUS.md`, and `DECISIONS.md` before modifying any file. Every
   3. `cd lean && lake check` (uses `bwrap` `0.12.0` to independently export & replay default targets through Lean's kernel, rejecting any non-standard axioms)
   4. `cd lean && lake test` (executes the `pbt_tests` `testDriver` running `Plausible` PBT checks)
   * *Spec-vs-impl comparator (optional per-benchmark audit):* `cd lean && lake comparator --config=<file>` (available locally with `bwrap 0.12.0`)
-* **Python checks & PBT (Phase 2+):** `[TBD — e.g., pytest python/tests]`
+* **Python checks, PBT & round-trip generation (Phase 2+):**
+  * Virtualenv: `python/.venv` (Python 3.13+, `mypy`, `hypothesis`, `pytest`).
+  * Static type check: `python/.venv/bin/mypy --config-file python/pyproject.toml --follow-imports=silent python/pyspec python/scripts python/tests`
+  * Unit, checker, PBT & round-trip suite: `python/.venv/bin/pytest -v python/tests` (includes CPython-vs-Lean `#eval` differential tests in `python/tests/test_differential.py` whenever `lake` is on `PATH`)
+  * Regenerate Lean specs from Python benchmarks: `python/.venv/bin/python python/scripts/generate_specs.py`
 
 ### Lean 4.36.0 Toolchain Notes
 * **Do not switch toolchains with `elan`.** Pin `lean/lean-toolchain` to `leanprover/lean4:v4.36.0` and use the system-installed Lean 4.36.0.

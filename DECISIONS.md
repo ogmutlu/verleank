@@ -40,6 +40,18 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
 * **Decision:** Standardize on right-recursive `SpecCore.Aggregate` definitions, `Type 0` polymorphism in `PyCompat.Ops`/`PyCompat.Specs` (plus `PyCompat.except_ok_of_triple` and `DecidableEq (Except PyError α)`), and wrapping core `Array.Perm` in `SpecCore.Bag`.
 * **Consequence:** All 6 benchmarks prove cleanly in seconds with zero brittle tactic scripts; Phase 2's `pyspec.predicates` and `py2lean` can target these stable Lean signatures 1-to-1.
 
+## ADR-007: Phase 2 Strict Python Front End (`pyspec`, Two-Stage Checker & Deterministic `py2lean`)
+* **Context:** Building the Python entry point (`pyspec`, two-stage checker, Hypothesis PBT, and `py2lean`) surfaced four concrete interactions between `mypy --strict`, Python runtime PBT, and Lean 4.36.0:
+  1. Running `mypy --strict` on external or temporary files requires PEP 561 marker `python/pyspec/py.typed` and `MYPYPATH=<repo>/python`; raw `mypy --strict` also reports `[empty-body]`/`[return]` on contract-only (`...`), `@inductive`, and `@lean_spec` stubs.
+  2. Evaluating an `@inductive` predicate (or a `-> Prop` `@lean_spec` stub) at runtime inside an `@ensures` clause during PBT returned `None` instead of `Prop` unless wrapped, causing `iff`/`implies` to misclassify proof-only clauses as executable `bool` failures.
+  3. Lean 4.36 defaults untyped numeric literals (`0`) to `Nat`, so emitting `(0).toNat` fails (`Nat.toNat` does not exist), whereas `Int.toNat (...)` elaborates uniformly on literals and `Int` expressions.
+  4. Unused parameters in generated `<fn>_pre` / `<fn>_post` trigger `linter.unusedVariables` warnings, and Python `for i in range(lo, hi)` over signed `Int` bounds must lower to total Lean loops without `Nat` underflow.
+* **Decision:**
+  1. Ship `python/pyspec/py.typed`, pass `MYPYPATH` in `checker.py` Stage 1, and selectively filter only `[empty-body]`/`[return]` diagnostics on AST-verified contract-only/`@inductive`/`@lean_spec` lines while keeping all real type/return errors fatal.
+  2. Wrap `@inductive` (and `-> Prop` `@lean_spec`) definitions with `functools.wraps` returning `Prop(name)` so `pyspec.pbt` skips and explicitly reports non-executable clauses.
+  3. Emit `Int.toNat (<expr>)` everywhere in `py2lean`, lower `for i in range(lo, hi)` to total `for _i_off in [0:Int.toNat ((hi) - (lo))] do let i : Int := (lo) + (_i_off : Int)`, prefix unused `_pre`/`_post` parameters with `_`, and emit `import PyCompat` strictly when Python ops/errors are referenced.
+* **Consequence:** All 6 Phase 1 benchmarks round-trip deterministically from `python/benchmarks/*.py` to warning-free `lean/GeneratedSpecs/*.lean` (only `PyDivIndexing` imports `PyCompat`), pass Hypothesis PBT and CPython-vs-Lean differential fuzzing, and re-prove against the Phase 1 Lean implementations in `lean/Benchmarks/PyRoundtrip.lean` under standard axioms only.
+
 ---
 
 <!-- Template for new entries:

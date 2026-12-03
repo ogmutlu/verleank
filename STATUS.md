@@ -1,13 +1,17 @@
 # STATUS.md — Antigravity Progress & Handoff State
 
-* **Active Phase:** Phase 1 **COMPLETE** — Ready for Phase 2 (Strict Python Front End, `pyspec`, `py2lean`, Hypothesis PBT)
+* **Active Phase:** Phase 2 **COMPLETE** — Ready for Phase 3 (AI Optimization & Proof Loop in `agent/`)
 * **Pinned Toolchain:** `leanprover/lean4:v4.36.0` (commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Lake `5.0.0-src+611c117`)
 * **Pinned `Plausible`:** `leanprover-community/plausible` @ `v4.36.0` (`054b228ce0ac61d767c6e71ba73a24728f191b72`)
-* **Last Verification Gate Run:** PASS (`./scripts/verify_lean.sh`, exit code `0`)
+* **Python Environment:** `python/.venv` (Python 3.13.5, `mypy 2.4.1`, `hypothesis 6.170.27`, `pytest 9.2.0`)
+* **Last Verification Gate Runs:**
+  * `./scripts/verify_lean.sh` — **PASS** (exit code `0`, 81 jobs, kernel accepted with `{Classical.choice, propext, Quot.sound}`, 25/25 `Plausible` PBT passed)
+  * `python/.venv/bin/mypy --config-file python/pyproject.toml --follow-imports=silent python/pyspec python/scripts python/tests` — **PASS** (`Success: no issues found in 12 source files`)
+  * `python/.venv/bin/pytest -v python/tests` — **PASS** (`54 passed, 0 failed, 0 skipped`: 50 unit/checker/PBT/round-trip + 4 CPython-vs-Lean `#eval` differential tests)
 
 ---
 
-## Phase 1 Checklist
+## Phase 1 Checklist (COMPLETE)
 
 ### Infrastructure & Smoke Test
 - [x] `lean/lean-toolchain` pinned to `leanprover/lean4:v4.36.0`
@@ -43,62 +47,76 @@
 
 ---
 
+## Phase 2 Checklist (COMPLETE)
+
+### Strict Python Front End (`python/pyspec/`)
+- [x] `python/pyproject.toml` + `python/pyspec/py.typed` (PEP 561) + `python/.venv` (`mypy`, `hypothesis`, `pytest`)
+- [x] `python/pyspec/logic.py` (`Prop`, `PropLike`, 1–5 arg overloaded typed `forall`/`exists`, `implies`, `iff`, `Multiset`, `MathSet`, `Seq`)
+- [x] `python/pyspec/predicates.py` (1-to-1 executable Python mirror of all `SpecCore` predicates and aggregates)
+- [x] `python/pyspec/decorators.py` (`@requires`, `@ensures`, `@spec`, `@inductive`, `@rule`, `@lean_spec`, `@strategy`, `invariant`, `variant`; `@inductive`/`-> Prop` `@lean_spec` return `Prop` sentinels at runtime for PBT)
+- [x] `python/pyspec/checker.py` (Stage 1: `mypy --strict`; Stage 2: conservative AST checker for single-ownership/no-aliasing on mutable `list`/`dict`, soundness lockdown banning `Any`/`cast`/`eval`/`exec`/mutable globals/non-frozen classes, `int`/`bool` conflation ban, strict positivity of `@inductive`, and `Except PyError` effect inference)
+- [x] `python/pyspec/pbt.py` (Hypothesis PBT runner with auto-derived strategies, `@strategy` overrides, original-input preservation, explicit skipped-`Prop` reporting, and `check_differential`)
+- [x] `python/pyspec/transpiler.py` (deterministic `py2lean` emitting `SpecCore` + optional `PyCompat`, total `for` loops, `Int.toNat`, `@inductive`, `@lean_spec`, `@dataclass(frozen=True)`, docstrings, zero unused-variable warnings)
+
+### Test Suites & 6-Benchmark Round-Trip
+- [x] `python/tests/test_checker.py` (32 tests covering valid subset, Stage 1 rejections, aliasing/move violations, soundness lockdown, `int`/`bool` conflation, strict positivity, effect propagation)
+- [x] `python/tests/test_pbt.py` (6 tests covering passing/failing specs, skipped-`Prop` reporting, mutation safety, differential fuzzing, predicates/containers)
+- [x] `python/tests/test_differential.py` (4 batched Hypothesis differential suites comparing CPython vs. Lean 4.36.0 `lake env lean` `#eval`: 111 `pyDiv`/`pyMod` cases, 171 `pyGet`/`pySet`/`pySlice` cases, 60×11 `pyspec.predicates` vs. `SpecCore` cases, 79 end-to-end `py2lean`-transpiled `transform_tail` cases)
+- [x] `python/benchmarks/{isqrt,binary_search,sort,prefix_sums,py_div_indexing,graph_reachability}.py` + `python/scripts/generate_specs.py` -> `lean/GeneratedSpecs/{ISqrt,BinarySearch,Sort,PrefixSums,PyDivIndexing,GraphReachability}.lean` (added to `lean/lakefile.toml` `defaultTargets`)
+- [x] `python/tests/test_roundtrip.py` (12 tests checking Stage 1+2 validation, deterministic byte-for-byte transpilation, `SpecCore`/`PyCompat` import boundary, and Hypothesis PBT across all 6 benchmarks including skipped-`Prop` reporting for `@inductive reachable`)
+- [x] `lean/Benchmarks/PyRoundtrip.lean` (re-proves all 6 Phase 1 optimized Lean implementations directly against auto-generated `GeneratedSpecs.*` specs, zero `sorry`, standard axioms only)
+
+### Phase 2 Round-Trip Benchmarks
+
+| Python Benchmark | Generated Lean Spec | Imports `PyCompat`? | Python Checker + PBT | Round-Trip Theorem (`PyRoundtrip.lean`) | `lean_verify` |
+|---|---|---|---|---|---|
+| `isqrt.py` | `GeneratedSpecs/ISqrt.lean` | No | [x] | `isqrt_py_roundtrip` | [x] (`propext`, `Classical.choice`, `Quot.sound`) |
+| `binary_search.py` | `GeneratedSpecs/BinarySearch.lean` | No | [x] | `binary_search_py_roundtrip`, `binary_search_py_roundtrip_post` | [x] (`propext`, `Classical.choice`, `Quot.sound`) |
+| `sort.py` | `GeneratedSpecs/Sort.lean` | No | [x] | `sort_py_roundtrip` | [x] (`propext`, `Classical.choice`, `Quot.sound`) |
+| `prefix_sums.py` | `GeneratedSpecs/PrefixSums.lean` | No | [x] | `prefix_sums_py_roundtrip`, `prefix_sums_py_roundtrip_post`, `max_window_sum_py_roundtrip` | [x] (`propext`, `Classical.choice`, `Quot.sound`) |
+| `py_div_indexing.py` | `GeneratedSpecs/PyDivIndexing.lean` | Yes | [x] | `py_div_indexing_py_roundtrip` | [x] (`propext`, `Classical.choice`, `Quot.sound`) |
+| `graph_reachability.py` | `GeneratedSpecs/GraphReachability.lean` | No | [x] (skips `decides_reachable` `Prop`) | `graph_reachability_py_roundtrip` | [x] (`propext`, `Classical.choice`, `Quot.sound`) |
+
+---
+
 ## Verification Output Log
 
-### `lean_verify` Audit (All Benchmark Theorems)
-* `Benchmarks.ISqrt.isqrt_correct` — `trust: "standard"`, axioms: `[propext, Classical.choice, Quot.sound]`, warnings: `[]`
-* `Benchmarks.BinarySearch.binarySearch_correct` — `trust: "standard"`, axioms: `[propext, Classical.choice, Quot.sound]`, warnings: `[]`
-* `Benchmarks.BinarySearch.binarySearch_refines` — `trust: "standard"`, axioms: `[propext, Classical.choice, Quot.sound]`, warnings: `[]`
-* `Benchmarks.Sort.sort_correct` — `trust: "standard"`, axioms: `[propext, Classical.choice, Quot.sound]`, warnings: `[]`
-* `Benchmarks.PrefixSums.prefixSums_correct` — `trust: "standard"`, axioms: `[propext, Classical.choice, Quot.sound]`, warnings: `[]`
-* `Benchmarks.PrefixSums.maxWindowSum_correct` — `trust: "standard"`, axioms: `[propext, Classical.choice, Quot.sound]`, warnings: `[]`
-* `Benchmarks.PrefixSums.maxWindowSum_refines` — `trust: "standard"`, axioms: `[propext, Classical.choice, Quot.sound]`, warnings: `[]`
-* `Benchmarks.PyDivIndexing.pyTransform_correct` — `trust: "standard"`, axioms: `[propext, Classical.choice, Quot.sound]`, warnings: `[]`
-* `Benchmarks.PyDivIndexing.pyTransform_refines` — `trust: "standard"`, axioms: `[propext, Classical.choice, Quot.sound]`, warnings: `[]`
-* `Benchmarks.GraphReachability.reach_correct` — `trust: "standard"`, axioms: `[propext, Classical.choice, Quot.sound]`, warnings: `[]`
+### `lean_verify` Audit (All Benchmark & Round-Trip Theorems)
+* **Phase 1 (`Benchmarks.*`):** `isqrt_correct`, `binarySearch_correct`, `binarySearch_refines`, `sort_correct`, `prefixSums_correct`, `maxWindowSum_correct`, `maxWindowSum_refines`, `pyTransform_correct`, `pyTransform_refines`, `reach_correct` — all `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, warnings `[]`.
+* **Phase 2 (`Benchmarks.PyRoundtrip.*`):** `isqrt_py_roundtrip`, `binary_search_py_roundtrip`, `binary_search_py_roundtrip_post`, `sort_py_roundtrip`, `prefix_sums_py_roundtrip`, `prefix_sums_py_roundtrip_post`, `max_window_sum_py_roundtrip`, `py_div_indexing_py_roundtrip`, `graph_reachability_py_roundtrip` — all `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, warnings `[]`.
 
 ### `./scripts/verify_lean.sh` Output (Exit Code `0`)
 ```text
-Build completed successfully (64 jobs).
+Build completed successfully (81 jobs).
 Resolving dependencies
 Building and exporting
 Running Lean default kernel on solution
 Lean default kernel accepts the solution
 Uses axioms: Classical.choice, propext, Quot.sound
-[PASS] SpecCore.Order: qsort produces Sorted
-[PASS] SpecCore.Bag: qsort preserves Perm
-[PASS] SpecCore.Frame: EqOutside after set
-[PASS] SpecCore.Aggregate: SumRange split identity
-[PASS] SpecCore.Aggregate: MaxRange matches IsMaxInRange
-[PASS] SpecCore.Search: FirstIndexOf matches ExistsInRange
-[PASS] PyCompat: pyDiv/pyMod Euclidean identity (a = b * q + r)
-[PASS] PyCompat: pyGet(-1) returns last element
-[PASS] PyCompat: pySlice length bounded by input size
-[PASS] ISqrt: isqrtImpl satisfies isqrtPost
-[PASS] ISqrt: off-by-one mutant rejected by isqrtPost (mutant rejected)
-[PASS] BinarySearch: binarySearchImpl refines linearSearchSpec on sorted arrays
-[PASS] BinarySearch: wrong constant mutant rejected (mutant rejected)
-[PASS] Sort: sortImpl satisfies sortPost (Sorted ∧ Perm)
-[PASS] Sort: identity mutant rejected by sortPost (mutant rejected)
-[PASS] Sort: empty-array mutant rejected by Perm (mutant rejected)
-[PASS] PrefixSums: prefixSumsImpl refines prefixSumsSpec
-[PASS] PrefixSums: maxWindowSumImpl refines maxWindowSumSpec
-[PASS] PyDivIndexing: fastTransformImpl refines pyTransformSpec on valid inputs
-[PASS] PyDivIndexing: empty array raises IndexError
-[PASS] PyDivIndexing: zero divisor raises ZeroDivisionError
-[PASS] GraphReachability: reflexivity on valid vertices
-[PASS] GraphReachability: direct edge implies reachability
-[PASS] GraphReachability: two-hop path implies reachability (transitivity)
-[PASS] GraphReachability: disconnected vertices return false
-
+...
 PBT Summary: 25 passed, 0 failed.
+```
+
+### Python Static & Test Suite Outputs
+```text
+$ python/.venv/bin/mypy --config-file python/pyproject.toml --follow-imports=silent python/pyspec python/scripts python/tests
+Success: no issues found in 12 source files
+
+$ python/.venv/bin/pytest -v python/tests/test_checker.py python/tests/test_pbt.py python/tests/test_roundtrip.py
+50 passed in 7.59s
+
+$ python/.venv/bin/pytest -v python/tests/test_differential.py
+4 passed in 10.26s
 ```
 
 ---
 
-## Next Agent Starting Point (Phase 2)
-1. Initialize `python/` (`pyproject.toml`, `pyspec/`, `tests/`) with `pytest`, `hypothesis`, and `pyright` or `mypy --strict`; update Section 1 of `AGENTS.md` with the Python test command.
-2. Implement `pyspec/predicates.py` (1-to-1 executable Python mirror of `SpecCore`: `sorted_list`, `sorted_range`, `strictly_sorted`, `partitioned`, `perm`, `all_unique`, `same_elems`, `eq_outside`, `sum_range`, `min_range`, `max_range`, `count_p`, `first_index_of`), `pyspec/logic.py` (`Prop`, typed `forall`/`exists`/`implies`/`iff`), and `pyspec/decorators.py` (`@requires`, `@ensures`, `@spec`, `@inductive`, `@rule`, `@lean_spec`, `@strategy`).
-3. Implement `pyspec/checker.py`: Stage 1 (`pyright`/`mypy --strict`) + Stage 2 conservative AST checker (no-aliasing/single-ownership on mutable `list`/`dict`, banning `Any`/`cast`/`eval`/`exec`/mutable globals/`int`-`bool` conflation, strict positivity for `@inductive`, effect inference for `Except PyError`).
-4. Implement deterministic `pyspec/transpiler.py` (`py2lean`) emitting Lean 4 targeting `SpecCore` (+ `PyCompat` only when Python ops/errors are used), preserving docstrings and matching the Lean signatures established in Phase 1.
-5. Implement `pyspec/pbt.py` (Hypothesis pre-verification naive spec checks + skipped-`Prop` reporting) and `python/tests/{test_checker.py, test_pbt.py, test_differential.py}` (fuzzing CPython vs. Lean `#eval` on edge cases like negative `//`/`%`, negative indices, and slices), then round-trip all 6 Phase 1 benchmarks from `.py` specs against the Phase 1 Lean implementations/proofs.
+## Next Agent Starting Point (Phase 3: AI Optimization & Proof Loop in `agent/`)
+1. Create `agent/` with a clean modular harness that accepts either a native Lean `Spec.lean` or a Python spec (checked & transpiled via `pyspec` into a read-only `Spec.lean`).
+2. Add the Lean 4.36.0 performance & verification style guide consumed by the synthesis agent (single-owner `Array` updates, `UInt64`/`USize`, tail recursion, `decreasing` in `Impl.lean` + `vcgen invariants` in `Proof.lean` per ADR-005, `SpecCore`/`PyCompat` `@[spec]` usage).
+3. Implement the automated verifier gate (`agent/verifier.py`) enforcing:
+   * Read-only SHA-256 integrity check on `Spec.lean` (rejecting any mutation of the spec).
+   * `lake build`, `lake check` (or `lean_verify` / `lake comparator`), and `Plausible` PBT before accepting a proof.
+   * Microbenchmark runner comparing candidate `Impl.lean` runtime against naive `Spec.lean` (or CPython baseline).
+4. Implement the iterative synthesis/proof repair loop feeding structured Lean compiler errors, `vcgen` unsolved goals, and `Plausible` counterexamples back into the optimizer/prover until the verifier gate passes with zero `sorry` and standard axioms only.
+5. Validate the end-to-end `agent/` loop on benchmark tasks sourced from both native Lean (`lean/Benchmarks/`) and Python-generated specs (`lean/GeneratedSpecs/`), and add automated tests for the verifier gate (including tamper detection on `Spec.lean` and rejection of `sorry`/custom axioms).
