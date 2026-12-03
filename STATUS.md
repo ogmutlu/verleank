@@ -24,9 +24,9 @@
 - [x] `SpecCore/PBT.lean` (`Plausible` test & spec-weakness helpers)
 
 ### `PyCompat` (Thin Python Semantic Shim)
-- [ ] `PyCompat/Error.lean` (`PyError`)
-- [ ] `PyCompat/Ops.lean` (`pyDiv`, `pyMod`, `pyGet`, `pySet`, `pySlice`)
-- [ ] `PyCompat/Specs.lean` (`@[spec]` lemmas for `vcgen`)
+- [x] `PyCompat/Error.lean` (`PyError`)
+- [x] `PyCompat/Ops.lean` (`pyDiv`, `pyMod`, `pyGet`, `pySet`, `pySlice`)
+- [x] `PyCompat/Specs.lean` (`@[spec]` lemmas for `vcgen`)
 
 ### Phase 1 Benchmarks
 

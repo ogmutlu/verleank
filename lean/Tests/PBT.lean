@@ -1,11 +1,13 @@
 import SpecCore
 import SpecCore.PBT
+import PyCompat
 import Benchmarks.ISqrt.Spec
 import Benchmarks.ISqrt.Impl
 import Benchmarks.BinarySearch.Spec
 import Benchmarks.BinarySearch.Impl
 
 open SpecCore SpecCore.PBT
+open PyCompat
 open Benchmarks.ISqrt
 open Benchmarks.BinarySearch
 
@@ -30,6 +32,19 @@ def main : IO Unit := do
     checkPropIO "SpecCore.Search: FirstIndexOf matches ExistsInRange"
       (∀ (xs : Array Int) (target : Int),
         (FirstIndexOf xs target).isSome ↔ ExistsInRange xs 0 xs.size (fun x => x = target)),
+
+    -- PyCompat arithmetic & indexing sanity
+    checkPropIO "PyCompat: pyDiv/pyMod Euclidean identity (a = b * q + r)"
+      (∀ (a b : Int), b ≠ 0 →
+        (match pyDiv a b, pyMod a b with
+         | .ok q, .ok r => decide (a = b * q + r)
+         | _, _ => false) = true),
+    checkPropIO "PyCompat: pyGet(-1) returns last element"
+      (∀ (xs : Array Int), (h : 0 < xs.size) →
+        pyGet xs (-1) = Except.ok (xs[xs.size - 1]'(by omega))),
+    checkPropIO "PyCompat: pySlice length bounded by input size"
+      (∀ (xs : Array Int) (s e : Int),
+        (pySlice xs (some s) (some e)).size ≤ xs.size),
 
     -- Benchmark 1: ISqrt
     checkPropIO "ISqrt: isqrtImpl satisfies isqrtPost"
