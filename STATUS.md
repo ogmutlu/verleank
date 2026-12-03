@@ -37,7 +37,7 @@
 | `sort` | Contract (`Sorted` + `Perm`) | No | [x] | [x] | [x] | [x] |
 | `prefix_sums` | Refinement (`Aggregate`) | No | [x] | [x] | [x] | [x] |
 | `py_div_indexing` | Refinement (`UInt64` + `PyCompat`) | Yes | [x] | [x] | [x] | [x] |
-| `graph_reachability` | Inductive `Prop` | No | [ ] | [ ] | [ ] | [ ] |
+| `graph_reachability` | Inductive `Prop` | No | [x] | [x] | [x] | [x] |
 
 ---
 

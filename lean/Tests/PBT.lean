@@ -11,6 +11,8 @@ import Benchmarks.PrefixSums.Spec
 import Benchmarks.PrefixSums.Impl
 import Benchmarks.PyDivIndexing.Spec
 import Benchmarks.PyDivIndexing.Impl
+import Benchmarks.GraphReachability.Spec
+import Benchmarks.GraphReachability.Impl
 
 open SpecCore SpecCore.PBT
 open PyCompat
@@ -19,6 +21,7 @@ open Benchmarks.BinarySearch
 open Benchmarks.Sort
 open Benchmarks.PrefixSums
 open Benchmarks.PyDivIndexing
+open Benchmarks.GraphReachability
 
 def main : IO Unit := do
   runSuite [
@@ -94,5 +97,33 @@ def main : IO Unit := do
     checkPropIO "PyDivIndexing: empty array raises IndexError"
       (∀ (d : Int), pyTransformSpec #[] d = Except.error .indexError),
     checkPropIO "PyDivIndexing: zero divisor raises ZeroDivisionError"
-      (∀ (xs : Array Int), 0 < xs.size → pyTransformSpec xs 0 = Except.error .zeroDivisionError)
+      (∀ (xs : Array Int), 0 < xs.size → pyTransformSpec xs 0 = Except.error .zeroDivisionError),
+
+    -- Benchmark 6: GraphReachability (non-executable inductive Reachable -> decidable DFS properties)
+    checkPropIO "GraphReachability: reflexivity on valid vertices"
+      (∀ (adj : Array (Array Nat)) (u : Nat),
+        let g : Graph := ⟨adj.push #[]⟩
+        let u' := u % g.adj.size
+        reachImpl g u' u' = true),
+    checkPropIO "GraphReachability: direct edge implies reachability"
+      (∀ (adj : Array (Array Nat)) (u v : Nat),
+        let base := adj.push #[]
+        let u' := u % base.size
+        let v' := v % base.size
+        let adj' := base.modify u' (fun ns => ns.push v')
+        reachImpl ⟨adj'⟩ u' v' = true),
+    checkPropIO "GraphReachability: two-hop path implies reachability (transitivity)"
+      (∀ (adj : Array (Array Nat)) (u w v : Nat),
+        let base := adj.push #[]
+        let n := base.size
+        let u' := u % n
+        let w' := w % n
+        let v' := v % n
+        let adj' := (base.modify u' (fun ns => ns.push w')).modify w' (fun ns => ns.push v')
+        reachImpl ⟨adj'⟩ u' v' = true),
+    checkPropIO "GraphReachability: disconnected vertices return false"
+      (∀ (n : Nat),
+        let k := n % 12 + 2
+        let g : Graph := ⟨Array.replicate k #[]⟩
+        reachImpl g 0 (k - 1) = false)
   ]

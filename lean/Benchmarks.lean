@@ -13,3 +13,6 @@ import Benchmarks.PrefixSums.Proof
 import Benchmarks.PyDivIndexing.Spec
 import Benchmarks.PyDivIndexing.Impl
 import Benchmarks.PyDivIndexing.Proof
+import Benchmarks.GraphReachability.Spec
+import Benchmarks.GraphReachability.Impl
+import Benchmarks.GraphReachability.Proof
