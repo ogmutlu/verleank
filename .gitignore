@@ -5,5 +5,8 @@ lean/.lake/
 *.o
 __pycache__/
 .pytest_cache/
+.mypy_cache/
+python/.venv/
+*.egg-info/
 *.pyc
 .DS_Store
