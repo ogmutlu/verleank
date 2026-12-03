@@ -19,6 +19,17 @@ def main : IO Unit := do
     checkPropIO "SpecCore.Frame: EqOutside after set"
       (∀ (xs : Array Int) (i : Nat) (v : Int),
         (h : i < xs.size) → EqOutside (xs.set i v h) xs i (i + 1)),
+    checkPropIO "SpecCore.Aggregate: SumRange split identity"
+      (∀ (xs : Array Int) (mid : Nat),
+        mid ≤ xs.size → SumRange xs 0 xs.size = SumRange xs 0 mid + SumRange xs mid xs.size),
+    checkPropIO "SpecCore.Aggregate: MaxRange matches IsMaxInRange"
+      (∀ (xs : Array Int),
+        (match MaxRange xs 0 xs.size with
+         | none => decide (xs.size = 0)
+         | some m => decide (IsMaxInRange xs 0 xs.size m)) = true),
+    checkPropIO "SpecCore.Search: FirstIndexOf matches ExistsInRange"
+      (∀ (xs : Array Int) (target : Int),
+        (FirstIndexOf xs target).isSome ↔ ExistsInRange xs 0 xs.size (fun x => x = target)),
 
     -- Benchmark 1: ISqrt
     checkPropIO "ISqrt: isqrtImpl satisfies isqrtPost"

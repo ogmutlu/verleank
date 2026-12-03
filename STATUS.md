@@ -18,8 +18,8 @@
 - [x] `SpecCore/Order.lean` (`Sorted`, `SortedRange`, `StrictlySorted`, `Partitioned`)
 - [x] `SpecCore/Bag.lean` (`Perm`, `BagEq`, `AllUnique`, `SameElems`)
 - [x] `SpecCore/Frame.lean` (`EqOutside`, `SameSize`)
-- [ ] `SpecCore/Aggregate.lean` (`SumRange`, `MinRange`, `MaxRange`, `CountP`)
-- [ ] `SpecCore/Search.lean` (`ExistsInRange`, `ForallInRange`, `FirstIndexOf`)
+- [x] `SpecCore/Aggregate.lean` (`SumRange`, `MinRange`, `MaxRange`, `CountP`)
+- [x] `SpecCore/Search.lean` (`ExistsInRange`, `ForallInRange`, `FirstIndexOf`)
 - [x] `SpecCore/Refine.lean` (`Refines`, fixed-width `UInt64`/`USize` <-> `Int` lemmas)
 - [x] `SpecCore/PBT.lean` (`Plausible` test & spec-weakness helpers)
 
