@@ -26,6 +26,11 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
   2. Keep `SpecCore.lean` lightweight (importing only the pure spec modules `Order`, `Bag`, `Frame`, `Aggregate`, `Search`, `Refine`) while housing `Plausible` helpers in `SpecCore/PBT.lean`, imported by `Tests.PBT` (`lake test`) and users running PBT.
 * **Consequence:** Pure spec/proof files and `lake check` do not pay the compile/export overhead of `Lean.CoreM`, while `SpecCore.PBT` remains part of `SpecCore` and runs on every `lake test` via `testDriver = "pbt_tests"`.
 
+## ADR-005: `while` Loop `decreasing` in `Impl.lean` + `vcgen invariants` in `Proof.lean`
+* **Context:** In Lean 4.36.0, calling manual `vcgen` on an unfolded `def` whose multi-`mut` `while` loop carries an inline `invariant` clause triggers an internal elaborator error (`unexpected let-declaration term during structural definitional equality ... pre-process and zeta-reduce them`). Intrinsic `def ... ensures ...` handles inline `invariant` cleanly, whereas separate `Proof.lean` verification requires supplying the invariant in `Proof.lean` (which also keeps `Impl.lean` clean of proof terms).
+* **Decision:** In benchmark `Impl.lean` files, annotate `while` loops with `decreasing <measure>` only (ensuring totality without `partial`), and supply loop invariants externally in `Proof.lean` via `vcgen invariants · fun exit (v1, v2) => ...`. Reserve inline `requires`/`ensures`/`invariant` for self-contained helpers where desired.
+* **Consequence:** Strict separation of implementation (`Impl.lean`) and verification (`Proof.lean`) works reliably with `vcgen` and `grind` under Lean 4.36.0, with zero `partial` opacity.
+
 ---
 
 <!-- Template for new entries:

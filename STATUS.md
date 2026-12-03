@@ -15,13 +15,13 @@
 - [x] Verified options and `Plausible` revision recorded in `AGENTS.md`
 
 ### `SpecCore` (Standalone Lean 4 — Zero `PyCompat` Imports)
-- [ ] `SpecCore/Order.lean` (`Sorted`, `SortedRange`, `StrictlySorted`, `Partitioned`)
-- [ ] `SpecCore/Bag.lean` (`Perm`, `BagEq`, `AllUnique`, `SameElems`)
-- [ ] `SpecCore/Frame.lean` (`EqOutside`, `SameSize`)
+- [x] `SpecCore/Order.lean` (`Sorted`, `SortedRange`, `StrictlySorted`, `Partitioned`)
+- [x] `SpecCore/Bag.lean` (`Perm`, `BagEq`, `AllUnique`, `SameElems`)
+- [x] `SpecCore/Frame.lean` (`EqOutside`, `SameSize`)
 - [ ] `SpecCore/Aggregate.lean` (`SumRange`, `MinRange`, `MaxRange`, `CountP`)
 - [ ] `SpecCore/Search.lean` (`ExistsInRange`, `ForallInRange`, `FirstIndexOf`)
-- [ ] `SpecCore/Refine.lean` (`Refines`, fixed-width `UInt64`/`USize` <-> `Int` lemmas)
-- [ ] `SpecCore/PBT.lean` (`Plausible` test & spec-weakness helpers)
+- [x] `SpecCore/Refine.lean` (`Refines`, fixed-width `UInt64`/`USize` <-> `Int` lemmas)
+- [x] `SpecCore/PBT.lean` (`Plausible` test & spec-weakness helpers)
 
 ### `PyCompat` (Thin Python Semantic Shim)
 - [ ] `PyCompat/Error.lean` (`PyError`)
@@ -32,8 +32,8 @@
 
 | Benchmark | Mode | Uses `PyCompat`? | `Spec.lean` | `Impl` + `Proof` | `Plausible` | `lean_verify` |
 |---|---|---|---|---|---|---|
-| `isqrt` | Contract | No | [ ] | [ ] | [ ] | [ ] |
-| `binary_search` | Refinement | No | [ ] | [ ] | [ ] | [ ] |
+| `isqrt` | Contract | No | [x] | [x] | [x] | [x] |
+| `binary_search` | Refinement | No | [x] | [x] | [x] | [x] |
 | `sort` | Contract (`Sorted` + `Perm`) | No | [ ] | [ ] | [ ] | [ ] |
 | `prefix_sums` | Refinement (`Aggregate`) | No | [ ] | [ ] | [ ] | [ ] |
 | `py_div_indexing` | Refinement (`UInt64` + `PyCompat`) | Yes | [ ] | [ ] | [ ] | [ ] |
