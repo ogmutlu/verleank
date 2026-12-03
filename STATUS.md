@@ -34,7 +34,7 @@
 |---|---|---|---|---|---|---|
 | `isqrt` | Contract | No | [x] | [x] | [x] | [x] |
 | `binary_search` | Refinement | No | [x] | [x] | [x] | [x] |
-| `sort` | Contract (`Sorted` + `Perm`) | No | [ ] | [ ] | [ ] | [ ] |
+| `sort` | Contract (`Sorted` + `Perm`) | No | [x] | [x] | [x] | [x] |
 | `prefix_sums` | Refinement (`Aggregate`) | No | [ ] | [ ] | [ ] | [ ] |
 | `py_div_indexing` | Refinement (`UInt64` + `PyCompat`) | Yes | [ ] | [ ] | [ ] | [ ] |
 | `graph_reachability` | Inductive `Prop` | No | [ ] | [ ] | [ ] | [ ] |

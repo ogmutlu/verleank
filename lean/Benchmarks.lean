@@ -4,3 +4,6 @@ import Benchmarks.ISqrt.Proof
 import Benchmarks.BinarySearch.Spec
 import Benchmarks.BinarySearch.Impl
 import Benchmarks.BinarySearch.Proof
+import Benchmarks.Sort.Spec
+import Benchmarks.Sort.Impl
+import Benchmarks.Sort.Proof

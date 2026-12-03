@@ -5,11 +5,14 @@ import Benchmarks.ISqrt.Spec
 import Benchmarks.ISqrt.Impl
 import Benchmarks.BinarySearch.Spec
 import Benchmarks.BinarySearch.Impl
+import Benchmarks.Sort.Spec
+import Benchmarks.Sort.Impl
 
 open SpecCore SpecCore.PBT
 open PyCompat
 open Benchmarks.ISqrt
 open Benchmarks.BinarySearch
+open Benchmarks.Sort
 
 def main : IO Unit := do
   runSuite [
@@ -60,5 +63,13 @@ def main : IO Unit := do
     expectFailsIO "BinarySearch: wrong constant mutant rejected"
       (∀ (xs : Array Int) (target : Int),
         let sorted := xs.qsort (· < ·)
-        (none : Option Nat) = linearSearchSpec sorted target)
+        (none : Option Nat) = linearSearchSpec sorted target),
+
+    -- Benchmark 3: Sort
+    checkPropIO "Sort: sortImpl satisfies sortPost (Sorted ∧ Perm)"
+      (∀ (xs : Array Int), sortPost xs (sortImpl xs)),
+    expectFailsIO "Sort: identity mutant rejected by sortPost"
+      (∀ (xs : Array Int), sortPost xs xs),
+    expectFailsIO "Sort: empty-array mutant rejected by Perm"
+      (∀ (xs : Array Int), sortPost xs #[])
   ]
