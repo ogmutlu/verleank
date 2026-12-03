@@ -26,6 +26,7 @@ testpaths = ["tests"]
 pythonpath = ["."]
 
 [tool.mypy]
+mypy_path = "."
 strict = true
 python_version = "3.11"
 warn_unreachable = true

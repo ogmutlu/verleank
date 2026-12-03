@@ -7,9 +7,10 @@ while attaching structured metadata (`SpecMetadata`) consumed by `pyspec.pbt` an
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import ParamSpec, TypeVar
+from typing import ParamSpec, TypeVar, cast
 
 from pyspec.logic import Prop, PropLike
 
@@ -85,10 +86,21 @@ def spec(fn: Callable[P, R]) -> Callable[P, R]:
 
 
 def inductive(fn: Callable[P, Prop]) -> Callable[P, Prop]:
-    """Mark a Horn-clause inductive predicate (`@inductive` with nested `@rule` definitions)."""
-    meta = get_metadata(fn)
-    meta.is_inductive = True
-    return fn
+    """Mark a Horn-clause inductive predicate (`@inductive` with nested `@rule` definitions).
+
+    Calling an `@inductive` predicate at runtime (e.g., inside a contract evaluated by PBT)
+    returns a non-executable `Prop` sentinel so `pyspec.pbt` skips and reports the clause.
+    """
+    existing = get_metadata(fn)
+    existing.is_inductive = True
+
+    @functools.wraps(fn)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> Prop:
+        _ = (args, kwargs)
+        return Prop(fn.__name__)
+
+    setattr(wrapper, "__pyspec__", existing)
+    return wrapper
 
 
 def rule(fn: Callable[P, Prop]) -> Callable[P, Prop]:
@@ -102,9 +114,22 @@ def lean_spec(lean_name: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Bind a typed Python stub to an existing Lean declaration (Tier B escape hatch)."""
 
     def decorator(fn: Callable[P, R]) -> Callable[P, R]:
-        meta = get_metadata(fn)
-        meta.lean_target = lean_name
-        return fn
+        existing = get_metadata(fn)
+        existing.lean_target = lean_name
+        ret_ann = fn.__annotations__.get("return")
+        is_prop_ret = ret_ann is Prop or ret_ann == "Prop" or ret_ann == "PropLike"
+        if not is_prop_ret:
+            return fn
+
+        @functools.wraps(fn)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            res = fn(*args, **kwargs)
+            if res is None:
+                return cast(R, Prop(lean_name))
+            return res
+
+        setattr(wrapper, "__pyspec__", existing)
+        return wrapper
 
     return decorator
 

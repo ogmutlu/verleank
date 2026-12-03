@@ -16,6 +16,7 @@ specification files:
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -283,7 +284,6 @@ class _LeanEmitter:
 
         sections: list[str] = []
         req_lambdas, ens_lambdas = self._extract_contracts(fn)
-        params_sig = self._params_sig(fn)
         param_names = [a.arg for a in fn.args.args]
         ret_lean = _transpile_type(fn.returns)
 
@@ -291,7 +291,8 @@ class _LeanEmitter:
         if req_lambdas or eff.is_contract_only:
             pre_clauses = [self._emit_contract_body(lam, param_names, None) for lam in req_lambdas]
             pre_body = " ∧ ".join(pre_clauses) if pre_clauses else "True"
-            sections.append(f"def {fn.name}_pre {params_sig} : Prop :=\n  {pre_body}")
+            pre_params = self._params_sig(fn, used_text=pre_body)
+            sections.append(f"def {fn.name}_pre {pre_params} : Prop :=\n  {pre_body}")
 
         # Emit `@ensures` as `<name>_post` when present
         if ens_lambdas:
@@ -299,9 +300,11 @@ class _LeanEmitter:
                 self._emit_contract_body(lam, param_names, "res") for lam in ens_lambdas
             ]
             post_body = " ∧ ".join(ens_clauses)
+            post_params = self._params_sig(fn, used_text=post_body)
+            res_binder = "res" if re.search(r"\bres\b", post_body) else "_res"
             post_lines = _format_doc_comment(ast.get_docstring(fn)) if eff.is_contract_only else []
             post_lines.append(
-                f"def {fn.name}_post {params_sig} (res : {ret_lean}) : Prop :=\n  {post_body}"
+                f"def {fn.name}_post {post_params} ({res_binder} : {ret_lean}) : Prop :=\n  {post_body}"
             )
             sections.append("\n".join(post_lines))
 
@@ -314,8 +317,13 @@ class _LeanEmitter:
 
         return "\n\n".join(sections)
 
-    def _params_sig(self, fn: ast.FunctionDef) -> str:
-        parts = [f"({a.arg} : {_transpile_type(a.annotation)})" for a in fn.args.args]
+    def _params_sig(self, fn: ast.FunctionDef, *, used_text: str | None = None) -> str:
+        parts: list[str] = []
+        for a in fn.args.args:
+            pname = a.arg
+            if used_text is not None and not re.search(rf"\b{re.escape(pname)}\b", used_text):
+                pname = f"_{pname}"
+            parts.append(f"({pname} : {_transpile_type(a.annotation)})")
         return " ".join(parts)
 
     def _extract_contracts(self, fn: ast.FunctionDef) -> tuple[list[ast.expr], list[ast.expr]]:
@@ -638,7 +646,7 @@ class _LeanEmitter:
                         for l in lifted:
                             out.append(f"{pad}{l}")
                         nat_var = f"_{var}_nat"
-                        out.append(f"{pad}for {nat_var} in [0:({stop_s}).toNat] do")
+                        out.append(f"{pad}for {nat_var} in [0:Int.toNat ({stop_s})] do")
                         out.append(f"{pad}  let {var} : Int := ({nat_var} : Int)")
                     elif len(rargs) == 2:
                         l1, start_s = self._emit_exec_expr(rargs[0], fallible=fallible)
@@ -647,7 +655,7 @@ class _LeanEmitter:
                             out.append(f"{pad}{l}")
                         off_var = f"_{var}_off"
                         out.append(
-                            f"{pad}for {off_var} in [0:(({stop_s}) - ({start_s})).toNat] do"
+                            f"{pad}for {off_var} in [0:Int.toNat (({stop_s}) - ({start_s}))] do"
                         )
                         out.append(f"{pad}  let {var} : Int := ({start_s}) + ({off_var} : Int)")
                     else:
@@ -672,7 +680,7 @@ class _LeanEmitter:
                     self.uses_intrinsic = True
                     meas_str = self._emit_pure_expr(variant_expr)
                     out.append(f"{pad}while {cond_str}")
-                    out.append(f"{pad}  decreasing ({meas_str}).toNat")
+                    out.append(f"{pad}  decreasing Int.toNat ({meas_str})")
                     out.append(f"{pad}do")
                 else:
                     out.append(f"{pad}while {cond_str} do")
@@ -950,7 +958,7 @@ class _LeanEmitter:
                 else:
                     p_s = self._emit_prop_term(pred_arg, rename)
                 lean_fn = "SpecCore.ExistsInRange" if fname == "exists_in_range" else "SpecCore.ForallInRange"
-                return f"({lean_fn} ({a_s}) ({lo_s}).toNat ({hi_s}).toNat {p_s})"
+                return f"({lean_fn} ({a_s}) (Int.toNat ({lo_s})) (Int.toNat ({hi_s})) {p_s})"
             args = [self._emit_prop_term(a, rename) for a in expr.args]
             return self._emit_named_call(fname, args, in_prop=True)
         return self._emit_prop_term(expr, rename)
@@ -1019,7 +1027,7 @@ class _LeanEmitter:
                 k = expr.slice.operand.value
                 return f"({base}[{base}.size - {k}]!)"
             idx = self._emit_prop_term(expr.slice, rename)
-            return f"({base}[({idx}).toNat]!)"
+            return f"({base}[Int.toNat ({idx})]!)"
         if isinstance(expr, ast.BinOp):
             left = self._emit_prop_term(expr.left, rename)
             right = self._emit_prop_term(expr.right, rename)
@@ -1061,16 +1069,16 @@ class _LeanEmitter:
         if fname == "sorted_list" and len(args) == 1:
             return f"(SpecCore.Sorted ({args[0]}))" if in_prop else f"(decide (SpecCore.Sorted ({args[0]})))"
         if fname == "sorted_range" and len(args) == 3:
-            p = f"SpecCore.SortedRange ({args[0]}) ({args[1]}).toNat ({args[2]}).toNat"
+            p = f"SpecCore.SortedRange ({args[0]}) (Int.toNat ({args[1]})) (Int.toNat ({args[2]}))"
             return f"({p})" if in_prop else f"(decide ({p}))"
         if fname == "strictly_sorted" and len(args) == 1:
             p = f"SpecCore.StrictlySorted ({args[0]})"
             return f"({p})" if in_prop else f"(decide ({p}))"
         if fname == "strictly_sorted_range" and len(args) == 3:
-            p = f"SpecCore.StrictlySortedRange ({args[0]}) ({args[1]}).toNat ({args[2]}).toNat"
+            p = f"SpecCore.StrictlySortedRange ({args[0]}) (Int.toNat ({args[1]})) (Int.toNat ({args[2]}))"
             return f"({p})" if in_prop else f"(decide ({p}))"
         if fname == "partitioned" and len(args) == 4:
-            p = f"SpecCore.Partitioned ({args[0]}) ({args[1]}).toNat ({args[2]}).toNat ({args[3]}).toNat"
+            p = f"SpecCore.Partitioned ({args[0]}) (Int.toNat ({args[1]})) (Int.toNat ({args[2]})) (Int.toNat ({args[3]}))"
             return f"({p})" if in_prop else f"(decide ({p}))"
         if fname == "perm" and len(args) == 2:
             p = f"SpecCore.Perm ({args[0]}) ({args[1]})"
@@ -1088,16 +1096,16 @@ class _LeanEmitter:
             p = f"SpecCore.SameSize ({args[0]}) ({args[1]})"
             return f"({p})" if in_prop else f"(decide ({p}))"
         if fname == "eq_outside" and len(args) == 4:
-            p = f"SpecCore.EqOutside ({args[0]}) ({args[1]}) ({args[2]}).toNat ({args[3]}).toNat"
+            p = f"SpecCore.EqOutside ({args[0]}) ({args[1]}) (Int.toNat ({args[2]})) (Int.toNat ({args[3]}))"
             return f"({p})" if in_prop else f"(decide ({p}))"
         if fname == "sum_range" and len(args) == 3:
-            return f"(SpecCore.SumRange ({args[0]}) ({args[1]}).toNat ({args[2]}).toNat)"
+            return f"(SpecCore.SumRange ({args[0]}) (Int.toNat ({args[1]})) (Int.toNat ({args[2]})))"
         if fname == "min_range" and len(args) == 3:
-            return f"(SpecCore.MinRange ({args[0]}) ({args[1]}).toNat ({args[2]}).toNat)"
+            return f"(SpecCore.MinRange ({args[0]}) (Int.toNat ({args[1]})) (Int.toNat ({args[2]})))"
         if fname == "max_range" and len(args) == 3:
-            return f"(SpecCore.MaxRange ({args[0]}) ({args[1]}).toNat ({args[2]}).toNat)"
+            return f"(SpecCore.MaxRange ({args[0]}) (Int.toNat ({args[1]})) (Int.toNat ({args[2]})))"
         if fname == "count_p" and len(args) == 4:
-            return f"((SpecCore.CountP ({args[0]}) ({args[1]}) ({args[2]}).toNat ({args[3]}).toNat) : Int)"
+            return f"((SpecCore.CountP ({args[0]}) ({args[1]}) (Int.toNat ({args[2]})) (Int.toNat ({args[3]}))) : Int)"
         if fname == "first_index_of" and len(args) == 2:
             return f"((SpecCore.FirstIndexOf ({args[0]}) ({args[1]})).map (fun n => (n : Int)))"
 
