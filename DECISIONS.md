@@ -31,6 +31,15 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
 * **Decision:** In benchmark `Impl.lean` files, annotate `while` loops with `decreasing <measure>` only (ensuring totality without `partial`), and supply loop invariants externally in `Proof.lean` via `vcgen invariants · fun exit (v1, v2) => ...`. Reserve inline `requires`/`ensures`/`invariant` for self-contained helpers where desired.
 * **Consequence:** Strict separation of implementation (`Impl.lean`) and verification (`Proof.lean`) works reliably with `vcgen` and `grind` under Lean 4.36.0, with zero `partial` opacity.
 
+## ADR-006: `SpecCore` & `PyCompat` Ergonomic Choices Validated on Phase 1 Benchmarks
+* **Context:** Several Lean 4.36.0 subtleties surfaced while proving all 6 Phase 1 benchmarks:
+  1. Right-recursive definitions for `SumRange`, `CountP`, `MaxRange`, and `MinRange` over `hi` yield single-step equations (`SumRange_succ`, `CountP_succ`) directly compatible with `while`/`for` loop invariants and `omega`, avoiding `List.take`/`List.drop` friction.
+  2. `Std.WP.WPMonad (Except PyError)` requires the value type `α` to live in `Type` (`Type 0`, matching `PyError : Type`) so `@[spec]` lemmas on `pyGet`/`pySet` resolve `throw` cleanly under `vcgen`.
+  3. Lean 4.36 core already provides `Array.Perm`, `Array.swap_perm`, and `List.decidablePerm`, so `SpecCore.Bag.Perm` wraps `Array.Perm` directly.
+  4. In `vcgen` loop-body VCs with a `decreasing` measure, the invariant hypothesis has head `Lean.Order.meet`; simplify with `simp only [Lean.Order.meet_prop_eq_and] at hinv ⊢`, and leave `Variant.ofMeasure` unfolded only by `grind` (do not unfold `Variant.ofMeasure` manually).
+* **Decision:** Standardize on right-recursive `SpecCore.Aggregate` definitions, `Type 0` polymorphism in `PyCompat.Ops`/`PyCompat.Specs` (plus `PyCompat.except_ok_of_triple` and `DecidableEq (Except PyError α)`), and wrapping core `Array.Perm` in `SpecCore.Bag`.
+* **Consequence:** All 6 benchmarks prove cleanly in seconds with zero brittle tactic scripts; Phase 2's `pyspec.predicates` and `py2lean` can target these stable Lean signatures 1-to-1.
+
 ---
 
 <!-- Template for new entries:
