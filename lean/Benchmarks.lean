@@ -7,3 +7,6 @@ import Benchmarks.BinarySearch.Proof
 import Benchmarks.Sort.Spec
 import Benchmarks.Sort.Impl
 import Benchmarks.Sort.Proof
+import Benchmarks.PrefixSums.Spec
+import Benchmarks.PrefixSums.Impl
+import Benchmarks.PrefixSums.Proof

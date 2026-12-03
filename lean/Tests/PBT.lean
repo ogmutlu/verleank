@@ -7,12 +7,15 @@ import Benchmarks.BinarySearch.Spec
 import Benchmarks.BinarySearch.Impl
 import Benchmarks.Sort.Spec
 import Benchmarks.Sort.Impl
+import Benchmarks.PrefixSums.Spec
+import Benchmarks.PrefixSums.Impl
 
 open SpecCore SpecCore.PBT
 open PyCompat
 open Benchmarks.ISqrt
 open Benchmarks.BinarySearch
 open Benchmarks.Sort
+open Benchmarks.PrefixSums
 
 def main : IO Unit := do
   runSuite [
@@ -71,5 +74,11 @@ def main : IO Unit := do
     expectFailsIO "Sort: identity mutant rejected by sortPost"
       (∀ (xs : Array Int), sortPost xs xs),
     expectFailsIO "Sort: empty-array mutant rejected by Perm"
-      (∀ (xs : Array Int), sortPost xs #[])
+      (∀ (xs : Array Int), sortPost xs #[]),
+
+    -- Benchmark 4: PrefixSums & Sliding-Window Max Sum
+    checkPropIO "PrefixSums: prefixSumsImpl refines prefixSumsSpec"
+      (∀ (xs : Array Int), prefixSumsImpl xs = prefixSumsSpec xs),
+    checkPropIO "PrefixSums: maxWindowSumImpl refines maxWindowSumSpec"
+      (∀ (xs : Array Int) (k : Nat), maxWindowSumImpl xs k = maxWindowSumSpec xs k)
   ]
