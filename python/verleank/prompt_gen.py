@@ -8,7 +8,7 @@ from verleank.manifest import ProjectManifest, TargetSpec, locks_path, manifest_
 
 
 def _target_summary_lines(manifest: ProjectManifest, t: TargetSpec) -> list[str]:
-    spec_ns = "GeneratedSpec" if manifest.origin == "python" else "Spec"
+    spec_ns = "Spec" if (manifest.origin == "lean" or manifest.idiomatic_spec) else "GeneratedSpec"
     args = " ".join(p for p, _ in t.lean_params)
     binders = " ".join(f"({p} : {ty})" for p, ty in t.lean_params)
     lines = [
@@ -92,9 +92,9 @@ def render_agent_prompt(project_dir: Path, manifest: ProjectManifest) -> str:
                 "   - For every target with a postcondition: `theorem SpecEquiv.<target>_post_equiv ... : Spec.<target>_post ... ↔ GeneratedSpec.<target>_post ...`",
                 "   - For executable targets without `@ensures`: `theorem SpecEquiv.<target>_spec_equiv ... : Spec.<target>_spec ... = GeneratedSpec.<target>_spec ...`",
                 "   - Biconditional (`↔`) is mandatory so the user can safely audit clean `Spec.lean` instead of raw `GeneratedSpec.lean`.",
-                "3. **`lean/Impl.lean`** — Implement fast, verified Lean 4.36.0 code (`namespace Impl`, remove `-- verleank:placeholder`):",
+                "3. **`lean/Impl.lean`** — Import `Spec` (if custom spec types are needed; avoid importing `GeneratedSpec` directly) and implement fast, verified Lean 4.36.0 code (`namespace Impl`, remove `-- verleank:placeholder`):",
                 "   - Imperative `do`-notation (`Id.run do` / `Except PyError`), Perceus single-owner in-place `Array` updates, `UInt64`/`USize` where safe, `while ... decreasing` (never `partial def`).",
-                "4. **`lean/Proof.lean`** — Must `import SpecEquiv`, prove every implementation satisfies `Spec.lean`, and combine with `SpecEquiv.lean` to discharge every `<target>_correct` theorem required by `lean/Challenge.lean` (`lake comparator` verifies both `SpecEquiv.*_equiv` and `<target>_correct` in `Proof`).",
+                "4. **`lean/Proof.lean`** — Import `Spec`, `SpecEquiv`, and `Impl`, and prove every `<target>_correct` theorem directly against `Spec.lean` as required by `lean/Challenge.lean` (`lake comparator` verifies both `SpecEquiv.*_equiv` and `<target>_correct` in `Proof`).",
             ]
         )
     elif py_origin:

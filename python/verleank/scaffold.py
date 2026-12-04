@@ -304,17 +304,18 @@ def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], l
         lines.append("end SpecEquiv")
         lines.append("")
 
+    thm_spec_mod = "Spec" if (not py_origin or use_idiomatic) else "GeneratedSpec"
     for t in manifest.targets:
         binders = _lean_binders(t.lean_params)
         args = _lean_args(t.lean_params)
         call = f"Impl.{t.name} {args}".strip()
         pre_binder = (
-            f" (h_pre : {spec_mod}.{t.name}_pre {args})" if t.has_pre else ""
+            f" (h_pre : {thm_spec_mod}.{t.name}_pre {args})" if t.has_pre else ""
         )
         if t.has_post:
-            goal = f"{spec_mod}.{t.name}_post {args} ({call})"
+            goal = f"{thm_spec_mod}.{t.name}_post {args} ({call})"
         else:
-            ref_call = f"{spec_mod}.{t.name}_spec {args}".strip()
+            ref_call = f"{thm_spec_mod}.{t.name}_spec {args}".strip()
             goal = f"{call} = {ref_call}"
         thm = f"{t.name}_correct"
         theorem_names.append(thm)
@@ -419,8 +420,6 @@ def _render_spec_equiv_stub(manifest: ProjectManifest) -> str:
 def _render_impl_stub(manifest: ProjectManifest) -> str:
     spec_mod = "Spec" if (manifest.origin == "lean" or manifest.idiomatic_spec) else "GeneratedSpec"
     imports = [f"import {spec_mod}"]
-    if manifest.origin == "python" and manifest.idiomatic_spec:
-        imports.append("import GeneratedSpec")
     if manifest.uses_pycompat:
         imports.append("import PyCompat")
     lines: list[str] = [
@@ -451,10 +450,11 @@ def _render_impl_stub(manifest: ProjectManifest) -> str:
 
 
 def _render_proof_stub(manifest: ProjectManifest) -> str:
-    spec_mod = "GeneratedSpec" if manifest.origin == "python" else "Spec"
-    imports = [f"import {spec_mod}"]
-    if manifest.origin == "python" and manifest.idiomatic_spec:
-        imports.extend(["import Spec", "import SpecEquiv"])
+    use_idiomatic = manifest.origin == "python" and manifest.idiomatic_spec
+    thm_spec_mod = "Spec" if (manifest.origin == "lean" or use_idiomatic) else "GeneratedSpec"
+    imports = [f"import {thm_spec_mod}"]
+    if use_idiomatic:
+        imports.append("import SpecEquiv")
     imports.append("import Impl")
     if manifest.uses_pycompat:
         imports.append("import PyCompat")
@@ -475,11 +475,11 @@ def _render_proof_stub(manifest: ProjectManifest) -> str:
         binders = _lean_binders(t.lean_params)
         args = _lean_args(t.lean_params)
         call = f"Impl.{t.name} {args}".strip()
-        pre_binder = f" (h_pre : {spec_mod}.{t.name}_pre {args})" if t.has_pre else ""
+        pre_binder = f" (h_pre : {thm_spec_mod}.{t.name}_pre {args})" if t.has_pre else ""
         if t.has_post:
-            goal = f"{spec_mod}.{t.name}_post {args} ({call})"
+            goal = f"{thm_spec_mod}.{t.name}_post {args} ({call})"
         else:
-            ref_call = f"{spec_mod}.{t.name}_spec {args}".strip()
+            ref_call = f"{thm_spec_mod}.{t.name}_spec {args}".strip()
             goal = f"{call} = {ref_call}"
         lines.append(f"theorem {t.name}_correct {binders}{pre_binder} :")
         lines.append(f"    {goal} := by")

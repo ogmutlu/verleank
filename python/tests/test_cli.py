@@ -269,8 +269,7 @@ end Impl
     )
 
     (proj / "lean" / "Proof.lean").write_text(
-        """import GeneratedSpec
-import Spec
+        """import Spec
 import SpecEquiv
 import Impl
 
@@ -286,12 +285,10 @@ private theorem two_mul_ediv_two_of_consecutive (n : Int) :
       rw [this, hm1]; simp
   omega
 
-theorem tri_sum_correct (n : Int) (h_pre : GeneratedSpec.tri_sum_pre n) :
-    GeneratedSpec.tri_sum_post n (Impl.tri_sum n) := by
-  have h_spec : Spec.tri_sum_post n (Impl.tri_sum n) := by
-    unfold Spec.tri_sum_post Impl.tri_sum
-    exact two_mul_ediv_two_of_consecutive n
-  exact (SpecEquiv.tri_sum_post_equiv n (Impl.tri_sum n) h_pre).mp h_spec
+theorem tri_sum_correct (n : Int) (_h_pre : Spec.tri_sum_pre n) :
+    Spec.tri_sum_post n (Impl.tri_sum n) := by
+  unfold Spec.tri_sum_post Impl.tri_sum
+  exact two_mul_ediv_two_of_consecutive n
 """,
         encoding="utf-8",
     )
