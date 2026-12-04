@@ -80,6 +80,18 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
   4. Note Lean 4.36.0 details handled in `agent/diagnostics.py` and `agent/verifier.py`: `lake build` formats diagnostics with leading severity (`warning: File.lean:L:C: ...`), and `native_decide` emits per-theorem axioms named `<decl>._native.native_decide.ax_*` (caught by `#print axioms` and `lake comparator` alongside static scanning).
 * **Consequence:** Every anti-cheating check (SHA-256 spec lock, source escape scan, `Plausible` PBT counterexamples, `lake build` + `vcgen` goal parsing, `#print axioms`, `bwrap` `lake comparator`, and native microbenchmarks) executes cleanly offline in isolated workspaces across both native Lean and Python-generated specs, with a single pinned `uv` + `ty` Python workflow.
 
+## ADR-011: Phase 4 Lean 4.36.0 Native C FFI ABI, Shared-Library Linking & Binary PBT
+* **Context:** Exporting verified Lean 4.36.0 implementations as Python drop-in `.so`/`.dylib` shared libraries exposed four Lean 4.36.0 C-ABI details:
+  1. Lean 4.36.0 module initializers take a single parameter `lean_object* initialize_<pkg>_<Module>(uint8_t builtin)` (no erased `IO` world argument) and double-underscore package names containing `_`.
+  2. `@[export]` functions receive **owned** (`lean_obj_arg`) Lean heap objects (enabling Perceus refcount-1 in-place mutation inside `sortImpl`) and return owned `lean_obj_res` objects.
+  3. Lean's bundled `leanc` uses a minimal sysroot lacking standard system libc headers (`<stdlib.h>`), whereas compiling generated `.c` IR + our C shim via system `cc -shared -fPIC -O2 -I$(lean --print-prefix)/include` and linking with `-L$(lean --print-prefix)/lib/lean -Wl,-rpath,... -lleanshared -lInit_shared` produces a self-contained `.so`/`.dylib` loadable via `ctypes.CDLL` with zero `LD_LIBRARY_PATH` setup.
+  4. `PyDivIndexing`'s fast unboxed `UInt64` kernel (`fastTransformImpl`) refines `pyTransformSpec` conditionally under `pyTransformPre`; wrapping it in `FFI.Exports.agPyTransform` with a decidable `if pyTransformPre ... then Except.ok (fastTransformImpl ...) else pyTransformSpec ...` preserves unconditional equality (`theorem agPyTransform_eq_spec`, verified via `lean_verify`) while accelerating valid inputs.
+* **Decision:**
+  1. Place the refcount-safe C runtime header (`lean/FFI/ag_runtime.h`) and verified benchmark `@[export]` wrappers (`lean/FFI/Exports.lean`) in a dedicated Lake library `FFI` (keeping `SpecCore` untouched and `PyCompat`-free).
+  2. Implement `python/pyspec/ffi_gen.py` to generate Lean `@[export]` modules, C shims, and strictly typed (`ty --error-on-warning` clean) Python `ctypes` drop-in wrappers, auto-detecting `initialize_*` symbols and transitive project `.c` IR files directly from `.lake/build/ir/`.
+  3. Add `pyspec.pbt.check_compiled_binary` to run Hypothesis contract PBT and optional naive-spec differential fuzzing directly on compiled shared libraries.
+* **Consequence:** All 6 verified Phase 1 benchmarks compile into a native `.so` shared library, pass Hypothesis binary PBT and exact CPython exception parity (`IndexError`, `ZeroDivisionError`, `ValueError`, `KeyError`) via `ctypes` with clean buffer deallocation (`ag_free_*`), and achieve >10× measured native speedup on `max_window_sum`.
+
 ---
 
 <!-- Template for new entries:

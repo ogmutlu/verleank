@@ -1,13 +1,13 @@
 # STATUS.md — Antigravity Progress & Handoff State
 
-* **Active Phase:** Phase 3 (AI Optimization & Proof Loop in `agent/`) **COMPLETE** — Ready for Phase 4 (Native C FFI Export, Python Drop-In & Binary PBT in `ffi_gen`)
+* **Active Phase:** **ALL PHASES COMPLETE** (Phase 1, Phase 2, Phase 2.5, Phase 3, and Phase 4)
 * **Pinned Toolchain:** `leanprover/lean4:v4.36.0` (commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Lake `5.0.0-src+611c117`)
 * **Pinned `Plausible`:** `leanprover-community/plausible` @ `v4.36.0` (`054b228ce0ac61d767c6e71ba73a24728f191b72`)
 * **Python Environment:** `uv 0.12.21` (`python/pyproject.toml` + `python/uv.lock` -> `python/.venv`, Python 3.13.5, `ty 1.1.0`, `hypothesis 6.170.28`, `pytest 9.2.0`; no `mypy`/`pyright`)
 * **Last Verification Gate Runs:**
-  * `./scripts/verify_lean.sh` — **PASS** (exit code `0`, 85 jobs, kernel accepted with `{Classical.choice, propext, Quot.sound}`, 25/25 `Plausible` PBT passed)
+  * `./scripts/verify_lean.sh` — **PASS** (exit code `0`, 90 jobs including `FFI`, kernel accepted with `{Classical.choice, propext, Quot.sound}`, 25/25 `Plausible` PBT passed)
   * `uv run --project python --offline ty check --project python --error-on-warning python/pyspec python/scripts python/tests agent` — **PASS** (`All checks passed!`)
-  * `uv run --project python --offline pytest -c python/pyproject.toml -v python/tests agent/tests` — **PASS** (`79 passed, 0 failed, 0 skipped`: 54 unit/checker/PBT/round-trip + 4 CPython-vs-Lean `#eval` differential + 10 ADT/`match`/self-hosting/bootstrap differential + 11 Phase 3 agent security-gate & dual-path end-to-end loop tests)
+  * `uv run --project python --offline pytest -c python/pyproject.toml -v python/tests agent/tests` — **PASS** (`88 passed, 0 failed, 0 skipped`: 54 unit/checker/PBT/round-trip + 4 CPython-vs-Lean `#eval` differential + 10 ADT/`match`/self-hosting/bootstrap differential + 11 Phase 3 agent security-gate & dual-path end-to-end loop + 9 Phase 4 native C FFI & binary PBT tests)
 
 ---
 
@@ -111,10 +111,11 @@
 * **Phase 1 (`Benchmarks.*`):** `isqrt_correct`, `binarySearch_correct`, `binarySearch_refines`, `sort_correct`, `prefixSums_correct`, `maxWindowSum_correct`, `maxWindowSum_refines`, `pyTransform_correct`, `pyTransform_refines`, `reach_correct` — all `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, warnings `[]`.
 * **Phase 2 (`Benchmarks.PyRoundtrip.*`):** `isqrt_py_roundtrip`, `binary_search_py_roundtrip`, `binary_search_py_roundtrip_post`, `sort_py_roundtrip`, `prefix_sums_py_roundtrip`, `prefix_sums_py_roundtrip_post`, `max_window_sum_py_roundtrip`, `py_div_indexing_py_roundtrip`, `graph_reachability_py_roundtrip` — all `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, warnings `[]`.
 * **Phase 2.5 (`Benchmarks.TranspilerProof.*`):** `lower_expr_no_raw_divmod`, `transpile_module_no_raw_divmod`, `lower_expr_pure_no_lifting`, `transpile_module_boundary_sound` (`[propext, Quot.sound]`), and `lower_expr_preserves_semantics` (`[propext, Classical.choice, Quot.sound]`) — all `trust: "standard"`, `non_standard_axioms: []`, `warnings: []`.
+* **Phase 4 (`FFI.Exports.*`):** `agPyTransform_eq_spec` — `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, `warnings: []`.
 
 ### `./scripts/verify_lean.sh` Output (Exit Code `0`)
 ```text
-Build completed successfully (85 jobs).
+Build completed successfully (90 jobs).
 Resolving dependencies
 Building and exporting
 Running Lean default kernel on solution
@@ -130,10 +131,13 @@ $ uv run --project python --offline ty check --project python --error-on-warning
 All checks passed!
 
 $ uv run --project python --offline pytest -c python/pyproject.toml -v python/tests/test_checker.py python/tests/test_pbt.py python/tests/test_roundtrip.py
-54 passed in 4.67s
+54 passed in 3.36s
 
 $ uv run --project python --offline pytest -c python/pyproject.toml -v python/tests/test_differential.py python/tests/test_transpiler_selfhost.py agent/tests/test_agent.py
 25 passed in 54.80s
+
+$ uv run --project python --offline pytest -c python/pyproject.toml -v python/tests/test_ffi.py
+9 passed in 15.64s
 ```
 
 ---
@@ -153,10 +157,16 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 
 ---
 
-## Next Agent Starting Point (Phase 4: Native C FFI Export, Python Drop-In & Binary PBT)
-1. Create `lean/FFI/` and `python/pyspec/ffi_gen.py` to auto-generate:
-   * Lean `@[export]` wrapper modules exposing verified `Impl.lean` functions with a clean C ABI (unboxed scalars `Int64`/`UInt64`/`Bool`, arbitrary-precision `Int` / `String` / `Array Int` marshaling, `Except PyError` error-code return channel).
-   * Minimal C runtime-initialization & marshaling shim (`lean_initialize_runtime_module`, refcount-safe `lean_array_*` / `lean_sarray_*` conversion, zero memory leaks).
-   * Typed Python `ctypes`/`cffi` drop-in module matching the original `spec.py` function signatures and Python exception types (`ZeroDivisionError`, `IndexError`, `ValueError`, `KeyError`).
-2. Compile and link verified Lean implementations into native `.so` shared libraries (`lake` + `leanc` / `cc`) and hook `pyspec.pbt` directly onto the compiled shared library to verify executable `@ensures` clauses and run differential Hypothesis fuzzing against the naive Python spec.
-3. Add end-to-end Phase 4 tests verifying drop-in replacement, exception parity, memory safety, and measured native speedup on representative benchmarks (`isqrt`, `binary_search`, `sort`, `prefix_sums`, `py_div_indexing`).
+## Phase 4 Checklist: Native C FFI Export, Python Drop-In & Binary PBT (COMPLETE)
+
+### Lean 4.36.0 C ABI, Codegen & Shared-Library Builder
+- [x] `lean/FFI/ag_runtime.h`: Self-contained Lean 4.36.0 C runtime initialization (`ag_init_lean_module`) and refcount-safe marshaling helpers (`int64_t`/`uint64_t`/`Bool`/`String`/`Array Int`/`Array Nat`/CSR `Graph`/`Option`/`Except PyError` -> `AG_ERR_*`).
+- [x] `lean/FFI/Exports.lean` + `lean/FFI.lean` + `lean/lakefile.toml`: Verified `@[export]` wrappers for all 6 Phase 1 benchmarks (`ag_isqrt`, `ag_binary_search`, `ag_sort`, `ag_prefix_sums`, `ag_max_window_sum`, `ag_py_transform` with `theorem agPyTransform_eq_spec`, `ag_reach`), added as `[[lean_lib]] name = "FFI"` in `defaultTargets` (keeping `SpecCore` untouched and `PyCompat`-free).
+- [x] `python/pyspec/ffi_gen.py`: Deterministic generators (`generate_lean_exports`, `generate_c_shim`, `generate_python_wrapper` passing `ty --error-on-warning`), transitive `.lake/build/ir/**/*.c` discovery, automatic `initialize_*` detection, `cc -shared -fPIC -O2` RPATH `.so`/`.dylib` builder (`build_shared_library`), and `BENCHMARKS_FFI_SPEC` preset.
+- [x] `python/pyspec/pbt.py`: Added `check_compiled_binary` hooking Hypothesis contract PBT and optional naive-spec differential fuzzing directly onto compiled `.so`/`.dylib` wrappers.
+- [x] `python/tests/test_ffi.py`: 9 tests covering deterministic `ty`-clean codegen, Hypothesis binary PBT & differential fuzzing across all 6 compiled benchmarks, exact CPython exception parity (`IndexError`, `ZeroDivisionError`, `ValueError`, `KeyError`), >10× measured native speedup on `max_window_sum`, fresh standalone `emit_lean_exports=True` compilation (`str`, `list[nat]`, fallible `Except`), and a 5,000-iteration marshaling stress loop.
+
+---
+
+## Project Status Summary
+All planned phases in `PLAN.md` (Phases 1, 2, 2.5, 3, and 4) are complete and 100% green across Lean (`./scripts/verify_lean.sh`) and Python (`uv` + `ty` + `pytest`). Future extensions can build directly on this foundation (e.g., live LLM benchmark runs via `python -m agent run`, extending `TranspilerCore` semantic preservation to full statements, or exporting additional `pyspec` ADT types across C FFI).
