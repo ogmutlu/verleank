@@ -1,7 +1,7 @@
 """End-to-end Phase 2 round-trip tests across all 6 Python benchmark specifications.
 
 Verifies for every benchmark in `python/benchmarks/*.py`:
-1. Two-stage checker passes (`mypy --strict` Stage 1 + conservative AST Stage 2).
+1. Two-stage checker passes (`ty` Stage 1 + conservative AST Stage 2).
 2. `py2lean` output is 100% deterministic and matches `lean/GeneratedSpecs/<Name>.lean`.
 3. Strict `SpecCore` / `PyCompat` boundary: only `py_div_indexing.py` imports `PyCompat`.
 4. Hypothesis PBT (`pyspec.pbt.check_function`) passes on all executable clauses and
@@ -62,7 +62,7 @@ def test_benchmark_checker_and_deterministic_transpile(
     src_path = BENCH_DIR / py_name
     gen_path = GEN_DIR / lean_name
 
-    # Stage 1 (`mypy --strict`) + Stage 2 AST checks must succeed cleanly
+    # Stage 1 (`ty`) + Stage 2 AST checks must succeed cleanly
     check = check_file(src_path, run_stage1=True)
     assert check.ok, f"Checker failed for {py_name}: {[str(e) for e in check.all_errors]}"
 

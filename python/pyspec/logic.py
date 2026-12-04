@@ -1,6 +1,6 @@
 """Proof-only logical connectives, quantifiers, and mathematical containers for `pyspec`.
 
-Fully compatible with `mypy --strict` and `pyright`:
+Fully compatible with Astral `ty`:
 - `Prop` marks non-executable mathematical propositions (erased/skipped during PBT,
   translated 1-to-1 to Lean `Prop`).
 - `PropLike = bool | Prop` allows mixing executable `bool` clauses with proof-only `Prop` clauses.

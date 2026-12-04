@@ -1,4 +1,4 @@
-"""Stage 1 (`ty` default + `mypy` optional) and Stage 2 (AST soundness, aliasing, positivity) checker tests."""
+"""Stage 1 (`ty`) and Stage 2 (AST soundness, aliasing, positivity) checker tests."""
 
 from __future__ import annotations
 
@@ -144,16 +144,6 @@ def forgot_return(x: int) -> int:
         return x
 """
     res = check_source(src, run_stage1=True)
-    assert not res.ok
-    assert any(e.code == "E_STAGE1_TYPE" for e in res.stage1_errors)
-
-
-def test_stage1_mypy_fallback_supported() -> None:
-    src = """
-def bad_ret(x: int) -> str:
-    return x + 1
-"""
-    res = check_source(src, run_stage1=True, type_checker="mypy")
     assert not res.ok
     assert any(e.code == "E_STAGE1_TYPE" for e in res.stage1_errors)
 

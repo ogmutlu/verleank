@@ -1,6 +1,6 @@
 """Specification decorators and loop-annotation helpers for `pyspec`.
 
-Decorators preserve the underlying function signature for `mypy --strict` / `pyright`
+Decorators preserve the underlying function signature for `ty`
 while attaching structured metadata (`SpecMetadata`) consumed by `pyspec.pbt` and
 `pyspec.transpiler`.
 """

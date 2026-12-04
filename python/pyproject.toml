@@ -12,10 +12,9 @@ dependencies = [
     "ty>=1.0.0",
 ]
 
-[project.optional-dependencies]
+[dependency-groups]
 dev = [
     "pytest>=8.0",
-    "mypy>=1.10",
 ]
 
 [tool.setuptools.packages.find]
@@ -23,11 +22,11 @@ where = ["."]
 include = ["pyspec*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["."]
+testpaths = ["tests", "../agent/tests"]
+pythonpath = [".", ".."]
 
 [tool.ty.environment]
-extra-paths = ["."]
+extra-paths = [".", ".."]
 python-version = "3.11"
 
 [tool.ty.rules]
@@ -36,10 +35,3 @@ possibly-unresolved-reference = "error"
 possibly-missing-attribute = "error"
 blanket-ignore-comment = "error"
 truthiness-test-of-none-union = "error"
-
-[tool.mypy]
-mypy_path = "."
-strict = true
-python_version = "3.11"
-warn_unreachable = true
-show_error_codes = true
