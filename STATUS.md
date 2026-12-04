@@ -1,14 +1,13 @@
-# STATUS.md — pyverean Progress & Handoff State
+# STATUS.md — verleank Progress & Handoff State
 
-* **Active Phase:** **Phases 1–4 COMPLETE + Transpiler Slice 1 COMPLETE + SAT Solver Step 0 READY**
+* **Active phase** Phases 1–4, Transpiler Slice 2, the native backend, and the CLI are complete. SAT Step 1 is ready to start.
 * **Pinned Toolchain:** `leanprover/lean4:v4.36.0` (commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Lake `5.0.0-src+611c117`)
 * **Pinned `Plausible`:** `leanprover-community/plausible` @ `v4.36.0` (`054b228ce0ac61d767c6e71ba73a24728f191b72`)
 * **Python Environment:** `uv 0.12.21` (`python/pyproject.toml` + `python/uv.lock` -> `python/.venv`, Python 3.13.5, `ty 1.1.0`, `hypothesis 6.170.28`, `pytest 9.2.0`; no `mypy`/`pyright`)
-* **Last Verification Gate Runs:**
-  * `./scripts/verify_lean.sh` — **PASS** (exit code `0`, 92 jobs including `GeneratedSpecs.SatSolver`, `Benchmarks.TranspilerProof`, and `FFI`; independent `bwrap` kernel replay accepted with `{Classical.choice, propext, Quot.sound}`; `30/30` `Plausible` PBT passed)
-  * `uv run --project python --offline ty check --project python --error-on-warning python/pyspec python/scripts python/tests agent` — **PASS** (`All checks passed!`)
-  * `uv run --project python --offline pytest -c python/pyproject.toml -v python/tests/test_checker.py python/tests/test_pbt.py python/tests/test_roundtrip.py python/tests/test_sat_pbt.py` — **PASS** (`59 passed, 0 failed`)
-  * `uv run --project python --offline pytest -c python/pyproject.toml -v python/tests/test_transpiler_pbt.py python/tests/test_transpiler_selfhost.py` — **PASS** (`17 passed, 0 failed`, including real Lean 4.36.0 execution vs. CPython and CPython-vs-Lean bootstrap differential test)
+* **Latest verification gates**
+  * `./scripts/verify_lean.sh` exited 0 after 94 build jobs. Independent kernel replay accepted `propext`, `Classical.choice`, and `Quot.sound` only. Plausible reported 37 passed and 0 failed.
+  * `uv run --project python --offline --frozen --no-sync ty check --project python --error-on-warning python/pyspec python/verleank python/scripts python/tests agent` reported `All checks passed!`.
+  * `uv run --project python --offline --frozen --no-sync pytest -c python/pyproject.toml -v python/tests agent/tests` reported 123 passed in 449.52s.
 
 ---
 
@@ -115,7 +114,7 @@
 * **Phase 1 (`Benchmarks.*`):** `isqrt_correct`, `binarySearch_correct`, `binarySearch_refines`, `sort_correct`, `prefixSums_correct`, `maxWindowSum_correct`, `maxWindowSum_refines`, `pyTransform_correct`, `pyTransform_refines`, `reach_correct` — all `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, warnings `[]`.
 * **Phase 2 (`Benchmarks.PyRoundtrip.*`):** `isqrt_py_roundtrip`, `binary_search_py_roundtrip`, `binary_search_py_roundtrip_post`, `sort_py_roundtrip`, `prefix_sums_py_roundtrip`, `prefix_sums_py_roundtrip_post`, `max_window_sum_py_roundtrip`, `py_div_indexing_py_roundtrip`, `graph_reachability_py_roundtrip` — all `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, warnings `[]`.
 * **Phase 2.5 & Transpiler Slice 1 (`Benchmarks.TranspilerProof.*`):** `lower_expr_no_raw_divmod`, `transpile_module_no_raw_divmod`, `lower_expr_pure_no_lifting`, `transpile_module_boundary_sound` (`[propext, Quot.sound]`), and `lower_expr_preserves_semantics`, `lower_stmt_preserves_semantics`, `lower_stmts_preserves_semantics`, `transpile_func_preserves_semantics` (`[propext, Classical.choice, Quot.sound]`) — all `trust: "standard"`, `non_standard_axioms: []`, `warnings: []`.
-* **Phase 4 (`FFI.Exports.*`):** `pyvereanPyTransform_eq_spec` — `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, `warnings: []`.
+* **Phase 4 (`FFI.Exports.*`):** `verleankPyTransform_eq_spec` — `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, `warnings: []`.
 
 ### `./scripts/verify_lean.sh` Output (Exit Code `0`)
 ```text
@@ -161,8 +160,8 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 ## Phase 4 Checklist: Native C FFI Export, Python Drop-In & Binary PBT (COMPLETE)
 
 ### Lean 4.36.0 C ABI, Codegen & Shared-Library Builder
-- [x] `lean/FFI/pyverean_runtime.h`: Self-contained Lean 4.36.0 C runtime initialization (`pyverean_init_lean_module`) and refcount-safe marshaling helpers (`int64_t`/`uint64_t`/`Bool`/`String`/`Array Int`/`Array Nat`/CSR `Graph`/`Option`/`Except PyError` -> `PYVEREAN_ERR_*`).
-- [x] `lean/FFI/Exports.lean` + `lean/FFI.lean` + `lean/lakefile.toml`: Verified `@[export]` wrappers for all 6 Phase 1 benchmarks (`pyverean_isqrt`, `pyverean_binary_search`, `pyverean_sort`, `pyverean_prefix_sums`, `pyverean_max_window_sum`, `pyverean_py_transform` with `theorem pyvereanPyTransform_eq_spec`, `pyverean_reach`), added as `[[lean_lib]] name = "FFI"` in `defaultTargets` (keeping `SpecCore` untouched and `PyCompat`-free).
+- [x] `lean/FFI/verleank_runtime.h`: Self-contained Lean 4.36.0 C runtime initialization (`verleank_init_lean_module`) and refcount-safe marshaling helpers (`int64_t`/`uint64_t`/`Bool`/`String`/`Array Int`/`Array Nat`/CSR `Graph`/`Option`/`Except PyError` -> `VERLEANK_ERR_*`).
+- [x] `lean/FFI/Exports.lean` + `lean/FFI.lean` + `lean/lakefile.toml`: Verified `@[export]` wrappers for all 6 Phase 1 benchmarks (`verleank_isqrt`, `verleank_binary_search`, `verleank_sort`, `verleank_prefix_sums`, `verleank_max_window_sum`, `verleank_py_transform` with `theorem verleankPyTransform_eq_spec`, `verleank_reach`), added as `[[lean_lib]] name = "FFI"` in `defaultTargets` (keeping `SpecCore` untouched and `PyCompat`-free).
 - [x] `python/pyspec/ffi_gen.py`: Deterministic generators (`generate_lean_exports`, `generate_c_shim`, `generate_python_wrapper` passing `ty --error-on-warning`), transitive `.lake/build/ir/**/*.c` discovery, automatic `initialize_*` detection, `cc -shared -fPIC -O2` RPATH `.so`/`.dylib` builder (`build_shared_library`), and `BENCHMARKS_FFI_SPEC` preset.
 - [x] `python/pyspec/pbt.py`: Added `check_compiled_binary` hooking Hypothesis contract PBT and optional naive-spec differential fuzzing directly onto compiled `.so`/`.dylib` wrappers.
 - [x] `python/tests/test_ffi.py`: 9 tests covering deterministic `ty`-clean codegen, Hypothesis binary PBT & differential fuzzing across all 6 compiled benchmarks, exact CPython exception parity (`IndexError`, `ZeroDivisionError`, `ValueError`, `KeyError`), >10× measured native speedup on `max_window_sum`, fresh standalone `emit_lean_exports=True` compilation (`str`, `list[nat]`, fallible `Except`), and a 5,000-iteration marshaling stress loop.
@@ -205,7 +204,7 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 
 ## Native transpiler backend
 
-- `pyspec.transpiler_native.build_native_transpiler(out_dir)` compiles and loads the pyverean shared library. Pass the returned object as `backend` to `transpile_source` or `transpile_file`.
+- `pyspec.transpiler_native.build_native_transpiler(out_dir)` compiles and loads the verleank shared library. Pass the returned object as `backend` to `transpile_source` or `transpile_file`.
 - The native backend emitted byte-for-byte matches for all eight committed `GeneratedSpecs` modules. The focused run reported 45 passed in 64.61s, including the bootstrap, Hypothesis comparisons, and FFI cases for Unicode, NUL, large integers, invalid input, and both benchmark/transpiler library load orders.
 - `./scripts/verify_lean.sh` exited 0 with 94 build jobs. Independent kernel replay accepted only `propext`, `Classical.choice`, and `Quot.sound`. Plausible reported 37 passed and 0 failed.
 - `lean_verify` audited 143 benchmark, round-trip, and transpiler theorems with standard axioms and no issues. It also reported standard axioms for `FFI.Transpiler.transpileJson` and flagged its `Lean.Elab` import for the JSON derivations. The offline `ty` check passed.
@@ -213,24 +212,31 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 
 ## Runtime and package naming
 
-- The runtime header is `lean/FFI/pyverean_runtime.h`. The C ABI uses the `pyverean_` prefix, and the Lake package is `pyverean` on the same pinned toolchain and dependency revisions.
-- The rebuilt native backend reproduced all eight generated Lean files byte for byte. `lean_verify` audited `FFI.Exports.pyvereanPyTransform_eq_spec` with standard axioms and no warnings. The offline `ty` check passed.
+- The runtime header is `lean/FFI/verleank_runtime.h`. The C ABI uses the `verleank_` prefix, and the Lake package is `verleank` on the same pinned toolchain and dependency revisions.
+- The rebuilt native backend reproduced all eight generated Lean files byte for byte. `lean_verify` audited `FFI.Exports.verleankPyTransform_eq_spec` with standard axioms and no warnings. The offline `ty` check passed.
 - `./scripts/verify_lean.sh` exited 0 after rebuilding 94 Lake jobs. Kernel replay accepted only `propext`, `Classical.choice`, and `Quot.sound`, and Plausible reported 37 passed and 0 failed. The full Python and agent suite reported 122 passed in 439.31s.
 
-## `pyverean` User CLI & Spec Writing Guide (COMPLETE)
+## `verleank` User CLI & Spec Writing Guide (COMPLETE)
 
 - [x] `python/pyspec/decorators.py`, `python/pyspec/__init__.py`, `python/pyspec/checker.py`, `python/pyspec/pbt.py`: Added `@target` (optional `ffi`, `pbt_relation`) and `@oracle(for_=...)` decorators and `reference_fn` support in `check_compiled_binary`.
-- [x] `python/pyverean/` (`manifest.py`, `analyze.py`, `prompt_gen.py`, `scaffold.py`, `pbt_runner.py`, `ffi_cmd.py`, `audit.py`, `scanner.py`, `cli.py`, `__main__.py`) + `pyverean` console script in `python/pyproject.toml`:
-  - `pyverean init <dir> [--from python|lean] [--direct] [--transpiler python|native]`
-  - `pyverean sync [dir] [--transpiler python|native]` (validates spec, detects `body`/`contract`/`oracle` with exact `Prop` line cause & `forall_in_range` tip, locks `GeneratedSpec.lean`/`Challenge.lean`/`comparator.json` with SHA-256, scaffolds `pbt/test_spec_pbt.py` + `lean/PBT.lean`, writes manual `prompts/agent_task.md`)
-  - `pyverean pbt [dir] [--python] [--lean] [--ffi]`
-  - `pyverean prompt [dir] [--print | --copy]`
-  - `pyverean ffi [dir] [--bench] [--allow-unverified]` (builds `dist/lib<pkg>.so` + `ty`-clean `dist/<pkg>_ffi.py`, records `Impl.lean` SHA-256, runs binary PBT & optional speedup benchmark)
-  - `pyverean audit [dir] [--json] [--transpiler python|native]` (7-stage zero-trust gate: SHA-256 locks, deterministic re-transpilation, source-escape scan, `lake build`, biconditional `↔` `SpecEquiv` + `#print axioms`, independent `lake check` kernel replay, `bwrap` `lake comparator`, Lean `Plausible` + Python Hypothesis PBT, FFI staleness/`ty`/binary PBT, and TCB footprint report)
-  - `pyverean guide` (prints `docs/spec_guide.md`)
+- [x] `python/verleank/` (`manifest.py`, `analyze.py`, `prompt_gen.py`, `scaffold.py`, `pbt_runner.py`, `ffi_cmd.py`, `audit.py`, `scanner.py`, `cli.py`, `__main__.py`) + `verleank` console script in `python/pyproject.toml`:
+  - `verleank init <dir> [--from python|lean] [--direct] [--transpiler python|native]`
+  - `verleank sync [dir] [--transpiler python|native]` (validates spec, detects `body`/`contract`/`oracle` with exact `Prop` line cause & `forall_in_range` tip, locks `GeneratedSpec.lean`/`Challenge.lean`/`comparator.json` with SHA-256, scaffolds `pbt/test_spec_pbt.py` + `lean/PBT.lean`, writes manual `prompts/agent_task.md`)
+  - `verleank pbt [dir] [--python] [--lean] [--ffi]`
+  - `verleank prompt [dir] [--print | --copy]`
+  - `verleank ffi [dir] [--bench] [--allow-unverified]` (builds `dist/lib<pkg>.so` + `ty`-clean `dist/<pkg>_ffi.py`, records `Impl.lean` SHA-256, runs binary PBT & optional speedup benchmark)
+  - `verleank audit [dir] [--json] [--transpiler python|native]` (7-stage zero-trust gate: SHA-256 locks, deterministic re-transpilation, source-escape scan, `lake build`, biconditional `↔` `SpecEquiv` + `#print axioms`, independent `lake check` kernel replay, `bwrap` `lake comparator`, Lean `Plausible` + Python Hypothesis PBT, FFI staleness/`ty`/binary PBT, and TCB footprint report)
+  - `verleank guide` (prints `docs/spec_guide.md`)
 - [x] `docs/spec_guide.md`: Concise 1-page Spec Writing Guide covering `@target`/`@spec`/`@oracle`, `bool` vs. `Prop`, strict `pyspec` rules, and idiomatic `Spec.lean` guidelines.
 - [x] `python/tests/test_cli.py`: 3 comprehensive end-to-end tests (`3 passed in 5m27s`) covering mixed `@target`+`@oracle` Step 0 analysis & PBT, full Python-origin lifecycle with `--transpiler native` `.so` parity + idiomatic `Spec` + biconditional `SpecEquiv` + FFI `.so` + full `audit` + 4 anti-cheating rejections (tampered `spec.py`, `native_decide` escape, weakened one-way `SpecEquiv`, stale `.so`), and full Lean-origin lifecycle (`init --from lean -> sync -> pbt -> audit`).
-- [x] `uv run --project python --offline ty check --project python --error-on-warning python/pyspec python/pyverean python/scripts python/tests agent`: `All checks passed!`; pure Python test suites: `59 passed in 3.52s`.
+- [x] `uv run --project python --offline ty check --project python --error-on-warning python/pyspec python/verleank python/scripts python/tests agent`: `All checks passed!`; pure Python test suites: `59 passed in 3.52s`.
+
+## verleank rename
+
+- The installed command and distribution are `verleank`. The Lake package is `verleank`, the runtime header is `lean/FFI/verleank_runtime.h`, and the C ABI uses the `verleank_` prefix.
+- The legacy project regression covers manifest and lock migration, generated scaffold refresh, preservation of a handwritten proof file, and rejection of a missing current lock. The focused CLI run reported 2 passed in 1.57s.
+- The offline `uv` lock update changed only the editable distribution entry. The installed `verleank --help` and the repo-wide `ty` check passed.
+- The rebuilt `libverleank_transpiler.so` reproduced all eight regenerated Lean specs byte for byte. `lean_verify` audited 143 benchmark, round-trip, and transpiler theorems with standard axioms and no issues. It also checked `FFI.Exports.verleankPyTransform_eq_spec` and `GeneratedSpecs.SatSolver.eval_lit` with standard axioms and no warnings.
 
 ## SAT Solver Project — Step 0 Checkpoint (READY FOR STEP 1)
 

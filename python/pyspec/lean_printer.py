@@ -455,7 +455,7 @@ def _print_stmts(stmts: list[LeanStmt], indent: int, defined: set[str]) -> list[
                 out.extend(_print_stmts(right_stmts, indent + 4, set(defined)))
                 out.append(f"{pad}    pure {print_expr(right)}")
             case LSIf(cond, then_body, else_body):
-                fact = "«pyverean bounds» : " if _uses_proven_index((then_body, else_body)) else ""
+                fact = "«index bounds» : " if _uses_proven_index((then_body, else_body)) else ""
                 out.append(f"{pad}if {fact}{print_expr(cond)} then")
                 out.extend(_print_stmts(then_body, indent + 2, set(defined)) or [f"{pad}  pure ()"])
                 if else_body:

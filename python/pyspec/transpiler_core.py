@@ -533,7 +533,7 @@ class PyParam:
     ty: PyType
 
 
-# Definitional logic in pyverean is shared across the executable IR boundary.
+# Definitional logic in verleank is shared across the executable IR boundary.
 # The same term tree describes the contract before and after parameter-type lowering.
 @dataclass(frozen=True)
 class LogicName:

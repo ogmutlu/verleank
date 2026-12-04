@@ -46,7 +46,7 @@ def valid_cnf (cnf : CNF) : Bool := Id.run do
 
 /-- Evaluate a single literal under a total Boolean assignment. -/
 def eval_lit (lit : Lit) (assign : Array (Bool)) : Bool := Id.run do
-  if «pyverean bounds» : ((decide (((lit).var) < (0))) || (decide (((lit).var) ≥ (((assign).size : Int))))) then
+  if «index bounds» : ((decide (((lit).var) < (0))) || (decide (((lit).var) ≥ (((assign).size : Int))))) then
     return false
   else
     let mut val := ((((assign)[Int.toNat ((lit).var)]?).get (by have hi : Int.toNat ((lit).var) < (assign).size := (by simp_all only [Bool.or_eq_true, decide_eq_true_eq, not_or]; omega); simp [hi])) : Bool)

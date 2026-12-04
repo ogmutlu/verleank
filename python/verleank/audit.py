@@ -1,4 +1,4 @@
-"""Zero-trust final auditor (`pyverean audit`) with TCB footprint reporting.
+"""Zero-trust final auditor (`verleank audit`) with TCB footprint reporting.
 
 Runs seven independent verification checks:
 1. SHA-256 lock verification of user spec, `GeneratedSpec.lean`, `Challenge.lean`, `comparator.json`.
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from pyspec.transpiler import transpile_file
-from pyverean.manifest import (
+from verleank.manifest import (
     ProjectManifest,
     TranspilerMode,
     load_locks,
@@ -30,15 +30,16 @@ from pyverean.manifest import (
     sha256_file,
     verify_locks,
 )
-from pyverean.pbt_runner import run_lean_pbt, run_python_pbt
-from pyverean.scaffold import (
+from verleank.pbt_runner import run_lean_pbt, run_python_pbt
+from verleank.scaffold import (
     PLACEHOLDER_MARKER,
     REPO_ROOT,
     _lean_args,
     _lean_binders,
+    has_scaffold_marker,
     resolve_transpiler_backend,
 )
-from pyverean.scanner import ALLOWED_STANDARD_AXIOMS, parse_print_axioms, scan_banned_constructs
+from verleank.scanner import ALLOWED_STANDARD_AXIOMS, parse_print_axioms, scan_banned_constructs
 
 _SPECCORE_PREDICATES: tuple[str, ...] = (
     "Sorted",
@@ -91,7 +92,7 @@ class TCBFootprint:
 
 @dataclass
 class AuditReport:
-    """Full structured output of `pyverean audit`."""
+    """Full structured output of `verleank audit`."""
 
     project_name: str
     origin: str
@@ -134,7 +135,7 @@ class AuditReport:
     def format_text(self) -> str:
         verdict = "PASS" if self.passed else "FAIL"
         lines: list[str] = [
-            f"=== pyverean Audit Report: {self.project_name} ({self.origin}) — {verdict} ===",
+            f"=== verleank Audit Report: {self.project_name} ({self.origin}) — {verdict} ===",
             "",
         ]
         for c in self.checks:
@@ -248,7 +249,7 @@ def audit_project(
     transpiler: TranspilerMode | None = None,
     timeout_s: float = 240.0,
 ) -> AuditReport:
-    """Run all seven zero-trust audit checks on a pyverean project."""
+    """Run all seven zero-trust audit checks on a verleank project."""
     proj_dir = project_dir.resolve()
     manifest = load_manifest(proj_dir)
     transpiler_mode: TranspilerMode = transpiler if transpiler is not None else manifest.transpiler
@@ -379,7 +380,7 @@ def audit_project(
             all_violations.append(f"Missing required Lean file: {rel}")
             continue
         src = p.read_text(encoding="utf-8")
-        if PLACEHOLDER_MARKER in src:
+        if has_scaffold_marker(src, PLACEHOLDER_MARKER):
             all_violations.append(f"{rel}: still contains unfinished `{PLACEHOLDER_MARKER}` stub.")
         viols = scan_banned_constructs(src, rel, allow_pycompat=manifest.uses_pycompat)
         for v in viols:
@@ -446,7 +447,7 @@ def audit_project(
 
     # 4b: SpecEquiv biconditional signature check + `#print axioms` (fast fail before `lake check`)
     audit_src, decls_to_audit = _render_equiv_and_axiom_audit_file(manifest)
-    tmp_audit = lean_dir / "_PyvereanAuditCheck.lean"
+    tmp_audit = lean_dir / "_verleankAuditCheck.lean"
     tmp_audit.write_text(audit_src, encoding="utf-8")
     try:
         ax_proc = subprocess.run(
@@ -520,7 +521,7 @@ def audit_project(
                 AuditCheck(
                     name="ffi_binary_integrity",
                     passed=False,
-                    summary="Compiled FFI binary is stale (does not match audited `Impl.lean` SHA-256). Re-run `pyverean ffi`.",
+                    summary="Compiled FFI binary is stale (does not match audited `Impl.lean` SHA-256). Re-run `verleank ffi`.",
                 )
             )
             return report
@@ -640,7 +641,7 @@ def audit_project(
                 AuditCheck(
                     name="ffi_binary_integrity",
                     passed=False,
-                    summary="Compiled FFI binary is stale (does not match audited `Impl.lean` SHA-256). Re-run `pyverean ffi`.",
+                    summary="Compiled FFI binary is stale (does not match audited `Impl.lean` SHA-256). Re-run `verleank ffi`.",
                 )
             )
         else:
@@ -684,7 +685,7 @@ def audit_project(
                 name="ffi_binary_integrity",
                 passed=True,
                 skipped=True,
-                summary="FFI binary not built yet (`pyverean ffi` optional).",
+                summary="FFI binary not built yet (`verleank ffi` optional).",
             )
         )
 

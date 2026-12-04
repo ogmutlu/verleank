@@ -1,4 +1,4 @@
-"""Project manifest (`pyverean.toml`) and SHA-256 lockfile (`.pyverean/locks.json`)."""
+"""Project manifest (`verleank.toml`) and SHA-256 lockfile (`.verleank/locks.json`)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,9 @@ ContractKind = Literal["bool", "prop", "none"]
 PBTRelationKind = Literal["exact", "contract_and_status"]
 TranspilerMode = Literal["python", "native"]
 
+_MANIFEST_NAME = "verleank.toml"
+_LEGACY_MANIFEST_NAME = "pyverean.toml"
+
 
 def sha256_text(text: str) -> str:
     """Return hex SHA-256 digest of UTF-8 text."""
@@ -28,7 +31,7 @@ def sha256_file(path: Path) -> str:
 
 @dataclass
 class TargetSpec:
-    """Single verified entrypoint declared via `@target` (Python) or `pyverean.toml` (Lean)."""
+    """Single verified entrypoint declared via `@target` (Python) or `verleank.toml` (Lean)."""
 
     name: str
     body: BodyKind
@@ -58,7 +61,7 @@ class TargetSpec:
 
 @dataclass
 class ProjectManifest:
-    """Typed representation of `<project>/pyverean.toml`."""
+    """Typed representation of `<project>/verleank.toml`."""
 
     name: str
     origin: OriginKind
@@ -101,7 +104,7 @@ class ProjectManifest:
 
 @dataclass
 class LockState:
-    """SHA-256 locks stored in `<project>/.pyverean/locks.json`."""
+    """SHA-256 locks stored in `<project>/.verleank/locks.json`."""
 
     files: dict[str, str] = field(default_factory=dict)  # relpath -> sha256
     ffi_impl_sha256: str | None = None
@@ -140,7 +143,7 @@ def _toml_pair_list(pairs: list[tuple[str, str]]) -> str:
 def dump_manifest(manifest: ProjectManifest) -> str:
     """Render `ProjectManifest` deterministically as clean TOML."""
     lines: list[str] = [
-        "# pyverean project manifest — updated by `pyverean sync`",
+        "# verleank project manifest — updated by `verleank sync`",
         "[project]",
         f"name = {_toml_str(manifest.name)}",
         f"origin = {_toml_str(manifest.origin)}",
@@ -181,17 +184,24 @@ def dump_manifest(manifest: ProjectManifest) -> str:
     return "\n".join(lines) + "\n"
 
 
+def manifest_path(project_dir: Path) -> Path:
+    """Find the current project manifest, including projects created before the rename."""
+    current = project_dir / _MANIFEST_NAME
+    legacy = project_dir / _LEGACY_MANIFEST_NAME
+    return legacy if not current.exists() and legacy.exists() else current
+
+
 def save_manifest(project_dir: Path, manifest: ProjectManifest) -> Path:
-    path = project_dir / "pyverean.toml"
+    path = project_dir / _MANIFEST_NAME
     path.write_text(dump_manifest(manifest), encoding="utf-8")
     return path
 
 
 def load_manifest(project_dir: Path) -> ProjectManifest:
-    path = project_dir / "pyverean.toml"
+    path = manifest_path(project_dir)
     if not path.exists():
         raise FileNotFoundError(
-            f"Not a pyverean project (missing {path}). Run `pyverean init <dir>` first."
+            f"Not a verleank project (missing {path}). Run `verleank init <dir>` first."
         )
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
     proj = raw.get("project", {})
@@ -251,7 +261,7 @@ def load_manifest(project_dir: Path) -> ProjectManifest:
 
 
 def locks_path(project_dir: Path) -> Path:
-    return project_dir / ".pyverean" / "locks.json"
+    return project_dir / f".{manifest_path(project_dir).stem}" / "locks.json"
 
 
 def save_locks(project_dir: Path, locks: LockState) -> Path:
@@ -265,7 +275,7 @@ def load_locks(project_dir: Path) -> LockState:
     lp = locks_path(project_dir)
     if not lp.exists():
         raise FileNotFoundError(
-            f"Missing lockfile {lp}. Run `pyverean sync` before auditing."
+            f"Missing lockfile {lp}. Run `verleank sync` before auditing."
         )
     return LockState.from_json(lp.read_text(encoding="utf-8"))
 

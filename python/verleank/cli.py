@@ -1,13 +1,13 @@
-"""Command-line interface for `pyverean` verified Python/Lean projects.
+"""Command-line interface for `verleank` verified Python/Lean projects.
 
 Commands:
-  pyverean init <dir> [--from python|lean] [--name NAME] [--direct] [--force]
-  pyverean sync [dir] [--no-compile]
-  pyverean pbt [dir] [--python] [--lean] [--ffi]
-  pyverean prompt [dir] [--print | --copy]
-  pyverean ffi [dir] [--bench] [--allow-unverified] [--no-pbt]
-  pyverean audit [dir] [--json] [--skip-pbt]
-  pyverean guide
+  verleank init <dir> [--from python|lean] [--name NAME] [--direct] [--force]
+  verleank sync [dir] [--no-compile]
+  verleank pbt [dir] [--python] [--lean] [--ffi]
+  verleank prompt [dir] [--print | --copy]
+  verleank ffi [dir] [--bench] [--allow-unverified] [--no-pbt]
+  verleank audit [dir] [--json] [--skip-pbt]
+  verleank guide
 """
 
 from __future__ import annotations
@@ -19,12 +19,12 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from pyverean.audit import audit_project, format_audit_json
-from pyverean.ffi_cmd import build_project_ffi
-from pyverean.manifest import OriginKind, TargetSpec, TranspilerMode, load_manifest
-from pyverean.pbt_runner import run_pbt
-from pyverean.prompt_gen import write_agent_prompt
-from pyverean.scaffold import REPO_ROOT, init_project, sync_project
+from verleank.audit import audit_project, format_audit_json
+from verleank.ffi_cmd import build_project_ffi
+from verleank.manifest import OriginKind, TargetSpec, TranspilerMode, load_manifest
+from verleank.pbt_runner import run_pbt
+from verleank.prompt_gen import write_agent_prompt
+from verleank.scaffold import REPO_ROOT, init_project, sync_project
 
 SPEC_GUIDE_PATH = REPO_ROOT / "docs" / "spec_guide.md"
 
@@ -68,15 +68,15 @@ def _cmd_init(args: argparse.Namespace) -> int:
         transpiler=transpiler_mode,
         force=args.force,
     )
-    print(f"Initialized pyverean project `{manifest.name}` ({origin}) at {proj_dir.resolve()}")
+    print(f"Initialized verleank project `{manifest.name}` ({origin}) at {proj_dir.resolve()}")
     if origin == "python":
         print(f"  1. Edit your specification: {proj_dir / 'spec' / 'spec.py'}")
     else:
         print(f"  1. Edit your specification: {proj_dir / 'lean' / 'Spec.lean'}")
-    print(f"  2. Run: pyverean sync {proj_dir}")
-    print(f"  3. Run: pyverean pbt {proj_dir}")
-    print(f"  4. Hand prompt to your agent: pyverean prompt {proj_dir} --copy")
-    print(f"  5. Verify everything: pyverean audit {proj_dir}")
+    print(f"  2. Run: verleank sync {proj_dir}")
+    print(f"  3. Run: verleank pbt {proj_dir}")
+    print(f"  4. Hand prompt to your agent: verleank prompt {proj_dir} --copy")
+    print(f"  5. Verify everything: verleank audit {proj_dir}")
     return 0
 
 
@@ -208,12 +208,12 @@ def _cmd_guide(_args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="pyverean",
+        prog="verleank",
         description="Verified Python/Lean specification, PBT, FFI, and audit CLI.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Create a new pyverean project directory")
+    p_init = sub.add_parser("init", help="Create a new verleank project directory")
     p_init.add_argument("dir", help="Path to new project directory")
     p_init.add_argument("--from", dest="origin", choices=["python", "lean"], default="python")
     p_init.add_argument("--name", default=None, help="Optional project name (defaults to folder name)")
@@ -283,7 +283,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_audit.set_defaults(func=_cmd_audit)
 
-    p_guide = sub.add_parser("guide", help="Print the pyverean Spec Writing Guide")
+    p_guide = sub.add_parser("guide", help="Print the verleank Spec Writing Guide")
     p_guide.set_defaults(func=_cmd_guide)
 
     return parser

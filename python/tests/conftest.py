@@ -1,4 +1,4 @@
-"""Shared fixtures for the transpiler backends in pyverean."""
+"""Shared fixtures for the transpiler backends in verleank."""
 
 import shutil
 from collections.abc import Callable
@@ -16,7 +16,7 @@ def native_transpiler(tmp_path_factory: pytest.TempPathFactory) -> NativeTranspi
         pytest.skip("Lean and Lake are required for native transpiler tests")
     if not any(shutil.which(name) for name in ("cc", "gcc", "clang")):
         pytest.skip("A C compiler is required for native transpiler tests")
-    return build_native_transpiler(tmp_path_factory.mktemp("pyverean_transpiler"))
+    return build_native_transpiler(tmp_path_factory.mktemp("verleank_transpiler"))
 
 
 @pytest.fixture(params=["verified", "native"])

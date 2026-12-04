@@ -1,4 +1,4 @@
-"""FFI shared-library builder and benchmarker (`pyverean ffi`)."""
+"""FFI shared-library builder and benchmarker (`verleank ffi`)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from pyspec.ffi_gen import (
     FFIType,
     build_shared_library,
 )
-from pyverean.manifest import (
+from verleank.manifest import (
     LockState,
     TargetSpec,
     load_locks,
@@ -27,9 +27,9 @@ from pyverean.manifest import (
     save_locks,
     sha256_file,
 )
-from pyverean.pbt_runner import PBTSuiteOutcome, run_python_pbt
-from pyverean.scaffold import PLACEHOLDER_MARKER
-from pyverean.scanner import scan_banned_constructs
+from verleank.pbt_runner import PBTSuiteOutcome, run_python_pbt
+from verleank.scaffold import PLACEHOLDER_MARKER, has_scaffold_marker
+from verleank.scanner import scan_banned_constructs
 
 _PY_TO_FFI_TYPE: dict[str, FFIType] = {
     "int": "int",
@@ -84,7 +84,7 @@ def _to_ffi_type(py_ty: str, lean_ty: str) -> FFIType:
     raise FFIBuildError(
         f"Type `{py_ty}` / `{lean_ty}` is not yet supported by automatic C FFI marshaling. "
         f"Supported types: {sorted(set(_PY_TO_FFI_TYPE.values()))}. "
-        "Set `ffi = false` on this target in `pyverean.toml` or write a custom export adapter."
+        "Set `ffi = false` on this target in `verleank.toml` or write a custom export adapter."
     )
 
 
@@ -118,7 +118,7 @@ def _sample_bench_args(t: TargetSpec) -> list[Any] | None:
         elif t_clean in ("bool", "Bool"):
             args.append(True)
         elif t_clean in ("str", "String"):
-            args.append("pyverean_benchmark_string")
+            args.append("verleank_benchmark_string")
         elif t_clean in ("list[int]", "Array Int", "Array (Int)", "list[nat]", "Array Nat", "Array (Nat)"):
             args.append([(i * 17 - 400) for i in range(400)])
         else:
@@ -134,11 +134,11 @@ def _run_ffi_benchmarks(
     spec_py = project_dir / "spec" / "spec.py"
     if not spec_py.exists():
         return []
-    spec_load = importlib.util.spec_from_file_location("_pyverean_bench_spec", spec_py)
+    spec_load = importlib.util.spec_from_file_location("_verleank_bench_spec", spec_py)
     if spec_load is None or spec_load.loader is None:
         return []
     spec_mod = importlib.util.module_from_spec(spec_load)
-    sys.modules["_pyverean_bench_spec"] = spec_mod
+    sys.modules["_verleank_bench_spec"] = spec_mod
     spec_load.loader.exec_module(spec_mod)
 
     native_mod = built.load_module()
@@ -190,9 +190,9 @@ def build_project_ffi(
     if not impl_path.exists():
         raise FFIBuildError(f"Missing {impl_path}. Implement `lean/Impl.lean` first.")
     impl_src = impl_path.read_text(encoding="utf-8")
-    if PLACEHOLDER_MARKER in impl_src:
+    if has_scaffold_marker(impl_src, PLACEHOLDER_MARKER):
         raise FFIBuildError(
-            f"{impl_path} is still a placeholder. Complete the Lean implementation before running `pyverean ffi`."
+            f"{impl_path} is still a placeholder. Complete the Lean implementation before running `verleank ffi`."
         )
 
     if not allow_unverified:
@@ -206,7 +206,9 @@ def build_project_ffi(
                 "Fix violations or pass `--allow-unverified`."
             )
         proof_path = lean_dir / "Proof.lean"
-        if not proof_path.exists() or PLACEHOLDER_MARKER in proof_path.read_text(encoding="utf-8"):
+        if not proof_path.exists() or has_scaffold_marker(
+            proof_path.read_text(encoding="utf-8"), PLACEHOLDER_MARKER
+        ):
             raise FFIBuildError(
                 "Refusing to build FFI before `lean/Proof.lean` is completed "
                 "(pass `--allow-unverified` to bypass for early testing)."
@@ -229,7 +231,7 @@ def build_project_ffi(
 
     ffi_targets = [t for t in manifest.targets if t.ffi]
     if not ffi_targets:
-        raise FFIBuildError("No targets have `ffi = true` in `pyverean.toml`.")
+        raise FFIBuildError("No targets have `ffi = true` in `verleank.toml`.")
 
     ffi_funcs = tuple(_target_to_ffi_func(t) for t in ffi_targets)
     mod_spec = FFIModuleSpec(
@@ -249,7 +251,7 @@ def build_project_ffi(
         build_lean=True,
     )
 
-    # Record verified Impl.lean hash into locks.json so `pyverean audit` can detect stale `.so`
+    # Record verified Impl.lean hash into locks.json so `verleank audit` can detect stale `.so`
     try:
         locks = load_locks(proj_dir)
     except FileNotFoundError:

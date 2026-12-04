@@ -1,4 +1,4 @@
-"""pyverean Python specification DSL (`pyspec`) and verification front end."""
+"""verleank Python specification DSL (`pyspec`) and verification front end."""
 
 from pyspec.decorators import (
     ensures,

@@ -1,10 +1,10 @@
-"""Manual agent prompt generator (`prompts/agent_task.md`) for pyverean projects."""
+"""Manual agent prompt generator (`prompts/agent_task.md`) for verleank projects."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from pyverean.manifest import ProjectManifest, TargetSpec
+from verleank.manifest import ProjectManifest, TargetSpec, locks_path, manifest_path
 
 
 def _target_summary_lines(manifest: ProjectManifest, t: TargetSpec) -> list[str]:
@@ -42,9 +42,9 @@ def render_agent_prompt(project_dir: Path, manifest: ProjectManifest) -> str:
     use_idiomatic = py_origin and manifest.idiomatic_spec
 
     lines: list[str] = [
-        f"# Verification Task Prompt — `{manifest.name}` (`pyverean`)",
+        f"# Verification Task Prompt — `{manifest.name}` (`verleank`)",
         "",
-        f"You are working in the `pyverean` project at `{project_dir.resolve()}`.",
+        f"You are working in the `verleank` project at `{project_dir.resolve()}`.",
         f"- **Origin:** `{manifest.origin}` (`mode`: {manifest.mode_summary})",
         "- **Lean Toolchain (pinned — do NOT change):** `leanprover/lean4:v4.36.0` (`Std.WP`, `vcgen`, `grind`, `Plausible`)",
         "",
@@ -62,7 +62,7 @@ def render_agent_prompt(project_dir: Path, manifest: ProjectManifest) -> str:
         [
             "---",
             "",
-            "## 2. File Ownership Rules (Strictly Enforced by `pyverean audit`)",
+            "## 2. File Ownership Rules (Strictly Enforced by `verleank audit`)",
             "",
             "### LOCKED Read-Only Files (DO NOT MODIFY)",
         ]
@@ -75,7 +75,7 @@ def render_agent_prompt(project_dir: Path, manifest: ProjectManifest) -> str:
     else:
         lines.append("- `lean/Spec.lean` — user's ground-truth Lean specification (SHA-256 locked)")
     lines.append("- `lean/Challenge.lean` — exact required theorem signatures (SHA-256 locked & `lake comparator` checked)")
-    lines.append("- `.pyverean/locks.json` and `lean/comparator.json`")
+    lines.append(f"- `{locks_path(project_dir).relative_to(project_dir)}` and `lean/comparator.json`")
     lines.append("")
 
     lines.append("### Files YOU Own & Must Complete")
@@ -92,7 +92,7 @@ def render_agent_prompt(project_dir: Path, manifest: ProjectManifest) -> str:
                 "   - For every target with a postcondition: `theorem SpecEquiv.<target>_post_equiv ... : Spec.<target>_post ... ↔ GeneratedSpec.<target>_post ...`",
                 "   - For executable targets without `@ensures`: `theorem SpecEquiv.<target>_spec_equiv ... : Spec.<target>_spec ... = GeneratedSpec.<target>_spec ...`",
                 "   - Biconditional (`↔`) is mandatory so the user can safely audit clean `Spec.lean` instead of raw `GeneratedSpec.lean`.",
-                "3. **`lean/Impl.lean`** — Implement fast, verified Lean 4.36.0 code (`namespace Impl`, remove `-- pyverean:placeholder`):",
+                "3. **`lean/Impl.lean`** — Implement fast, verified Lean 4.36.0 code (`namespace Impl`, remove `-- verleank:placeholder`):",
                 "   - Imperative `do`-notation (`Id.run do` / `Except PyError`), Perceus single-owner in-place `Array` updates, `UInt64`/`USize` where safe, `while ... decreasing` (never `partial def`).",
                 "4. **`lean/Proof.lean`** — Prove every implementation satisfies `Spec.lean`, and combine with `SpecEquiv.lean` to discharge every `<target>_correct` theorem required by `lean/Challenge.lean`.",
             ]
@@ -100,7 +100,7 @@ def render_agent_prompt(project_dir: Path, manifest: ProjectManifest) -> str:
     elif py_origin:
         lines.extend(
             [
-                "1. **`lean/Impl.lean`** — Implement fast, verified Lean 4.36.0 code (`namespace Impl`, remove `-- pyverean:placeholder`) directly targeting `GeneratedSpec.lean`.",
+                "1. **`lean/Impl.lean`** — Implement fast, verified Lean 4.36.0 code (`namespace Impl`, remove `-- verleank:placeholder`) directly targeting `GeneratedSpec.lean`.",
                 "   - Use imperative `do`-notation (`Id.run do` / `Except PyError`), Perceus single-owner in-place `Array` updates, and `while ... decreasing` (never `partial def`).",
                 "2. **`lean/Proof.lean`** — Prove every `<target>_correct` theorem required by `lean/Challenge.lean` directly against `GeneratedSpec.lean`.",
             ]
@@ -108,13 +108,13 @@ def render_agent_prompt(project_dir: Path, manifest: ProjectManifest) -> str:
     else:
         lines.extend(
             [
-                "1. **`lean/Impl.lean`** — Implement fast, verified Lean 4.36.0 code (`namespace Impl`, remove `-- pyverean:placeholder`) against `lean/Spec.lean`.",
+                "1. **`lean/Impl.lean`** — Implement fast, verified Lean 4.36.0 code (`namespace Impl`, remove `-- verleank:placeholder`) against `lean/Spec.lean`.",
                 "   - Use imperative `do`-notation (`Id.run do` / `Except PyError`), Perceus single-owner in-place `Array` updates, and `while ... decreasing` (never `partial def`).",
                 "2. **`lean/Proof.lean`** — Prove every `<target>_correct` theorem required by `lean/Challenge.lean` against `lean/Spec.lean`.",
             ]
         )
     lines.append(
-        "- **`lean/PBT.lean`** *(optional/recommended)* — Extend with `Plausible` PBT checks (keep `<= 4` quantified variables per property) and run `pyverean pbt --lean` **before** investing in long proofs."
+        "- **`lean/PBT.lean`** *(optional/recommended)* — Extend with `Plausible` PBT checks (keep `<= 4` quantified variables per property) and run `verleank pbt --lean` **before** investing in long proofs."
     )
     lines.append("")
 
@@ -133,19 +133,19 @@ def render_agent_prompt(project_dir: Path, manifest: ProjectManifest) -> str:
             "",
             "## 4. Verification Loop & Acceptance Commands",
             "",
-            "1. Read `pyverean.toml`, "
+            f"1. Read `{manifest_path(project_dir).name}`, "
             + ("`spec/spec.py`, `lean/GeneratedSpec.lean`, " if py_origin else "`lean/Spec.lean`, ")
             + "and `lean/Challenge.lean`.",
             "2. Implement `lean/Impl.lean` first and fast-fail test it with Lean `Plausible` PBT:",
             "   ```bash",
-            f"   pyverean pbt {project_dir.resolve()} --lean",
+            f"   verleank pbt {project_dir.resolve()} --lean",
             "   ```",
             "3. Complete "
             + ("`lean/Spec.lean`, `lean/SpecEquiv.lean`, and " if use_idiomatic else "")
             + "`lean/Proof.lean` (use `lean_goal` / `lean_diagnostic_messages` / `lean_verify` if LSP MCP is available).",
             "4. Run the full zero-trust audit before finishing (must exit `0` with all checks PASS):",
             "   ```bash",
-            f"   pyverean audit {project_dir.resolve()}",
+            f"   verleank audit {project_dir.resolve()}",
             "   ```",
             "",
         ]

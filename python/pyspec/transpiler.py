@@ -1,4 +1,4 @@
-"""Checked Python-to-Lean entry points for the pyverean transpiler."""
+"""Checked Python-to-Lean entry points for the verleank transpiler."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ TranspileBackend = Literal["verified", "auto"] | NativeTranspiler
 
 
 class TranspileError(Exception):
-    """Raised when pyverean encounters an unchecked or unsupported construct."""
+    """Raised when verleank encounters an unchecked or unsupported construct."""
 
 
 def _emit(

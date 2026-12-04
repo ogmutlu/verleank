@@ -13,8 +13,8 @@ deriving instance FromJson for PyExpr, PyStmt, PyFunc, PyCtorDecl, PyDataDecl, P
 deriving instance ToJson for LeanType, LeanExpr, LeanMonadicOp, LeanStmt, LeanParam, LeanFunc,
   LeanCtorDecl, LeanDataDecl, LeanLogicRule, LeanLogicDecl, LeanModule
 
-/-- Lower one JSON-encoded pyverean module and return its Lean IR or a decoding error. -/
-@[export pyverean_transpile_json]
+/-- Lower one JSON-encoded verleank module and return its Lean IR or a decoding error. -/
+@[export verleank_transpile_json]
 def transpileJson (input : String) : String :=
   let lowered : Except String LeanModule := do
     let json ← Json.parse input

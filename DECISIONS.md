@@ -1,4 +1,4 @@
-# DECISIONS.md — pyverean Architecture Decision Records (ADRs)
+# DECISIONS.md — verleank Architecture Decision Records (ADRs)
 
 Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviation from `PLAN.md` here so later agents do not undo intentional design decisions.
 
@@ -85,15 +85,15 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
   1. Lean 4.36.0 module initializers take a single parameter `lean_object* initialize_<pkg>_<Module>(uint8_t builtin)` (no erased `IO` world argument) and double-underscore package names containing `_`.
   2. `@[export]` functions receive **owned** (`lean_obj_arg`) Lean heap objects (enabling Perceus refcount-1 in-place mutation inside `sortImpl`) and return owned `lean_obj_res` objects.
   3. Lean's bundled `leanc` uses a minimal sysroot lacking standard system libc headers (`<stdlib.h>`), whereas compiling generated `.c` IR + our C shim via system `cc -shared -fPIC -O2 -I$(lean --print-prefix)/include` and linking with `-L$(lean --print-prefix)/lib/lean -Wl,-rpath,... -lleanshared -lInit_shared` produces a self-contained `.so`/`.dylib` loadable via `ctypes.CDLL` with zero `LD_LIBRARY_PATH` setup.
-  4. `PyDivIndexing`'s fast unboxed `UInt64` kernel (`fastTransformImpl`) refines `pyTransformSpec` conditionally under `pyTransformPre`; wrapping it in `FFI.Exports.pyvereanPyTransform` with a decidable `if pyTransformPre ... then Except.ok (fastTransformImpl ...) else pyTransformSpec ...` preserves unconditional equality (`theorem pyvereanPyTransform_eq_spec`, verified via `lean_verify`) while accelerating valid inputs.
+  4. `PyDivIndexing`'s fast unboxed `UInt64` kernel (`fastTransformImpl`) refines `pyTransformSpec` conditionally under `pyTransformPre`; wrapping it in `FFI.Exports.verleankPyTransform` with a decidable `if pyTransformPre ... then Except.ok (fastTransformImpl ...) else pyTransformSpec ...` preserves unconditional equality (`theorem verleankPyTransform_eq_spec`, verified via `lean_verify`) while accelerating valid inputs.
 * **Decision:**
-  1. Place the refcount-safe C runtime header (`lean/FFI/pyverean_runtime.h`) and verified benchmark `@[export]` wrappers (`lean/FFI/Exports.lean`) in a dedicated Lake library `FFI` (keeping `SpecCore` untouched and `PyCompat`-free).
+  1. Place the refcount-safe C runtime header (`lean/FFI/verleank_runtime.h`) and verified benchmark `@[export]` wrappers (`lean/FFI/Exports.lean`) in a dedicated Lake library `FFI` (keeping `SpecCore` untouched and `PyCompat`-free).
   2. Implement `python/pyspec/ffi_gen.py` to generate Lean `@[export]` modules, C shims, and strictly typed (`ty --error-on-warning` clean) Python `ctypes` drop-in wrappers, auto-detecting `initialize_*` symbols and transitive project `.c` IR files directly from `.lake/build/ir/`.
   3. Add `pyspec.pbt.check_compiled_binary` to run Hypothesis contract PBT and optional naive-spec differential fuzzing directly on compiled shared libraries.
-* **Consequence:** All 6 verified Phase 1 benchmarks compile into a native `.so` shared library, pass Hypothesis binary PBT and exact CPython exception parity (`IndexError`, `ZeroDivisionError`, `ValueError`, `KeyError`) via `ctypes` with clean buffer deallocation (`pyverean_free_*`), and achieve >10× measured native speedup on `max_window_sum`.
+* **Consequence:** All 6 verified Phase 1 benchmarks compile into a native `.so` shared library, pass Hypothesis binary PBT and exact CPython exception parity (`IndexError`, `ZeroDivisionError`, `ValueError`, `KeyError`) via `ctypes` with clean buffer deallocation (`verleank_free_*`), and achieve >10× measured native speedup on `max_window_sum`.
 
 ## ADR-012: Transpiler Slice 1 — Big-Step Statement/Function Semantics, Compiler Bug Fixes & Verified Backend Routing
-* **Context:** Extending compiler verification for `pyverean` from expression lowering (`lower_expr_preserves_semantics`) to full statement & function lowering (`lower_stmt`, `lower_stmts`, `transpile_func`) and wiring the verified 3-layer core back into `pyspec.transpiler` surfaced two real compiler semantic bugs during Step 0 Hypothesis PBT:
+* **Context:** Extending compiler verification for `verleank` from expression lowering (`lower_expr_preserves_semantics`) to full statement & function lowering (`lower_stmt`, `lower_stmts`, `transpile_func`) and wiring the verified 3-layer core back into `pyspec.transpiler` surfaced two real compiler semantic bugs during Step 0 Hypothesis PBT:
   1. **CPython `arr[idx] = val` evaluation order (`PSSet`):** CPython evaluates the RHS `val` *before* subscript `idx` (e.g., `xs[1 // 0] = xs[99]` raises `IndexError`, not `ZeroDivisionError`). `transpiler_core.lower_stmt` previously lowered `idx` before `val`.
   2. **`for var in range(lo, hi)` bound capture (`LSForRange`):** CPython evaluates `lo` and `hi` once before entering the loop. `lean_printer._print_stmts` previously emitted `let i : Int := (lo) + (_i_off : Int)` inside the loop body, re-evaluating `lo` on every iteration when a variable inside `lo` was mutated in the body.
   3. **Statement proof architecture:** Fuel-free termination for `PSForRange` / `LSForRange` and environment agreement across sequential statements needed a clean shared invariant without duplicating `lower_expr_inv`.
@@ -104,47 +104,53 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
 * **Consequence:** All 7 `PyStmt` constructors and whole `PyFunc` execution are mechanically proved semantically sound in Lean 4.36.0 (`{propext, Classical.choice, Quot.sound}`), covered by Lean `Plausible` PBT (`lean/Tests/PBT.lean`) and Python Hypothesis + real Lean 4.36.0 differential PBT (`python/tests/test_transpiler_pbt.py`). Slice 2 can incrementally extend `PyIR`/`LeanIR` to ADTs, `match`, `for-in`, and contracts before retiring `_LeanEmitter`.
 
 ## ADR-013: SAT Solver Project — Minimal Audit-First Ground-Truth Spec Boundary (Step 0)
-* **Context:** Starting a realistic verified SAT solver project in `pyverean` raised the trust-boundary question of whether to encode DPLL helper contracts (`unit_propagate`, `choose_unassigned`, `dpll_search`) or executable DPLL bodies inside the top-level specification vs. keeping a minimal declarative contract.
+* **Context:** Starting a realistic verified SAT solver project in `verleank` raised the trust-boundary question of whether to encode DPLL helper contracts (`unit_propagate`, `choose_unassigned`, `dpll_search`) or executable DPLL bodies inside the top-level specification vs. keeping a minimal declarative contract.
 * **Decision:** Keep the specification in `python/benchmarks/sat_solver.py` -> `lean/GeneratedSpecs/SatSolver.lean` strictly minimal (113 lines, zero `PyCompat`, zero `partial`): explicit frozen ADTs (`Lit`, `CNF`, `SatResult = Sat | Unsat`), executable CNF semantics (`valid_cnf`, `eval_lit`, `eval_clause`, `eval_cnf`), single top-level declarative contract `valid_sat_result` on `solve_sat(...)`, and a total `O(2^n)` `brute_force_sat` oracle (with `variant(cnf.num_vars - len(assign))` -> `termination_by`/`decreasing_by`) validated via Step 0 Hypothesis PBT (`python/tests/test_sat_pbt.py`).
 * **Consequence:** Downstream Lean DPLL and optimized solvers (`Impl.lean`/`Proof.lean`) are free to use any propagation, trail backtracking, or branching heuristic and return any valid model while keeping the Trusted Computing Base under 70 lines of auditable Lean.
 
 
 ## ADR-014 — Executable data and control flow in the verified compiler
 
-* **Context** The 2A bootstrap for pyverean needs typed records, tuple binding, ordered patterns, element iteration, and termination measures. Hypothesis found that the old compiler eagerly lifted a fallible Boolean RHS. For example, CPython skips the subscript in `True or xs[0] // d == 0` even when `xs` is empty.
+* **Context** The 2A bootstrap for verleank needs typed records, tuple binding, ordered patterns, element iteration, and termination measures. Hypothesis found that the old compiler eagerly lifted a fallible Boolean RHS. For example, CPython skips the subscript in `True or xs[0] // d == 0` even when `xs` is empty.
 * **Decision** Carry constructor argument permutations in the IR so evaluation follows source order and construction follows field order. Normalize tuple unpacking to one RHS binding and ordered projections. Share typed patterns across the IRs and carry each match arm as a pattern and a statement block. Emit a branch-local bind for a fallible Boolean RHS. Keep signed dynamic indices checked through PyCompat and prove the Option lookup when a literal array and constant index establish bounds. Reject direct in-place mutation of the named iterated list during element iteration.
 * **Consequence** The strict three-layer route now generates the compiler artifact and the bootstrap test compares CPython and Lean on the compiler's own input IR. Lean 4.36.0 needs an explicit `sizeOf` descent proof for recursive traversal through arrays of pattern/body pairs. Function variants and measured while loops emit native termination obligations. The ranked evaluator agrees with ordinary finite while derivations when the measure decreases at every continuation.
 
 
 ## ADR-015 — Logical declarations and one transpiler backend
 
-* **Context** The final pyverean benchmarks combine executable bodies with preconditions, postconditions, ghost definitions, and inductive rules. The SAT specification also needs a pure lookup whose bounds follow from a preceding guard.
+* **Context** The final verleank benchmarks combine executable bodies with preconditions, postconditions, ghost definitions, and inductive rules. The SAT specification also needs a pure lookup whose bounds follow from a preceding guard.
 * **Decision** Resolve Python syntax into typed declarations with a shared logical expression tree. The verified core lowers signature types and preserves the exact formula tree and rule order. It also tracks PyCompat use inside formulas. Recognized array guards supply a proof for Lean's Option lookup, and other dynamic indexing uses checked operations. Both public transpilation entry points use the verified pipeline.
 * **Consequence** All eight artifacts use the same generator, and the handwritten benchmark specs remain the reference for their separate Lean implementations. Hypothesis compares executable contract clauses with actual Lean decisions and compares the SAT oracle with CPython. Lean 4.36.0 needs the generated Prop definitions unfolded before instance search can decide those closed test cases. The AST adapter and Lean printer are checked by differential tests, and the preservation theorems apply at the IR boundary.
 
 ## ADR-016 — Python binding to compiled IR lowering
 
-* **Context** The pyverean bootstrap already compares the Python and Lean compiler cores through `#eval`. Python also needs a callable shared library to test the native lowering pass and the data conversion at its boundary.
+* **Context** The verleank bootstrap already compares the Python and Lean compiler cores through `#eval`. Python also needs a callable shared library to test the native lowering pass and the data conversion at its boundary.
 * **Decision** Use the existing `ffi_gen` builder and string ABI for a JSON-encoded `PyModule` request and `LeanModule` response. Derive the Lean codecs in `FFI.Transpiler` and use the Python IR dataclass annotations to preserve constructor tags, products, and field types. A loaded backend can be passed explicitly to either checked Python entry point. The default is the Python reference core.
 * **Runtime initialization** Loading the transpiler after a benchmark shared library exposed Lean 4.36.0's option-registration guard. The transpiler's shim sets Lean's importing flag while initializing the module and clears it on return. The generated Python wrappers hold the GIL during initialization. A regression test runs both library load orders in fresh Python processes.
 * **Consequence** Both backends use the same checker, AST adapter, and printer. The bootstrap and Hypothesis cases exercise native calls directly, and all eight generated files match byte for byte. The preservation proofs apply to typed IR lowering. Tests cover serialization and the compiled ABI.
 
-## ADR-017 — `pyverean` User CLI, Explicit Spec Roles, Biconditional `SpecEquiv`, and Zero-Trust `audit`
+## ADR-017 — `verleank` User CLI, Explicit Spec Roles, Biconditional `SpecEquiv`, and Zero-Trust `audit`
 
-* **Context:** Users need a simple CLI (`pyverean`) and autogenerated project layout supporting both Python-origin and Lean-origin specs (executable, contract-only, or mixed with/without a separate PBT oracle), manual handoff to any external AI coding agent, optional use of the compiled Lean `NativeTranspiler` `.so`, FFI `.so` generation, and an independent zero-trust final audit.
+* **Context:** Users need a simple CLI (`verleank`) and autogenerated project layout supporting both Python-origin and Lean-origin specs (executable, contract-only, or mixed with/without a separate PBT oracle), manual handoff to any external AI coding agent, optional use of the compiled Lean `NativeTranspiler` `.so`, FFI `.so` generation, and an independent zero-trust final audit.
 * **Decision:**
   1. Add explicit `@target` (optional `ffi=`, `pbt_relation=`) and `@oracle(for_=...)` decorators to `pyspec` (`decorators.py`, `__init__.py`, `checker.py`) so spec roles never rely on fragile heuristics. Each target is classified orthogonally by `body` (`executable` when recursively stub-free vs. `stub`), `contract` (`bool` vs. `prop` with exact source line & `forall_in_range` tip vs. `none`), and optional `oracle`.
-  2. Implement the self-contained `python/pyverean/` package (`init`, `sync`, `pbt`, `prompt`, `ffi`, `audit`, `guide`) registered as the `pyverean` console script in `python/pyproject.toml`, plus `docs/spec_guide.md`. Each project stages pinned `lean-toolchain`, `SpecCore`, `PyCompat`, and vendored `Plausible` offline so projects work anywhere on disk.
-  3. Support `--transpiler {python,native}` on `init`, `sync`, and `audit` (persisted in `pyverean.toml`), building and caching the compiled Lean `NativeTranspiler` `.so` under `.pyverean/native_transpiler/`.
+  2. Implement the self-contained `python/verleank/` package (`init`, `sync`, `pbt`, `prompt`, `ffi`, `audit`, `guide`) registered as the `verleank` console script in `python/pyproject.toml`, plus `docs/spec_guide.md`. Each project stages pinned `lean-toolchain`, `SpecCore`, `PyCompat`, and vendored `Plausible` offline so projects work anywhere on disk.
+  3. Support `--transpiler {python,native}` on `init`, `sync`, and `audit` (persisted in `verleank.toml`), building and caching the compiled Lean `NativeTranspiler` `.so` under `.verleank/native_transpiler/`.
   4. For Python-origin projects with `idiomatic_spec = true` (default), require pure functional/declarative `lean/Spec.lean` and **biconditional (`↔`)** `SpecEquiv.lean` theorems (`pre_equiv`, `post_equiv`) so users can safely audit readable `Spec.lean` instead of raw `GeneratedSpec.lean`.
-  5. Keep `defaultTargets` in generated project `lakefile.toml` scoped to proof roots (`["SpecEquiv", "Proof"]` or `["Proof"]`) and fail-fast in `pyverean audit` before `lake check` when locks, re-transpilation, source-escape scans, `SpecEquiv`/`#print axioms`, or FFI hash checks fail; print a structured TCB footprint report at the end of every audit.
+  5. Keep `defaultTargets` in generated project `lakefile.toml` scoped to proof roots (`["SpecEquiv", "Proof"]` or `["Proof"]`) and fail-fast in `verleank audit` before `lake check` when locks, re-transpilation, source-escape scans, `SpecEquiv`/`#print axioms`, or FFI hash checks fail; print a structured TCB footprint report at the end of every audit.
 * **Consequence:** Both Python-origin and Lean-origin workflows run end-to-end offline (`init -> sync -> pbt -> prompt -> ffi -> audit`), with `lake check`, `bwrap` `lake comparator`, `Plausible`, Hypothesis binary PBT, and anti-cheating checks verified by `python/tests/test_cli.py`.
 
-## ADR-018 — pyverean names for the runtime and Lake package
+## ADR-018 — verleank names for the runtime and Lake package
 
-* **Context** pyverean's runtime header, native exports, Lake package, and project documentation used different project names.
-* **Decision** Use `pyverean_runtime.h`, the `pyverean_` prefix for the C interface, and `pyverean` as the Lake package name. Align the benchmark export declarations, generated bindings, agent messages, and documentation with those names.
+* **Context** verleank's runtime header, native exports, Lake package, and project documentation used different project names.
+* **Decision** Use `verleank_runtime.h`, the `verleank_` prefix for the C interface, and `verleank` as the Lake package name. Align the benchmark export declarations, generated bindings, agent messages, and documentation with those names.
 * **Consequence** Rebuild the shared library and generated bindings together so their exported symbols agree. The Python wrapper uses the callable names from each `FFIFuncSpec`.
+
+## ADR-019 — Lowercase verleank project name
+
+* **Context** The project name reflects verification in Lean and linking compiled code into Python.
+* **Decision** Use lowercase `verleank` for the Python distribution, CLI, Lean package, runtime header, and C ABI prefix. The Python specification language is imported as `pyspec`. Use `index bounds` for the generated Lean proof binder.
+* **Consequence** New projects use `verleank.toml` and `.verleank/locks.json`. Existing projects can load the prior manifest and its associated locks. A sync writes the current layout and refreshes older generated scaffolds. The lock path follows the selected manifest so a missing current lock fails the audit even if an older lock exists.
 
 ---
 

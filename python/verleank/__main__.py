@@ -1,8 +1,8 @@
-"""Module entrypoint for `python -m pyverean`."""
+"""Module entrypoint for `python -m verleank`."""
 
 from __future__ import annotations
 
-from pyverean.cli import main
+from verleank.cli import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

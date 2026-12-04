@@ -4,7 +4,7 @@ Classifies every `@target` deterministically along orthogonal axes:
 - `body`: `"executable"` (concrete body & transitively calls zero `...` stubs) vs. `"stub"`
 - `contract`: `"bool"` (fully executable) vs. `"prop"` (contains `forall`/`exists`/`@inductive`/
   `PropLike`, with exact source line & optional hint) vs. `"none"`
-- `oracle`: explicit `@oracle(for_=...)` link (or `pyverean.toml` override)
+- `oracle`: explicit `@oracle(for_=...)` link (or `verleank.toml` override)
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pyspec.checker import FunctionEffects, _decorator_name, check_file
-from pyverean.manifest import (
+from verleank.manifest import (
     BodyKind,
     ContractKind,
     PBTRelationKind,
@@ -305,7 +305,7 @@ def analyze_python_spec(
             )
         target_to_oracle[tgt_name] = ora_name
 
-    # Preserve user overrides from existing pyverean.toml when present
+    # Preserve user overrides from existing verleank.toml when present
     existing_by_name = (
         {t.name: t for t in existing_manifest.targets} if existing_manifest is not None else {}
     )
@@ -412,7 +412,7 @@ def analyze_lean_spec(
     project_name: str,
     existing_manifest: ProjectManifest | None = None,
 ) -> AnalysisResult:
-    """Statically analyze a Lean-origin `lean/Spec.lean` and merge with `pyverean.toml` roles."""
+    """Statically analyze a Lean-origin `lean/Spec.lean` and merge with `verleank.toml` roles."""
     if not spec_path.exists():
         raise AnalysisError(f"Lean spec file not found: {spec_path}")
     source = spec_path.read_text(encoding="utf-8")
@@ -466,7 +466,7 @@ def analyze_lean_spec(
     if not target_names:
         raise AnalysisError(
             f"No targets found in {spec_path}. Define `<name>_post` / `<name>_spec` or list "
-            "`[[targets]]` in `pyverean.toml`."
+            "`[[targets]]` in `verleank.toml`."
         )
 
     targets: list[TargetSpec] = []

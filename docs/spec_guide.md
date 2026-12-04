@@ -1,6 +1,8 @@
-# pyverean Spec Writing Guide
+# verleank Spec Writing Guide
 
 A practical reference for writing clean, auditable specifications in Python (`spec/spec.py`) or Lean (`lean/Spec.lean`).
+
+For a project with an older `pyverean.toml` manifest, run `verleank sync` to write `verleank.toml`, refresh the generated scaffolding, and save the current lock state under `.verleank/`.
 
 ---
 
@@ -10,7 +12,7 @@ Every public function in `spec/spec.py` declares its role with one decorator (ze
 
 | Decorator | Meaning | Verified in `Challenge.lean`? | Used in PBT? |
 |---|---|---|---|
-| **`@target`** | Main entrypoint(s) to implement, verify, and optionally export via `pyverean ffi`. Can have a `...` stub or an executable body. | **Yes** (ground truth) | Yes (body acts as oracle if recursively executable) |
+| **`@target`** | Main entrypoint(s) to implement, verify, and optionally export via `verleank ffi`. Can have a `...` stub or an executable body. | **Yes** (ground truth) | Yes (body acts as oracle if recursively executable) |
 | **`@spec`** | Pure mathematical helper/predicate used inside `@requires`/`@ensures` (e.g., `valid_cnf`, `eval_cnf`). | No (part of spec definitions) | Executed if `-> bool` |
 | **`@oracle(for_="...")`** | Optional executable PBT oracle for a `@target` (e.g., `brute_force_sat`). | **No** (never weakens or replaces `@target`'s contract) | Yes (Step 0 check + Lean `Plausible` + FFI differential PBT) |
 
@@ -39,7 +41,7 @@ A contract is **`bool`** (fully executable by Hypothesis and `Plausible`) unless
 
 **Rule of thumb:**
 - Over a **finite range `[lo, hi)`**, use `forall_in_range(lo, hi, ...)` or `exists_in_range(lo, hi, ...)` (or `sorted_list`, `perm`, `all_unique`, `sum_range`, `count_p`) so your contract stays executable **`bool`**!
-- Over an **unbounded domain** (like all assignments in SAT `Unsat`), use `forall(...)` and annotate your `@spec` helper `-> PropLike`. `ty` catches `Prop`/`bool` mismatches as you type, and `pyverean sync` prints the exact line that caused `contract: prop`.
+- Over an **unbounded domain** (like all assignments in SAT `Unsat`), use `forall(...)` and annotate your `@spec` helper `-> PropLike`. `ty` catches `Prop`/`bool` mismatches as you type, and `verleank sync` prints the exact line that caused `contract: prop`.
 
 ---
 
@@ -67,13 +69,13 @@ A contract is **`bool`** (fully executable by Hypothesis and `Plausible`) unless
 ## 6. Typical 5-Step Workflow
 
 ```bash
-pyverean init my_project --from python   # or --from lean (add --transpiler native for compiled Lean transpiler)
+verleank init my_project --from python   # or --from lean (add --transpiler native for compiled Lean transpiler)
 # Edit spec/spec.py (or lean/Spec.lean)
-pyverean sync my_project                 # Checks spec, locks GeneratedSpec + Challenge, builds prompt
-pyverean pbt my_project                  # Step 0 PBT (Python + Lean)
-pyverean prompt my_project --copy        # Paste into your agent to write Spec/SpecEquiv/Impl/Proof
-pyverean ffi my_project --bench          # Build native .so + Python drop-in + binary PBT
-pyverean audit my_project                # Zero-trust kernel replay, comparator, locks & TCB report
+verleank sync my_project                 # Checks spec, locks GeneratedSpec + Challenge, builds prompt
+verleank pbt my_project                  # Step 0 PBT (Python + Lean)
+verleank prompt my_project --copy        # Paste into your agent to write Spec/SpecEquiv/Impl/Proof
+verleank ffi my_project --bench          # Build native .so + Python drop-in + binary PBT
+verleank audit my_project                # Zero-trust kernel replay, comparator, locks & TCB report
 ```
 
-Pass `--transpiler native` to `init`, `sync`, or `audit` (or set `transpiler = "native"` in `pyverean.toml`) to run the compiled Lean `TranspilerCore` `.so` binary instead of the Python lowering pass.
+Pass `--transpiler native` to `init`, `sync`, or `audit` (or set `transpiler = "native"` in `verleank.toml`) to run the compiled Lean `TranspilerCore` `.so` binary instead of the Python lowering pass.

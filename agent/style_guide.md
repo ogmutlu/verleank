@@ -1,4 +1,4 @@
-# pyverean Lean 4.36.0 Performance & Verification Style Guide
+# verleank Lean 4.36.0 Performance & Verification Style Guide
 
 This guide governs every AI-synthesized implementation (`Impl.lean`) and verification proof
 (`Proof.lean`) targeting Lean `v4.36.0` (`SpecCore` + optional `PyCompat`).

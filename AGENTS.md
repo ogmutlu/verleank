@@ -1,4 +1,4 @@
-# AGENTS.md — pyverean Engineering & Verification Contract
+# AGENTS.md — verleank Engineering & Verification Contract
 
 Read `PLAN.md`, `STATUS.md`, and `DECISIONS.md` before modifying any file. Every agent working in this repository owns code quality, proof soundness, and clean handoff state.
 
@@ -26,7 +26,7 @@ Read `PLAN.md`, `STATUS.md`, and `DECISIONS.md` before modifying any file. Every
 * **Python checks, PBT, round-trip & Phase 3 agent harness (`uv` + `ty`):**
   * Package manager & env: `uv` (`python/pyproject.toml` + `python/uv.lock` -> `python/.venv`, Python 3.13+, `ty 1.1.0`, `hypothesis`, `pytest`; no `mypy`/`pyright`).
   * Sync environment: `uv sync --project python`
-  * Static type check (`ty`, Stage 1 & repo-wide): `uv run --project python ty check --project python --error-on-warning python/pyspec python/scripts python/tests agent`
+  * Static type check (`ty`, Stage 1 & repo-wide): `uv run --project python ty check --project python --error-on-warning python/pyspec python/verleank python/scripts python/tests agent`
   * Unit, checker, PBT, round-trip, differential & Phase 3 agent suite: `uv run --project python pytest -c python/pyproject.toml -v python/tests agent/tests`
   * Regenerate Lean specs from Python benchmarks & `transpiler_core.py`: `uv run --project python python python/scripts/generate_specs.py`
 

@@ -1,4 +1,4 @@
-"""Python binding for the compiled pyverean IR lowering pass."""
+"""Python binding for the compiled verleank IR lowering pass."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from pyspec.ffi_gen import LEAN_DIR, BuiltFFILibrary, FFIFuncSpec, FFIModuleSpec
 from pyspec.transpiler_core import LeanModule, PyModule
 
 _TRANSPILER_FFI_SPEC = FFIModuleSpec(
-    module_name="pyverean_transpiler",
+    module_name="verleank_transpiler",
     lean_module="FFI.Transpiler",
     lean_imports=("GeneratedSpecs.TranspilerCore",),
     uses_lean_library=True,
@@ -23,7 +23,7 @@ _TRANSPILER_FFI_SPEC = FFIModuleSpec(
         lean_fn="FFI.Transpiler.transpileJson",
         params=(("source", "str"),),
         ret_type="str",
-        c_export_name="pyverean_transpile_json",
+        c_export_name="verleank_transpile_json",
     ),),
 )
 
@@ -114,7 +114,7 @@ class NativeTranspiler:
 
 
 def build_native_transpiler(out_dir: Path, *, lean_project_dir: Path = LEAN_DIR) -> NativeTranspiler:
-    """Build and load the pyverean shared library in `out_dir`."""
+    """Build and load the verleank shared library in `out_dir`."""
     library = build_shared_library(
         _TRANSPILER_FFI_SPEC, out_dir.resolve(), lean_project_dir=lean_project_dir.resolve()
     )

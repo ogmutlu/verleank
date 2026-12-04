@@ -11,6 +11,6 @@
    "inputRev": "v4.36.0",
    "inherited": false,
    "configFile": "lakefile.toml"}],
- "name": "pyverean",
+ "name": "verleank",
  "lakeDir": ".lake",
  "fixedToolchain": false}

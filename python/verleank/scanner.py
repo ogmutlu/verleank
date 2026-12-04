@@ -1,4 +1,4 @@
-"""Self-contained Lean 4.36.0 source-escape scanner and `#print axioms` parser for pyverean."""
+"""Self-contained Lean 4.36.0 source-escape scanner and `#print axioms` parser for verleank."""
 
 from __future__ import annotations
 

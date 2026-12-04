@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "pyspec"
+name = "verleank"
 version = "0.1.0"
-description = "Strict Python specification DSL, two-stage checker, Hypothesis PBT, verified py2lean transpiler, and pyverean CLI"
+description = "Strict Python specification DSL, two-stage checker, Hypothesis PBT, verified py2lean transpiler, and verleank CLI"
 requires-python = ">=3.11"
 dependencies = [
     "hypothesis>=6.100",
@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
-pyverean = "pyverean.cli:main"
+verleank = "verleank.cli:main"
 
 [dependency-groups]
 dev = [
@@ -22,7 +22,7 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["pyspec*", "pyverean*"]
+include = ["pyspec*", "verleank*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "../agent/tests"]

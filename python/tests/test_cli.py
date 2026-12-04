@@ -1,9 +1,9 @@
-"""End-to-end tests for the `pyverean` CLI (`init`, `sync`, `pbt`, `prompt`, `ffi`, `audit`, `guide`).
+"""End-to-end tests for the `verleank` CLI (`init`, `sync`, `pbt`, `prompt`, `ffi`, `audit`, `guide`).
 
 Covers:
 1. Python-origin mixed spec (`@spec`, `@target` stub with `Prop`, `@oracle(for_=...)`):
    verifies deterministic classification, line-level `Prop` cause reporting + `forall_in_range`
-   hint, Step 0 Hypothesis PBT on the oracle, prompt generation, and `pyverean guide`.
+   hint, Step 0 Hypothesis PBT on the oracle, prompt generation, and `verleank guide`.
 2. Python-origin executable + `bool` spec full lifecycle in real Lean 4.36.0:
    `init -> sync -> pbt (Step 0) -> idiomatic Spec + biconditional SpecEquiv + Impl + Proof
    -> pbt --lean -> ffi --bench -> audit PASS` + 4 anti-cheating audit rejection tests
@@ -21,8 +21,49 @@ from pathlib import Path
 
 import pytest
 
-from pyverean.cli import main as cli_main
-from pyverean.manifest import load_manifest
+from verleank.cli import main as cli_main
+from verleank.manifest import LockState, load_locks, load_manifest
+
+
+def test_cli_sync_migrates_legacy_project_files(tmp_path: Path) -> None:
+    proj = tmp_path / "existing_project"
+    assert cli_main(["init", str(proj)]) == 0
+    new_manifest = proj / "verleank.toml"
+    old_manifest = new_manifest.rename(proj / "pyverean.toml")
+    old_lock = proj / ".pyverean" / "locks.json"
+    old_lock.parent.mkdir()
+    old_state = LockState(ffi_impl_sha256="b" * 64)
+    old_lock.write_text(old_state.to_json(), encoding="utf-8")
+
+    impl = proj / "lean" / "Impl.lean"
+    impl.write_text("-- pyverean:placeholder\n", encoding="utf-8")
+    proof = proj / "lean" / "Proof.lean"
+    proof.write_text("-- existing proof work\n", encoding="utf-8")
+    pbt = proj / "pbt" / "test_spec_pbt.py"
+    pbt.write_text(
+        "# pyverean:autogen (remove this line to preserve manual edits on `pyverean sync`)\n",
+        encoding="utf-8",
+    )
+
+    assert load_manifest(proj).name == proj.name
+    assert load_locks(proj) == old_state
+    assert cli_main(["init", str(proj)]) == 1
+    assert cli_main(["sync", str(proj), "--no-compile"]) == 0
+
+    new_lock = proj / ".verleank" / "locks.json"
+    assert new_manifest.exists()
+    assert old_manifest.exists()
+    assert old_lock.read_text(encoding="utf-8") == old_state.to_json()
+    new_state = load_locks(proj)
+    assert new_state.ffi_impl_sha256 == old_state.ffi_impl_sha256
+    assert "lean/GeneratedSpec.lean" in new_state.files
+    assert impl.read_text(encoding="utf-8").startswith("-- verleank:placeholder")
+    assert "VERLEANK_TEST_FFI" in pbt.read_text(encoding="utf-8")
+    assert proof.read_text(encoding="utf-8") == "-- existing proof work\n"
+
+    new_lock.unlink()
+    with pytest.raises(FileNotFoundError, match=r"\.verleank/locks\.json"):
+        load_locks(proj)
 
 
 def test_cli_guide_and_python_mixed_spec_step0(
@@ -31,7 +72,7 @@ def test_cli_guide_and_python_mixed_spec_step0(
     """Test `guide`, `init`, `sync` (mixed `@target` + `@oracle` + `Prop` cause), `pbt`, `prompt`."""
     assert cli_main(["guide"]) == 0
     guide_out = capsys.readouterr().out
-    assert "pyverean Spec Writing Guide" in guide_out
+    assert "verleank Spec Writing Guide" in guide_out
     assert "@oracle" in guide_out
 
     proj = tmp_path / "mixed_demo"
@@ -281,7 +322,7 @@ theorem tri_sum_correct (n : Int) (h_pre : GeneratedSpec.tri_sum_pre n) :
     assert {c["name"]: c for c in eq_data["checks"]}["spec_equiv_and_axioms"]["passed"] is False
     (proj / "lean" / "SpecEquiv.lean").write_text(good_equiv, encoding="utf-8")
 
-    # (d) Modify Impl.lean after `pyverean ffi` -> stale `.so` detected by audit!
+    # (d) Modify Impl.lean after `verleank ffi` -> stale `.so` detected by audit!
     good_impl = (proj / "lean" / "Impl.lean").read_text(encoding="utf-8")
     (proj / "lean" / "Impl.lean").write_text(good_impl + "\n-- edited after ffi\n", encoding="utf-8")
     assert cli_main(["audit", str(proj), "--json", "--skip-pbt"]) == 1
@@ -334,7 +375,7 @@ theorem isqrt_correct (n : Nat) (_h_pre : Spec.isqrt_pre n) :
         encoding="utf-8",
     )
 
-    # `pyverean pbt` on Lean-origin runs Lean Plausible only
+    # `verleank pbt` on Lean-origin runs Lean Plausible only
     assert cli_main(["pbt", str(proj)]) == 0
     pbt_out = capsys.readouterr().out
     assert "[PASS] pbt (lean):" in pbt_out
