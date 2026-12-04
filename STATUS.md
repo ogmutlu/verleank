@@ -1,14 +1,14 @@
 # STATUS.md — Antigravity Progress & Handoff State
 
-* **Active Phase:** Phase 2 **COMPLETE** — Ready for Phase 3 (AI Optimization & Proof Loop in `agent/`)
+* **Active Phase:** Phase 2.5 (Self-Hosted & Verified `TranspilerCore`) **COMPLETE** — Ready for Phase 3 (AI Optimization & Proof Loop in `agent/`)
 * **Pinned Toolchain:** `leanprover/lean4:v4.36.0` (commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Lake `5.0.0-src+611c117`)
 * **Pinned `Plausible`:** `leanprover-community/plausible` @ `v4.36.0` (`054b228ce0ac61d767c6e71ba73a24728f191b72`)
 * **Python Environment:** `python/.venv` (Python 3.13.5, `ty 1.1.0`, `hypothesis 6.170.27`, `pytest 9.2.0`, optional `mypy 2.4.1`)
 * **Last Verification Gate Runs:**
-  * `./scripts/verify_lean.sh` — **PASS** (exit code `0`, 81 jobs, kernel accepted with `{Classical.choice, propext, Quot.sound}`, 25/25 `Plausible` PBT passed)
+  * `./scripts/verify_lean.sh` — **PASS** (exit code `0`, 85 jobs, kernel accepted with `{Classical.choice, propext, Quot.sound}`, 25/25 `Plausible` PBT passed)
   * `python/.venv/bin/ty check --project python --error-on-warning python/pyspec python/scripts python/tests` — **PASS** (`All checks passed!`)
-  * `python/.venv/bin/mypy --config-file python/pyproject.toml --follow-imports=silent python/pyspec python/scripts python/tests` — **PASS** (`Success: no issues found in 12 source files`)
-  * `python/.venv/bin/pytest -v python/tests` — **PASS** (`59 passed, 0 failed, 0 skipped`: 55 unit/checker/PBT/round-trip + 4 CPython-vs-Lean `#eval` differential tests)
+  * `python/.venv/bin/mypy --config-file python/pyproject.toml --follow-imports=silent python/pyspec python/scripts python/tests` — **PASS** (`Success: no issues found in 16 source files`)
+  * `python/.venv/bin/pytest -v python/tests` — **PASS** (`69 passed, 0 failed, 0 skipped`: 55 unit/checker/PBT/round-trip + 4 CPython-vs-Lean `#eval` differential + 10 ADT/`match`/self-hosting/bootstrap differential tests)
 
 ---
 
@@ -80,15 +80,42 @@
 
 ---
 
+## Phase 2.5 Checklist: Self-Hosted & Verified `TranspilerCore` (COMPLETE)
+
+### Language Extensions (`pyspec` ADTs & `match`)
+- [x] `python/pyspec/checker.py`: Two-pass `TypeAlias` tagged-union collection over `@dataclass(frozen=True)` variants (supporting recursive & forward references), exhaustive `match` (`MatchClass`, `MatchAs`, `MatchValue`, `MatchSingleton`, `MatchOr` with conservative branch aliasing merge), typed tuple unpacking, dataclass field attribute type inference, move-on-dataclass-construction ownership checks, `list.extend`, and `str(...)`.
+- [x] `python/pyspec/transpiler.py`: Lean 4 `inductive ... deriving Repr, BEq` emission for sum types (and structures transitively referencing sum types, preserving `deriving Repr, DecidableEq` on plain structures), `Sum.Variant` / `Struct.mk` constructors (positional & keyword), `ast.Match` -> Lean `match`, arbitrary-arity right-nested tuple unpacking, `list.extend` -> `++`, `str`/`list` `+` -> `++`, `str(x)` -> `toString (x)`.
+
+### 3-Layer Self-Hosted Compiler Pipeline & Proofs
+- [x] `python/pyspec/ast_lower.py`: Thin untrusted CPython `ast.Module -> PyIR` adapter.
+- [x] `python/pyspec/transpiler_core.py`: 100% self-hosted `PyIR -> LeanIR` lowering core inside strict `pyspec` (passes Stage 1 `ty` + Stage 2 checker; pure, zero `PyCompat`, zero `partial`).
+- [x] `python/pyspec/lean_printer.py`: Thin mechanical `LeanIR -> Lean 4.36.0` pretty-printer (with parameter mutation `let mut` re-binding).
+- [x] `lean/GeneratedSpecs/TranspilerCore.lean`: Deterministically self-transpiled from `transpiler_core.py` via `python/scripts/generate_specs.py` (0 errors, 0 warnings, 0 `PyCompat`, 0 `partial`).
+- [x] `lean/Benchmarks/TranspilerProof.lean`: Mechanically verified compiler correctness theorems directly on `GeneratedSpecs.TranspilerCore` (0 errors, 0 warnings, 0 `sorry`, standard axioms only).
+- [x] `python/tests/test_transpiler_selfhost.py`: 10 tests covering ADT/`match` checking & compilation, self-hosting determinism/purity/totality, end-to-end 3-layer pipeline vs. CPython, and CPython-vs-Lean `#eval` structural `BEq` bootstrap differential testing.
+
+### Verified Compiler Correctness Theorems (`lean/Benchmarks/TranspilerProof.lean`)
+
+| Theorem | Property Proven on `GeneratedSpecs.TranspilerCore` | `lean_verify` |
+|---|---|---|
+| `lower_expr_no_raw_divmod` | `OpFloorDiv`/`OpMod` never appear in lowered `LeanExpr` or lifted `LeanStmt`s | [x] (`propext`, `Quot.sound`) |
+| `transpile_module_no_raw_divmod` | Whole-module lowering eliminates all raw `OpFloorDiv`/`OpMod` in favor of `MOPyDiv`/`MOPyMod` | [x] (`propext`, `Quot.sound`) |
+| `lower_expr_pure_no_lifting` | Pure expressions (`expr_is_fallible_spec e = false`) preserve `next_tmp` and emit `#[]` lifted statements | [x] (`propext`, `Quot.sound`) |
+| `transpile_module_boundary_sound` | Pure modules (`imports_pycompat = false`) emit only non-fallible functions with zero `LTExcept`, `LSBind`, `LSThrow`, `LEPySlice`, `OpFloorDiv`, or `OpMod` | [x] (`propext`, `Quot.sound`) |
+| `lower_expr_preserves_semantics` | Exact big-step semantic preservation (identical `Val` AND identical left-to-right `PyError` short-circuiting) for all 13 `PyExpr` constructors under temporary-name hygiene | [x] (`propext`, `Classical.choice`, `Quot.sound`) |
+
+---
+
 ## Verification Output Log
 
-### `lean_verify` Audit (All Benchmark & Round-Trip Theorems)
+### `lean_verify` Audit (All Benchmark, Round-Trip & Transpiler Theorems)
 * **Phase 1 (`Benchmarks.*`):** `isqrt_correct`, `binarySearch_correct`, `binarySearch_refines`, `sort_correct`, `prefixSums_correct`, `maxWindowSum_correct`, `maxWindowSum_refines`, `pyTransform_correct`, `pyTransform_refines`, `reach_correct` — all `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, warnings `[]`.
 * **Phase 2 (`Benchmarks.PyRoundtrip.*`):** `isqrt_py_roundtrip`, `binary_search_py_roundtrip`, `binary_search_py_roundtrip_post`, `sort_py_roundtrip`, `prefix_sums_py_roundtrip`, `prefix_sums_py_roundtrip_post`, `max_window_sum_py_roundtrip`, `py_div_indexing_py_roundtrip`, `graph_reachability_py_roundtrip` — all `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, warnings `[]`.
+* **Phase 2.5 (`Benchmarks.TranspilerProof.*`):** `lower_expr_no_raw_divmod`, `transpile_module_no_raw_divmod`, `lower_expr_pure_no_lifting`, `transpile_module_boundary_sound` (`[propext, Quot.sound]`), and `lower_expr_preserves_semantics` (`[propext, Classical.choice, Quot.sound]`) — all `trust: "standard"`, `non_standard_axioms: []`, `warnings: []`.
 
 ### `./scripts/verify_lean.sh` Output (Exit Code `0`)
 ```text
-Build completed successfully (81 jobs).
+Build completed successfully (85 jobs).
 Resolving dependencies
 Building and exporting
 Running Lean default kernel on solution
@@ -104,13 +131,16 @@ $ python/.venv/bin/ty check --project python --error-on-warning python/pyspec py
 All checks passed!
 
 $ python/.venv/bin/mypy --config-file python/pyproject.toml --follow-imports=silent python/pyspec python/scripts python/tests
-Success: no issues found in 12 source files
+Success: no issues found in 16 source files
 
 $ python/.venv/bin/pytest -v python/tests/test_checker.py python/tests/test_pbt.py python/tests/test_roundtrip.py
-55 passed in 4.25s
+55 passed in 4.13s
 
 $ python/.venv/bin/pytest -v python/tests/test_differential.py
-4 passed in 10.40s
+4 passed in 10.54s
+
+$ python/.venv/bin/pytest -v python/tests/test_transpiler_selfhost.py
+10 passed in 3.65s
 ```
 
 ---

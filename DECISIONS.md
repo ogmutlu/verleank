@@ -57,6 +57,17 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
 * **Decision:** Make `ty` the Stage 1 default in `python/pyspec/checker.py` (retaining `type_checker="mypy"` and `"pyright"` as selectable backends), enable all soundness rules above plus `--error-on-warning` and `-c analysis.respect-type-ignore-comments=false` (preventing `# type: ignore` and `# ty: ignore` smuggling), and filter only `invalid-implicit-return-in-function-with-stub-body` / `invalid-implicit-return` on AST-verified contract-only/`@inductive`/`@lean_spec` lines.
 * **Consequence:** Stage 1 checking is ~20× faster with zero Node.js dependency, tighter ignore-comment lockdown, and full compatibility with both `ty` and `mypy --strict` across the codebase (`59/59` Python tests passing).
 
+## ADR-009: Phase 2.5 Self-Hosted Verified Transpiler Core (ADTs, `match`, & 3-Layer Split)
+* **Context:** Making the transpiler itself translatable and verifiable in Lean required extending the strict `pyspec` subset with Algebraic Data Types (recursive tagged unions), exhaustive `match` statements, tuple unpacking, `list.extend`, and `str(...)`. Three Lean 4.36.0 and architecture constraints guided the design:
+  1. `deriving DecidableEq` does not apply to nested `inductive` types containing `Array`/`List` (e.g., `PECall (fn : String) (args : Array PyExpr)`), whereas `deriving Repr, BEq` works cleanly and Lean 4.36.0 proves structural/well-founded termination automatically on `Id.run do ... for a in args do ...` with zero `partial` and zero manual `termination_by`.
+  2. Mutual recursion across top-level Python functions (`lower_stmt` ↔ `lower_stmts`) would require `mutual ... end` blocks in emitted Lean; inlining child-statement loops directly inside `lower_stmt` keeps every function cleanly self-recursive.
+  3. Separating untrusted CPython `ast` parsing and string formatting from the semantic `PyIR -> LeanIR` lowering pass keeps the verified core 100% pure (`SpecCore`-only, zero `PyCompat`) and compact.
+* **Decision:**
+  1. Extend `python/pyspec/checker.py` and `python/pyspec/transpiler.py` with two-pass `TypeAlias` sum types over `@dataclass(frozen=True)` variants (emitting Lean `inductive ... deriving Repr, BEq` while preserving `deriving Repr, DecidableEq` on plain non-ADT structures), exhaustive `match` lowering, arbitrary-arity tuple unpacking, move-on-dataclass-construction ownership checks, `list.extend`, and `str(...)`.
+  2. Build the 3-layer compiler pipeline: `python/pyspec/ast_lower.py` (`ast -> PyIR`), self-hosted `python/pyspec/transpiler_core.py` (`PyIR -> LeanIR`), and `python/pyspec/lean_printer.py` (`LeanIR -> Lean 4`).
+  3. Self-transpile `transpiler_core.py` into `lean/GeneratedSpecs/TranspilerCore.lean` and formally prove in `lean/Benchmarks/TranspilerProof.lean`: floored-division/mod lowering soundness (`transpile_module_no_raw_divmod`), `SpecCore`/`PyCompat` import-boundary soundness (`lower_expr_pure_no_lifting` & `transpile_module_boundary_sound`), and exact big-step semantic preservation (`lower_expr_preserves_semantics`, proving identical values and left-to-right `PyError` short-circuiting under ANF monadic lifting and temporary-name hygiene).
+* **Consequence:** `GeneratedSpecs.TranspilerCore` is 100% total (`0` `partial`), pure (`0` `PyCompat` imports), verified under standard axioms only (`{propext, Classical.choice, Quot.sound}`), and cross-checked against CPython via structural `BEq` bootstrap differential tests in `python/tests/test_transpiler_selfhost.py`.
+
 ---
 
 <!-- Template for new entries:

@@ -265,6 +265,20 @@ antigravity/
   * Build Hypothesis differential test suite (`test_differential.py`) comparing CPython against Lean `#eval`.
 * **Exit Gate:** 100% pass rate on checker rejection and differential tests; all Phase 1 benchmarks auto-generate from `.py` files, pass Python PBT on executable clauses, and re-prove against Phase 1 Lean implementations.
 
+### Phase 2.5: Self-Hosted & Verified `TranspilerCore` (`PyIR → LeanIR`)
+* **Deliverables:**
+  * Extend `pyspec` (`checker.py` + `transpiler.py`) with Algebraic Data Types (tagged unions `TypeAlias = VariantA | VariantB` of `@dataclass(frozen=True)` variants -> Lean `inductive`) and exhaustive `match` / pattern matching -> Lean `match`.
+  * Refactor `py2lean` cleanly into:
+    1. Thin untrusted CPython AST adapter (`ast_lower.py`: `ast.Module -> PyIR`).
+    2. **Self-hosted verified core (`transpiler_core.py`: `PyIR -> LeanIR`)** written 100% inside the strict `pyspec` subset (passing `ty` + Stage 2 checker and self-transpiling to `lean/GeneratedSpecs/TranspilerCore.lean`).
+    3. Thin mechanical pretty-printer (`lean_printer.py`: `LeanIR -> str`).
+  * Add Lean proofs (`lean/Benchmarks/TranspilerProof.lean`) verifying formal compiler properties directly on the auto-transpiled `GeneratedSpecs.TranspilerCore`:
+    * `SpecCore`/`PyCompat` import-boundary soundness (pure `PyIR` never sets `imports_pycompat`).
+    * Floored-division/modulo lowering soundness (`//` -> `pyDiv`, `%` -> `pyMod`).
+    * Big-step semantic preservation (`evalLeanIR (transpileExpr e) = evalPyIR e` for pure and fallible `PyIR` expressions, including exact left-to-right `PyError` short-circuiting).
+    * Bootstrap differential test: CPython `transpiler_core` vs. Lean `#eval GeneratedSpecs.TranspilerCore` produce identical `LeanIR`.
+* **Exit Gate:** `transpiler_core.py` passes `checker.py` (`ty` + Stage 2), self-transpiles cleanly to `lean/GeneratedSpecs/TranspilerCore.lean`, all compiler soundness & semantic preservation theorems pass `lean_verify` + `./scripts/verify_lean.sh` with standard axioms only, and all 6 Phase 1/2 benchmarks + bootstrap test pass 100%.
+
 ### Phase 3: AI Optimization & Proof Loop (`agent/`)
 * **Deliverables:**
   * Automated agent harness ingesting read-only `Spec.lean`, benchmark harness, and a Lean 4 performance style guide (single-owner `Array` updates, `UInt64`/`USize`, tail recursion, `vcgen ... with try finish`).
