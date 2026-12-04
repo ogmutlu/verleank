@@ -131,6 +131,12 @@ def naive_bound(n: int) -> int:
     assert manifest.targets[0].oracle == "naive_bound"
     assert manifest.targets[0].pbt_relation == "contract_and_status"
     assert (proj / "lean" / "GeneratedSpec.lean").exists()
+    assert (proj / "lean" / "GeneratedOracle.lean").exists()
+    gen_spec_src = (proj / "lean" / "GeneratedSpec.lean").read_text(encoding="utf-8")
+    gen_oracle_src = (proj / "lean" / "GeneratedOracle.lean").read_text(encoding="utf-8")
+    assert "naive_bound" not in gen_spec_src
+    assert "naive_bound_spec" in gen_oracle_src
+    assert "import GeneratedSpec" in gen_oracle_src
     assert (proj / "lean" / "Challenge.lean").exists()
     assert (proj / "lean" / "SpecEquiv.lean").exists()
     pbt_src = (proj / "pbt" / "test_spec_pbt.py").read_text(encoding="utf-8")

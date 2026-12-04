@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pyspec.ffi_gen import BuiltFFILibrary
-from pyspec.transpiler import TranspileBackend, transpile_file
+from pyspec.transpiler import TranspileBackend, transpile_file_split
 from pyspec.transpiler_native import NativeTranspiler, build_native_transpiler
 from verleank.analyze import AnalysisResult, analyze_lean_spec, analyze_python_spec
 from verleank.manifest import (
@@ -148,6 +148,8 @@ def _render_lakefile(
     libs: list[str] = []
     if py_origin:
         libs.append("GeneratedSpec")
+        if manifest.oracles:
+            libs.append("GeneratedOracle")
     if use_idiomatic or not py_origin:
         libs.append("Spec")
     if use_idiomatic:
@@ -496,6 +498,8 @@ def _render_domain_pbt_stub(manifest: ProjectManifest) -> str:
     """Create initial agent/user-owned `lean/DomainPBT.lean` (never overwritten once present)."""
     spec_mod = "GeneratedSpec" if manifest.origin == "python" else "Spec"
     imports = ["import SpecCore.PBT", f"import {spec_mod}"]
+    if manifest.origin == "python" and manifest.oracles:
+        imports.append("import GeneratedOracle")
     if manifest.uses_pycompat:
         imports.append("import PyCompat")
     lines: list[str] = [
@@ -528,7 +532,10 @@ def _render_lean_pbt(
     include_domain: bool = True,
 ) -> str:
     spec_mod = "GeneratedSpec" if manifest.origin == "python" else "Spec"
+    has_sep_oracle = manifest.origin == "python" and bool(manifest.oracles)
     imports = ["import SpecCore.PBT", f"import {spec_mod}"]
+    if has_sep_oracle:
+        imports.append("import GeneratedOracle")
     if manifest.uses_pycompat:
         imports.append("import PyCompat")
     if impl_ready:
@@ -592,7 +599,8 @@ def _render_lean_pbt(
                 )
                 checks.append(f'    checkPropIO "{t.name}: Impl satisfies {spec_mod}_post"\n      {prop}')
             elif t.oracle is not None and t.pbt_relation == "exact" and not t.fallible:
-                ora_call = f"{spec_mod}.{t.oracle}_spec {args}"
+                ora_mod = "GeneratedOracle" if has_sep_oracle else spec_mod
+                ora_call = f"{ora_mod}.{t.oracle}_spec {args}"
                 checks.append(
                     f'    checkPropIO "{t.name}: Impl matches oracle {t.oracle}"\n'
                     f"      (∀ {binders}, {call} = {ora_call})"
@@ -601,7 +609,8 @@ def _render_lean_pbt(
             # Step 0 (before Impl is written): fuzz executable target or oracle against decidable post
             ora = t.effective_oracle
             if ora is not None and t.contract == "bool" and t.has_post and not t.fallible:
-                ora_call = f"{spec_mod}.{ora}_spec {args}"
+                ora_mod = "GeneratedOracle" if (has_sep_oracle and t.oracle is not None) else spec_mod
+                ora_call = f"{ora_mod}.{ora}_spec {args}"
                 prop = (
                     f"(∀ {binders}, {spec_mod}.{t.name}_pre {args} → {spec_mod}.{t.name}_post {args} ({ora_call}))"
                     if t.has_pre
@@ -879,7 +888,10 @@ def _py_sample_arg(py_ty: str) -> str | None:
 def _render_lean_sandbox(manifest: ProjectManifest, *, impl_ready: bool) -> str:
     """Generate an interactive Lean 4 playground (`lean/Sandbox.lean`) importing verified `Impl`."""
     spec_mod = "GeneratedSpec" if manifest.origin == "python" else "Spec"
+    has_sep_oracle = manifest.origin == "python" and bool(manifest.oracles)
     imports = [f"import {spec_mod}"]
+    if has_sep_oracle:
+        imports.append("import GeneratedOracle")
     if impl_ready:
         imports.append("import Impl")
     if manifest.uses_pycompat:
@@ -910,24 +922,24 @@ def _render_lean_sandbox(manifest: ProjectManifest, *, impl_ready: bool) -> str:
         sample_args = [_lean_sample_arg(ty) for _, ty in t.lean_params]
         param_desc = ", ".join(f"{n} : {ty}" for n, ty in t.lean_params)
         lines.append(f"-- Target `{t.name}` ({param_desc}) -> {t.lean_ret_type}")
+        ora = t.effective_oracle
+        ora_mod = "GeneratedOracle" if (has_sep_oracle and t.oracle is not None) else spec_mod
         if all(a is not None for a in sample_args):
             args_s = " ".join(str(a) for a in sample_args)
             if impl_ready:
                 lines.append(f"#eval Impl.{t.name} {args_s}")
             else:
                 lines.append(f"-- #eval Impl.{t.name} {args_s}  -- uncomment once Impl.lean is ready")
-            ora = t.effective_oracle
             if ora is not None:
-                lines.append(f"#eval {spec_mod}.{ora}_spec {args_s}")
+                lines.append(f"#eval {ora_mod}.{ora}_spec {args_s}")
         else:
             placeholders = " ".join(f"<{n}>" for n, _ in t.lean_params)
             if impl_ready:
                 lines.append(f"-- #eval Impl.{t.name} {placeholders}")
             else:
                 lines.append(f"-- #eval Impl.{t.name} {placeholders}  -- uncomment once Impl.lean is ready")
-            ora = t.effective_oracle
             if ora is not None:
-                lines.append(f"-- #eval {spec_mod}.{ora}_spec {placeholders}")
+                lines.append(f"-- #eval {ora_mod}.{ora}_spec {placeholders}")
         lines.append("")
 
     return "\n".join(lines)
@@ -1159,16 +1171,28 @@ def sync_project(
         manifest = analysis.manifest
         manifest.transpiler = transpiler_mode
 
-        # Deterministic verified py2lean generation -> locked GeneratedSpec.lean
+        # Deterministic verified py2lean generation -> locked GeneratedSpec.lean (+ non-TCB GeneratedOracle.lean)
         backend = resolve_transpiler_backend(
             transpiler_mode, proj_dir, repo_lean_dir=repo_lean_dir
         )
-        generated_lean = transpile_file(
-            spec_py, namespace="GeneratedSpec", run_stage1=run_stage1, backend=backend
+        generated_lean, generated_oracle = transpile_file_split(
+            spec_py,
+            spec_namespace="GeneratedSpec",
+            oracle_namespace="GeneratedOracle",
+            run_stage1=run_stage1,
+            backend=backend,
         )
         gen_path = lean_dir / "GeneratedSpec.lean"
         _write_locked(gen_path, generated_lean)
+        oracle_path = lean_dir / "GeneratedOracle.lean"
+        if generated_oracle is not None:
+            _set_writable(oracle_path)
+            oracle_path.write_text(generated_oracle, encoding="utf-8")
+        elif oracle_path.exists():
+            _set_writable(oracle_path)
+            oracle_path.unlink()
     else:
+        generated_oracle = None
         spec_lean = lean_dir / "Spec.lean"
         analysis = analyze_lean_spec(
             spec_lean,
@@ -1277,9 +1301,11 @@ def sync_project(
     lean_checked = False
     lake_bin = shutil.which("lake")
     if compile_lean and lake_bin is not None:
-        target_mod = "GeneratedSpec" if manifest.origin == "python" else "Spec"
+        target_mods = ["GeneratedSpec"] if manifest.origin == "python" else ["Spec"]
+        if generated_oracle is not None:
+            target_mods.append("GeneratedOracle")
         proc = subprocess.run(
-            [lake_bin, "build", target_mod],
+            [lake_bin, "build", *target_mods],
             cwd=lean_dir,
             capture_output=True,
             text=True,
@@ -1288,7 +1314,7 @@ def sync_project(
         )
         if proc.returncode != 0:
             raise RuntimeError(
-                f"`lake build {target_mod}` failed during `verleank sync`:\n"
+                f"`lake build {' '.join(target_mods)}` failed during `verleank sync`:\n"
                 f"{proc.stdout}\n{proc.stderr}"
             )
         lean_checked = True

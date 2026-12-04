@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from pyspec.transpiler import transpile_file
+from pyspec.transpiler import transpile_file_split
 from verleank.manifest import (
     ProjectManifest,
     TranspilerMode,
@@ -307,6 +307,7 @@ def _bwrap_audit_workspace(
             "lake-manifest.json",
             "PBT.lean",
             "DomainPBT.lean",
+            "GeneratedOracle.lean",
             "Sandbox.lean",
             "_verleankAuditCheck.lean",
         }
@@ -330,7 +331,9 @@ def _bwrap_audit_workspace(
         lean_libs = [
             str(lib["name"])
             for lib in raw_cfg.get("lean_lib", [])
-            if isinstance(lib, dict) and isinstance(lib.get("name"), str)
+            if isinstance(lib, dict)
+            and isinstance(lib.get("name"), str)
+            and lib["name"] not in {"DomainPBT", "GeneratedOracle"}
         ]
 
         pkgs_dir = stage_dir / ".lake" / "packages"
@@ -530,8 +533,12 @@ def audit_project(
         gen_lean = lean_dir / "GeneratedSpec.lean"
         try:
             backend = resolve_transpiler_backend(transpiler_mode, proj_dir)
-            re_emitted = transpile_file(
-                spec_py, namespace="GeneratedSpec", run_stage1=run_stage1, backend=backend
+            re_emitted, _re_oracle = transpile_file_split(
+                spec_py,
+                spec_namespace="GeneratedSpec",
+                oracle_namespace="GeneratedOracle",
+                run_stage1=run_stage1,
+                backend=backend,
             )
             on_disk = gen_lean.read_text(encoding="utf-8") if gen_lean.exists() else ""
             if re_emitted == on_disk:

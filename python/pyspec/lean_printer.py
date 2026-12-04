@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import fields, is_dataclass
 
 from pyspec.transpiler_core import (
@@ -749,11 +750,19 @@ def _has_while(stmts: list[LeanStmt]) -> bool:
     return False
 
 
-def print_module(m: LeanModule) -> str:
+def print_module(
+    m: LeanModule,
+    *,
+    extra_imports: Sequence[str] = (),
+    extra_opens: Sequence[str] = (),
+) -> str:
     intrinsic = any(_has_while(f.body) for f in m.funcs)
     parts = ["import Std.WP", "import SpecCore"] if intrinsic else ["import SpecCore"]
     if m.imports_pycompat:
         parts.append("import PyCompat")
+    for imp in extra_imports:
+        if f"import {imp}" not in parts:
+            parts.append(f"import {imp}")
     parts.append("")
     if m.doc:
         docs = m.doc.replace("/-", "/ -").replace("-/", "- /")
@@ -763,8 +772,13 @@ def print_module(m: LeanModule) -> str:
     if m.name:
         parts.append(f"namespace {_qualified(m.name)}")
         parts.append("")
-    opens = "SpecCore PyCompat" if m.imports_pycompat else "SpecCore"
-    parts.append(f"open {opens}")
+    open_list = ["SpecCore"]
+    if m.imports_pycompat:
+        open_list.append("PyCompat")
+    for op in extra_opens:
+        if op not in open_list:
+            open_list.append(op)
+    parts.append(f"open {' '.join(open_list)}")
     for data in m.data:
         parts.extend(["", _print_data(data)])
     logical: dict[int, list[LeanLogicDecl]] = {}
