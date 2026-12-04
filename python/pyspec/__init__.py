@@ -5,10 +5,12 @@ from pyspec.decorators import (
     inductive,
     invariant,
     lean_spec,
+    oracle,
     requires,
     rule,
     spec,
     strategy,
+    target,
     variant,
 )
 from pyspec.logic import MathSet, Multiset, Prop, PropLike, Seq, exists, forall, iff, implies
@@ -49,7 +51,9 @@ __all__ = [
     "inductive",
     "rule",
     "lean_spec",
+    "oracle",
     "strategy",
+    "target",
     "invariant",
     "variant",
     "sorted_list",

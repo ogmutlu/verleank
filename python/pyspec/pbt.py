@@ -276,13 +276,14 @@ def check_compiled_binary(
     max_examples: int = 100,
     strategies: dict[str, SearchStrategy[Any]] | None = None,
     compare_against_spec_body: bool = False,
+    reference_fn: Callable[..., Any] | None = None,
 ) -> PBTReport:
     """Hook `pyspec.pbt` directly onto a compiled `.so`/`.dylib` Python wrapper function.
 
     1. Binds the exact signature and `@requires`/`@ensures`/`@strategy` contracts from `spec_fn`
        onto `binary_fn` and runs `check_function` directly on the compiled binary.
-    2. When `compare_against_spec_body=True`, also differentially fuzzes `binary_fn` against
-       the executable naive Python body of `spec_fn` (checking identical outputs & exceptions).
+    2. When `compare_against_spec_body=True` (or `reference_fn` is provided), also differentially
+       fuzzes `binary_fn` against `reference_fn or spec_fn` (checking identical outputs & exceptions).
     """
 
     @functools.wraps(spec_fn)
@@ -294,7 +295,8 @@ def check_compiled_binary(
     setattr(_bound, "__pyspec__", copy.deepcopy(spec_meta))
 
     contract_report = check_function(_bound, max_examples=max_examples, strategies=strategies)
-    if not contract_report.passed or not compare_against_spec_body:
+    diff_target = reference_fn if reference_fn is not None else (spec_fn if compare_against_spec_body else None)
+    if not contract_report.passed or diff_target is None:
         return contract_report
 
     sig = inspect.signature(spec_fn)
@@ -321,7 +323,7 @@ def check_compiled_binary(
         return True
 
     diff_report = check_differential(
-        spec_fn,
+        diff_target,
         binary_fn,
         arg_strategies=arg_strategies,
         precondition=_pre if spec_meta.requires else None,

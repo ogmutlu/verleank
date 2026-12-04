@@ -217,6 +217,21 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 - The rebuilt native backend reproduced all eight generated Lean files byte for byte. `lean_verify` audited `FFI.Exports.pyvereanPyTransform_eq_spec` with standard axioms and no warnings. The offline `ty` check passed.
 - `./scripts/verify_lean.sh` exited 0 after rebuilding 94 Lake jobs. Kernel replay accepted only `propext`, `Classical.choice`, and `Quot.sound`, and Plausible reported 37 passed and 0 failed. The full Python and agent suite reported 122 passed in 439.31s.
 
+## `pyverean` User CLI & Spec Writing Guide (COMPLETE)
+
+- [x] `python/pyspec/decorators.py`, `python/pyspec/__init__.py`, `python/pyspec/checker.py`, `python/pyspec/pbt.py`: Added `@target` (optional `ffi`, `pbt_relation`) and `@oracle(for_=...)` decorators and `reference_fn` support in `check_compiled_binary`.
+- [x] `python/pyverean/` (`manifest.py`, `analyze.py`, `prompt_gen.py`, `scaffold.py`, `pbt_runner.py`, `ffi_cmd.py`, `audit.py`, `scanner.py`, `cli.py`, `__main__.py`) + `pyverean` console script in `python/pyproject.toml`:
+  - `pyverean init <dir> [--from python|lean] [--direct] [--transpiler python|native]`
+  - `pyverean sync [dir] [--transpiler python|native]` (validates spec, detects `body`/`contract`/`oracle` with exact `Prop` line cause & `forall_in_range` tip, locks `GeneratedSpec.lean`/`Challenge.lean`/`comparator.json` with SHA-256, scaffolds `pbt/test_spec_pbt.py` + `lean/PBT.lean`, writes manual `prompts/agent_task.md`)
+  - `pyverean pbt [dir] [--python] [--lean] [--ffi]`
+  - `pyverean prompt [dir] [--print | --copy]`
+  - `pyverean ffi [dir] [--bench] [--allow-unverified]` (builds `dist/lib<pkg>.so` + `ty`-clean `dist/<pkg>_ffi.py`, records `Impl.lean` SHA-256, runs binary PBT & optional speedup benchmark)
+  - `pyverean audit [dir] [--json] [--transpiler python|native]` (7-stage zero-trust gate: SHA-256 locks, deterministic re-transpilation, source-escape scan, `lake build`, biconditional `↔` `SpecEquiv` + `#print axioms`, independent `lake check` kernel replay, `bwrap` `lake comparator`, Lean `Plausible` + Python Hypothesis PBT, FFI staleness/`ty`/binary PBT, and TCB footprint report)
+  - `pyverean guide` (prints `docs/spec_guide.md`)
+- [x] `docs/spec_guide.md`: Concise 1-page Spec Writing Guide covering `@target`/`@spec`/`@oracle`, `bool` vs. `Prop`, strict `pyspec` rules, and idiomatic `Spec.lean` guidelines.
+- [x] `python/tests/test_cli.py`: 3 comprehensive end-to-end tests (`3 passed in 5m27s`) covering mixed `@target`+`@oracle` Step 0 analysis & PBT, full Python-origin lifecycle with `--transpiler native` `.so` parity + idiomatic `Spec` + biconditional `SpecEquiv` + FFI `.so` + full `audit` + 4 anti-cheating rejections (tampered `spec.py`, `native_decide` escape, weakened one-way `SpecEquiv`, stale `.so`), and full Lean-origin lifecycle (`init --from lean -> sync -> pbt -> audit`).
+- [x] `uv run --project python --offline ty check --project python --error-on-warning python/pyspec python/pyverean python/scripts python/tests agent`: `All checks passed!`; pure Python test suites: `59 passed in 3.52s`.
+
 ## SAT Solver Project — Step 0 Checkpoint (READY FOR STEP 1)
 
 - [x] Minimal audit-first ground-truth spec in `python/benchmarks/sat_solver.py` -> `lean/GeneratedSpecs/SatSolver.lean` (118 lines, zero `PyCompat`, zero `partial`: `Lit`, `CNF`, `SatResult`, `valid_cnf`, `eval_lit`, `eval_clause`, `eval_cnf`, `valid_sat_result`, `solve_sat_pre/post`, total `brute_force_sat_spec` with `termination_by`/`decreasing_by`).

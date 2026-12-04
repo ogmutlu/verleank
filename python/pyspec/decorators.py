@@ -10,13 +10,15 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import ParamSpec, TypeVar, cast
+from typing import Literal, ParamSpec, TypeVar, cast, overload
 
 from pyspec.logic import Prop, PropLike
 
 P = ParamSpec("P")
 R = TypeVar("R")
 F = TypeVar("F", bound=Callable[..., object])
+
+PBTRelation = Literal["exact", "contract_and_status"]
 
 
 @dataclass
@@ -38,6 +40,10 @@ class SpecMetadata:
     is_ghost: bool = False
     is_inductive: bool = False
     is_rule: bool = False
+    is_target: bool = False
+    target_ffi: bool = True
+    target_pbt_relation: PBTRelation | None = None
+    oracle_for: str | None = None
     lean_target: str | None = None
 
 
@@ -83,6 +89,56 @@ def spec(fn: Callable[P, R]) -> Callable[P, R]:
     meta = get_metadata(fn)
     meta.is_ghost = True
     return fn
+
+
+@overload
+def target(fn: Callable[P, R]) -> Callable[P, R]: ...
+
+
+@overload
+def target(
+    fn: None = None,
+    *,
+    ffi: bool = True,
+    pbt_relation: PBTRelation | None = None,
+) -> Callable[[Callable[P, R]], Callable[P, R]]: ...
+
+
+def target(
+    fn: Callable[P, R] | None = None,
+    *,
+    ffi: bool = True,
+    pbt_relation: PBTRelation | None = None,
+) -> Callable[P, R] | Callable[[Callable[P, R]], Callable[P, R]]:
+    """Mark a top-level verification entrypoint (executable body or `...` stub).
+
+    Supports both `@target` and `@target(ffi=True, pbt_relation=...)`.
+    """
+
+    def decorator(inner: Callable[P, R]) -> Callable[P, R]:
+        meta = get_metadata(inner)
+        meta.is_target = True
+        meta.target_ffi = ffi
+        meta.target_pbt_relation = pbt_relation
+        return inner
+
+    if fn is not None:
+        return decorator(fn)
+    return decorator
+
+
+def oracle(
+    for_: str | Callable[..., object],
+) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Mark an executable PBT oracle for a `@target` function (never a verification target)."""
+    target_name = for_ if isinstance(for_, str) else str(getattr(for_, "__name__", ""))
+
+    def decorator(fn: Callable[P, R]) -> Callable[P, R]:
+        meta = get_metadata(fn)
+        meta.oracle_for = target_name
+        return fn
+
+    return decorator
 
 
 def inductive(fn: Callable[P, Prop]) -> Callable[P, Prop]:

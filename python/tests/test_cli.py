@@ -1,0 +1,349 @@
+"""End-to-end tests for the `pyverean` CLI (`init`, `sync`, `pbt`, `prompt`, `ffi`, `audit`, `guide`).
+
+Covers:
+1. Python-origin mixed spec (`@spec`, `@target` stub with `Prop`, `@oracle(for_=...)`):
+   verifies deterministic classification, line-level `Prop` cause reporting + `forall_in_range`
+   hint, Step 0 Hypothesis PBT on the oracle, prompt generation, and `pyverean guide`.
+2. Python-origin executable + `bool` spec full lifecycle in real Lean 4.36.0:
+   `init -> sync -> pbt (Step 0) -> idiomatic Spec + biconditional SpecEquiv + Impl + Proof
+   -> pbt --lean -> ffi --bench -> audit PASS` + 4 anti-cheating audit rejection tests
+   (tampered `spec.py`, `sorry`/`native_decide` escape, weakened one-way `SpecEquiv`, stale `.so`).
+3. Lean-origin full lifecycle in real Lean 4.36.0:
+   `init --from lean -> sync -> agent Impl + Proof -> pbt -> audit PASS` (verifying
+   `lake check`, `lake comparator`, `Plausible`, and TCB footprint reporting).
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from pyverean.cli import main as cli_main
+from pyverean.manifest import load_manifest
+
+
+def test_cli_guide_and_python_mixed_spec_step0(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Test `guide`, `init`, `sync` (mixed `@target` + `@oracle` + `Prop` cause), `pbt`, `prompt`."""
+    assert cli_main(["guide"]) == 0
+    guide_out = capsys.readouterr().out
+    assert "pyverean Spec Writing Guide" in guide_out
+    assert "@oracle" in guide_out
+
+    proj = tmp_path / "mixed_demo"
+    assert cli_main(["init", str(proj), "--from", "python"]) == 0
+    capsys.readouterr()
+
+    (proj / "spec" / "spec.py").write_text(
+        '''"""Mixed spec with stub @target (Prop) and executable @oracle."""
+from __future__ import annotations
+
+from pyspec import PropLike, ensures, forall, implies, oracle, requires, spec, target
+
+
+@spec
+def is_min_bound(n: int, res: int) -> PropLike:
+    return res <= n and forall(int, lambda k: implies(k > n, res < k))
+
+
+@target
+@requires(lambda n: n >= 0)
+@ensures(lambda n, res: is_min_bound(n, res))
+def find_bound(n: int) -> int:
+    ...
+
+
+@oracle(for_="find_bound")
+def naive_bound(n: int) -> int:
+    return n
+''',
+        encoding="utf-8",
+    )
+
+    assert cli_main(["sync", str(proj), "--no-compile"]) == 0
+    sync_out = capsys.readouterr().out
+    assert "Target: find_bound" in sync_out
+    assert "body:     stub" in sync_out
+    assert "contract: prop" in sync_out
+    assert "forall" in sync_out
+    assert "forall_in_range" in sync_out
+    assert "oracle:   naive_bound" in sync_out
+
+    manifest = load_manifest(proj)
+    assert manifest.origin == "python"
+    assert manifest.mode_summary == "mixed (with oracle)"
+    assert len(manifest.targets) == 1
+    assert manifest.targets[0].oracle == "naive_bound"
+    assert manifest.targets[0].pbt_relation == "contract_and_status"
+    assert (proj / "lean" / "GeneratedSpec.lean").exists()
+    assert (proj / "lean" / "Challenge.lean").exists()
+    assert (proj / "lean" / "SpecEquiv.lean").exists()
+    assert (proj / "pbt" / "test_spec_pbt.py").exists()
+
+    # Step 0 Python PBT runs Hypothesis on `@oracle` (`naive_bound`)
+    assert cli_main(["pbt", str(proj), "--python"]) == 0
+    pbt_out = capsys.readouterr().out
+    assert "[PASS] pbt (python):" in pbt_out
+
+    # Prompt mentions biconditional SpecEquiv and locked files
+    assert cli_main(["prompt", str(proj), "--print"]) == 0
+    prompt_out = capsys.readouterr().out
+    assert "SpecEquiv.lean" in prompt_out
+    assert "↔" in prompt_out
+    assert "find_bound_correct" in prompt_out
+
+
+def test_cli_python_end_to_end_idiomatic_ffi_audit_and_anticheat(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Full Python-origin lifecycle in real Lean 4.36.0 + FFI `.so` + zero-trust audit + tampering."""
+    if shutil.which("lake") is None:
+        pytest.skip("lake not available on PATH (run outside sandbox)")
+
+    proj = tmp_path / "tri_sum"
+    assert cli_main(["init", str(proj), "--from", "python"]) == 0
+    capsys.readouterr()
+
+    # Executable `@target` with decidable `bool` contract (`O(n)` naive loop -> agent refines to `O(1)`)
+    spec_source = '''"""Sum of integers 0 .. n-1."""
+from __future__ import annotations
+
+from pyspec import ensures, requires, target
+
+
+@target
+@requires(lambda n: n >= 0, label="nonneg")
+@ensures(lambda n, r: 2 * r == n * (n - 1), label="gauss_formula")
+def tri_sum(n: int) -> int:
+    total: int = 0
+    for i in range(n):
+        total = total + i
+    return total
+'''
+    (proj / "spec" / "spec.py").write_text(spec_source, encoding="utf-8")
+
+    # 1. Sync with Python backend, then re-sync with compiled native Lean transpiler and verify parity
+    assert cli_main(["sync", str(proj)]) == 0
+    sync_out = capsys.readouterr().out
+    assert "body:     executable" in sync_out
+    assert "contract: bool" in sync_out
+    assert "ground-truth spec compiled cleanly" in sync_out
+    py_generated = (proj / "lean" / "GeneratedSpec.lean").read_text(encoding="utf-8")
+
+    assert cli_main(["sync", str(proj), "--transpiler", "native"]) == 0
+    native_sync_out = capsys.readouterr().out
+    assert "transpiler: native" in native_sync_out
+    assert (proj / "lean" / "GeneratedSpec.lean").read_text(encoding="utf-8") == py_generated
+
+    # 2. Step 0 Python PBT on the naive executable target
+    assert cli_main(["pbt", str(proj), "--python"]) == 0
+    capsys.readouterr()
+
+    # 3. Simulate external agent writing clean functional Spec.lean, biconditional SpecEquiv.lean,
+    #    fast O(1) Impl.lean, and verified Proof.lean
+    (proj / "lean" / "Spec.lean").write_text(
+        """namespace Spec
+
+def tri_sum_pre (n : Int) : Prop :=
+  0 ≤ n
+
+def tri_sum_post (n res : Int) : Prop :=
+  2 * res = n * (n - 1)
+
+end Spec
+""",
+        encoding="utf-8",
+    )
+
+    (proj / "lean" / "SpecEquiv.lean").write_text(
+        """import GeneratedSpec
+import Spec
+
+namespace SpecEquiv
+
+theorem tri_sum_pre_equiv (n : Int) :
+    Spec.tri_sum_pre n ↔ GeneratedSpec.tri_sum_pre n := by
+  unfold Spec.tri_sum_pre GeneratedSpec.tri_sum_pre
+  omega
+
+theorem tri_sum_post_equiv (n : Int) (res : Int) (_h_pre : GeneratedSpec.tri_sum_pre n) :
+    Spec.tri_sum_post n res ↔ GeneratedSpec.tri_sum_post n res := by
+  unfold Spec.tri_sum_post GeneratedSpec.tri_sum_post
+  constructor <;> intro h <;> exact h
+
+end SpecEquiv
+""",
+        encoding="utf-8",
+    )
+
+    (proj / "lean" / "Impl.lean").write_text(
+        """namespace Impl
+
+def tri_sum (n : Int) : Int :=
+  (n * (n - 1)) / 2
+
+end Impl
+""",
+        encoding="utf-8",
+    )
+
+    (proj / "lean" / "Proof.lean").write_text(
+        """import GeneratedSpec
+import Spec
+import SpecEquiv
+import Impl
+
+private theorem two_mul_ediv_two_of_consecutive (n : Int) :
+    2 * ((n * (n - 1)) / 2) = n * (n - 1) := by
+  have hmod : (n * (n - 1)) % 2 = 0 := by
+    have hcases : n % 2 = 0 ∨ n % 2 = 1 := by omega
+    rcases hcases with h0 | h1
+    · have : (n * (n - 1)) % 2 = ((n % 2) * ((n - 1) % 2)) % 2 := Int.mul_emod n (n - 1) 2
+      rw [this, h0]; simp
+    · have hm1 : (n - 1) % 2 = 0 := by omega
+      have : (n * (n - 1)) % 2 = ((n % 2) * ((n - 1) % 2)) % 2 := Int.mul_emod n (n - 1) 2
+      rw [this, hm1]; simp
+  omega
+
+theorem tri_sum_correct (n : Int) (h_pre : GeneratedSpec.tri_sum_pre n) :
+    GeneratedSpec.tri_sum_post n (Impl.tri_sum n) := by
+  have h_spec : Spec.tri_sum_post n (Impl.tri_sum n) := by
+    unfold Spec.tri_sum_post Impl.tri_sum
+    exact two_mul_ediv_two_of_consecutive n
+  exact (SpecEquiv.tri_sum_post_equiv n (Impl.tri_sum n) h_pre).mp h_spec
+""",
+        encoding="utf-8",
+    )
+
+    # 4. Run Lean Plausible PBT on Impl
+    assert cli_main(["pbt", str(proj), "--lean"]) == 0
+    lean_pbt_out = capsys.readouterr().out
+    assert "[PASS] pbt (lean):" in lean_pbt_out
+
+    # 5. Build native FFI `.so` + run binary PBT + speedup benchmark
+    assert cli_main(["ffi", str(proj), "--bench"]) == 0
+    ffi_out = capsys.readouterr().out
+    assert "[PASS] FFI binary PBT:" in ffi_out
+    assert "[BENCH] tri_sum:" in ffi_out
+    assert (proj / "dist" / "tri_sum_ffi.py").exists()
+
+    # 6. Run full zero-trust audit (`--json` and text) -> MUST PASS 100%
+    assert cli_main(["audit", str(proj), "--json"]) == 0
+    audit_data = json.loads(capsys.readouterr().out)
+    assert audit_data["passed"] is True
+    by_name = {c["name"]: c for c in audit_data["checks"]}
+    assert by_name["spec_locks"]["passed"] is True
+    assert by_name["retranspile_determinism"]["passed"] is True
+    assert by_name["source_escape_scan"]["passed"] is True
+    assert by_name["lake_build"]["passed"] is True
+    assert by_name["lake_check_kernel"]["passed"] is True
+    assert by_name["spec_equiv_and_axioms"]["passed"] is True
+    assert by_name["lake_comparator"]["passed"] is True
+    assert by_name["lean_plausible_pbt"]["passed"] is True
+    assert by_name["python_hypothesis_pbt"]["passed"] is True
+    assert by_name["ffi_binary_integrity"]["passed"] is True
+    assert audit_data["tcb"]["auditable_spec_file"]["path"] == "lean/Spec.lean"
+    assert audit_data["tcb"]["speccore_symbols_in_tcb"] == []
+
+    # 7. Anti-cheating checks:
+    # (a) Tamper `spec/spec.py` -> audit MUST reject on spec_locks & retranspile_determinism
+    (proj / "spec" / "spec.py").write_text(spec_source + "\n# tampered\n", encoding="utf-8")
+    assert cli_main(["audit", str(proj), "--json", "--skip-pbt"]) == 1
+    tamper_data = json.loads(capsys.readouterr().out)
+    tamper_by_name = {c["name"]: c for c in tamper_data["checks"]}
+    assert tamper_by_name["spec_locks"]["passed"] is False
+    (proj / "spec" / "spec.py").write_text(spec_source, encoding="utf-8")
+
+    # (b) Sneak `native_decide` into Proof.lean -> audit MUST reject on source_escape_scan
+    good_proof = (proj / "lean" / "Proof.lean").read_text(encoding="utf-8")
+    (proj / "lean" / "Proof.lean").write_text(
+        good_proof + "\nprivate theorem sneak : 1 + 1 = 2 := by native_decide\n",
+        encoding="utf-8",
+    )
+    assert cli_main(["audit", str(proj), "--json", "--skip-pbt"]) == 1
+    esc_data = json.loads(capsys.readouterr().out)
+    assert {c["name"]: c for c in esc_data["checks"]}["source_escape_scan"]["passed"] is False
+    (proj / "lean" / "Proof.lean").write_text(good_proof, encoding="utf-8")
+
+    # (c) Weaken SpecEquiv.lean from biconditional (`↔`) to one-way (`→`) -> MUST reject!
+    good_equiv = (proj / "lean" / "SpecEquiv.lean").read_text(encoding="utf-8")
+    (proj / "lean" / "SpecEquiv.lean").write_text(
+        good_equiv.replace("Spec.tri_sum_pre n ↔ GeneratedSpec.tri_sum_pre n", "GeneratedSpec.tri_sum_pre n → Spec.tri_sum_pre n")
+        .replace("unfold Spec.tri_sum_pre GeneratedSpec.tri_sum_pre\n  omega", "intro h; unfold Spec.tri_sum_pre GeneratedSpec.tri_sum_pre at *; omega"),
+        encoding="utf-8",
+    )
+    assert cli_main(["audit", str(proj), "--json", "--skip-pbt"]) == 1
+    eq_data = json.loads(capsys.readouterr().out)
+    assert {c["name"]: c for c in eq_data["checks"]}["spec_equiv_and_axioms"]["passed"] is False
+    (proj / "lean" / "SpecEquiv.lean").write_text(good_equiv, encoding="utf-8")
+
+    # (d) Modify Impl.lean after `pyverean ffi` -> stale `.so` detected by audit!
+    good_impl = (proj / "lean" / "Impl.lean").read_text(encoding="utf-8")
+    (proj / "lean" / "Impl.lean").write_text(good_impl + "\n-- edited after ffi\n", encoding="utf-8")
+    assert cli_main(["audit", str(proj), "--json", "--skip-pbt"]) == 1
+    stale_data = json.loads(capsys.readouterr().out)
+    assert {c["name"]: c for c in stale_data["checks"]}["ffi_binary_integrity"]["passed"] is False
+
+
+def test_cli_lean_origin_end_to_end_and_audit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Full Lean-origin lifecycle: `init --from lean -> sync -> Impl+Proof -> pbt -> audit PASS`."""
+    if shutil.which("lake") is None:
+        pytest.skip("lake not available on PATH (run outside sandbox)")
+
+    proj = tmp_path / "lean_isqrt"
+    assert cli_main(["init", str(proj), "--from", "lean"]) == 0
+    capsys.readouterr()
+
+    assert not (proj / "spec").exists()
+    assert not (proj / "pbt").exists()
+
+    # Sync starter `lean/Spec.lean` (`isqrt_pre`, `isqrt_post`)
+    assert cli_main(["sync", str(proj)]) == 0
+    sync_out = capsys.readouterr().out
+    assert "Target: isqrt" in sync_out
+    assert not (proj / "lean" / "GeneratedSpec.lean").exists()
+    assert not (proj / "lean" / "SpecEquiv.lean").exists()
+
+    # Simulate agent writing verified Impl.lean + Proof.lean
+    (proj / "lean" / "Impl.lean").write_text(
+        """namespace Impl
+
+def isqrt (n : Nat) : Nat :=
+  Nat.sqrt n
+
+end Impl
+""",
+        encoding="utf-8",
+    )
+
+    (proj / "lean" / "Proof.lean").write_text(
+        """import Spec
+import Impl
+
+theorem isqrt_correct (n : Nat) (_h_pre : Spec.isqrt_pre n) :
+    Spec.isqrt_post n (Impl.isqrt n) := by
+  unfold Spec.isqrt_post Impl.isqrt
+  exact ⟨Nat.sqrt_le n, Nat.lt_succ_sqrt n⟩
+""",
+        encoding="utf-8",
+    )
+
+    # `pyverean pbt` on Lean-origin runs Lean Plausible only
+    assert cli_main(["pbt", str(proj)]) == 0
+    pbt_out = capsys.readouterr().out
+    assert "[PASS] pbt (lean):" in pbt_out
+    assert "pbt (python)" not in pbt_out
+
+    # Full audit passes (including lake check + lake comparator + TCB footprint)
+    assert cli_main(["audit", str(proj)]) == 0
+    audit_text = capsys.readouterr().out
+    assert "— PASS ===" in audit_text
+    assert "TCB Footprint" in audit_text
+    assert "lean/Spec.lean" in audit_text
+    assert "SpecCore predicates used in TCB: none" in audit_text

@@ -95,7 +95,7 @@ PURE_PREDICATE_CALLS: frozenset[str] = frozenset(
 MUTABLE_CONTAINER_BASES: frozenset[str] = frozenset({"list", "dict"})
 
 PYSPEC_DECORATORS: frozenset[str] = frozenset(
-    {"requires", "ensures", "spec", "inductive", "rule", "lean_spec", "strategy"}
+    {"requires", "ensures", "spec", "inductive", "rule", "lean_spec", "strategy", "target", "oracle"}
 )
 
 
