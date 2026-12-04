@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -658,24 +659,51 @@ def _module_to_rel_path(module_name: str, suffix: str) -> Path:
     return Path(*parts[:-1], parts[-1] + suffix) if len(parts) > 1 else Path(parts[0] + suffix)
 
 
+def _discover_local_dep_dirs(lean_project_dir: Path) -> list[Path]:
+    """Read local `[[require]] path = ...` package roots from `lakefile.toml`."""
+    lakefile = lean_project_dir / "lakefile.toml"
+    if not lakefile.exists():
+        return []
+    try:
+        data = tomllib.loads(lakefile.read_text(encoding="utf-8"))
+    except ValueError:
+        return []
+    dirs: list[Path] = []
+    for req in data.get("require", []):
+        if isinstance(req, dict) and isinstance(req.get("path"), str):
+            dep_dir = (lean_project_dir / req["path"]).resolve()
+            if dep_dir.is_dir() and dep_dir not in dirs:
+                dirs.append(dep_dir)
+    return dirs
+
+
 def collect_project_c_files(root_module: str, lean_project_dir: Path) -> list[Path]:
-    """Transitively collect `.lake/build/ir/**/*.c` files for `root_module` and project imports."""
-    ir_root = lean_project_dir / ".lake" / "build" / "ir"
+    """Transitively collect `.lake/build/ir/**/*.c` files for `root_module` and local deps."""
+    search_roots = [lean_project_dir.resolve(), *_discover_local_dep_dirs(lean_project_dir)]
     visited: set[str] = set()
     ordered: list[Path] = []
+
+    def _find_mod(mod: str) -> tuple[Path, Path] | None:
+        rel_lean = _module_to_rel_path(mod, ".lean")
+        for root in search_roots:
+            src = root / rel_lean
+            if src.exists():
+                return root, src
+        return None
 
     def _visit(mod: str) -> None:
         if mod in visited:
             return
-        lean_src = lean_project_dir / _module_to_rel_path(mod, ".lean")
-        if not lean_src.exists():
+        found = _find_mod(mod)
+        if found is None:
             return  # stdlib / external dependency already in libleanshared / libInit_shared
+        root, lean_src = found
         visited.add(mod)
         for line in lean_src.read_text(encoding="utf-8").splitlines():
             m = _IMPORT_RE.match(line)
             if m:
                 _visit(m.group(1))
-        c_file = ir_root / _module_to_rel_path(mod, ".c")
+        c_file = root / ".lake" / "build" / "ir" / _module_to_rel_path(mod, ".c")
         if not c_file.exists():
             raise FFIBuildError(
                 f"Expected Lean-generated C IR file missing for `{mod}`: {c_file}"

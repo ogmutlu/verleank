@@ -94,7 +94,7 @@ def render_agent_prompt(project_dir: Path, manifest: ProjectManifest) -> str:
                 "   - Biconditional (`↔`) is mandatory so the user can safely audit clean `Spec.lean` instead of raw `GeneratedSpec.lean`.",
                 "3. **`lean/Impl.lean`** — Implement fast, verified Lean 4.36.0 code (`namespace Impl`, remove `-- verleank:placeholder`):",
                 "   - Imperative `do`-notation (`Id.run do` / `Except PyError`), Perceus single-owner in-place `Array` updates, `UInt64`/`USize` where safe, `while ... decreasing` (never `partial def`).",
-                "4. **`lean/Proof.lean`** — Prove every implementation satisfies `Spec.lean`, and combine with `SpecEquiv.lean` to discharge every `<target>_correct` theorem required by `lean/Challenge.lean`.",
+                "4. **`lean/Proof.lean`** — Must `import SpecEquiv`, prove every implementation satisfies `Spec.lean`, and combine with `SpecEquiv.lean` to discharge every `<target>_correct` theorem required by `lean/Challenge.lean` (`lake comparator` verifies both `SpecEquiv.*_equiv` and `<target>_correct` in `Proof`).",
             ]
         )
     elif py_origin:

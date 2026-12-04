@@ -4,19 +4,24 @@ Runs seven independent verification checks:
 1. SHA-256 lock verification of user spec, `GeneratedSpec.lean`, `Challenge.lean`, `comparator.json`.
 2. Deterministic re-transpilation of `spec/spec.py` == `lean/GeneratedSpec.lean` (Python-origin).
 3. Comment/string-aware source-escape scan across all agent-written Lean files.
-4. Full `lake build` + independent Lean kernel replay (`lake check`) + `#print axioms` audit
-   + biconditional (`↔`) `SpecEquiv` signature verification when `idiomatic_spec = true`.
-5. `bwrap`-sandboxed `lake comparator` against locked `Challenge.lean`.
+4. Full `lake build` + fast-fail `#print axioms` & biconditional (`↔`) `SpecEquiv` check.
+5. `bwrap`-sandboxed `lake comparator` (independent Lean kernel replay, axiom check, and exact
+   theorem / definition-hole matching against locked `Challenge.lean`, including `Spec` &
+   biconditional `SpecEquiv` when `idiomatic_spec = true`).
 6. Lean `Plausible` (`lake test`) and Python `Hypothesis` PBT suites.
 7. FFI binary integrity (matches audited `Impl.lean` hash), `ty` check on wrapper, and binary PBT.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import shutil
 import subprocess
+import tempfile
+import tomllib
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -183,6 +188,196 @@ def _count_lines(path: Path) -> int:
     if not path.exists():
         return 0
     return len(path.read_text(encoding="utf-8").splitlines())
+
+
+def _external_path_requires(lean_dir: Path) -> list[tuple[str, Path]]:
+    """Return `(name, resolved_dir)` for `[[require]] path = ...` outside `lean_dir`."""
+    lakefile = lean_dir / "lakefile.toml"
+    if not lakefile.exists():
+        return []
+    try:
+        data = tomllib.loads(lakefile.read_text(encoding="utf-8"))
+    except ValueError:
+        return []
+    lean_abs = lean_dir.resolve()
+    external: list[tuple[str, Path]] = []
+    for req in data.get("require", []):
+        if (
+            isinstance(req, dict)
+            and isinstance(req.get("name"), str)
+            and isinstance(req.get("path"), str)
+        ):
+            dep_abs = (lean_abs / req["path"]).resolve()
+            try:
+                dep_abs.relative_to(lean_abs)
+            except ValueError:
+                external.append((req["name"], dep_abs))
+    return external
+
+
+def _copy_if_exists(src: Path, dst: Path) -> None:
+    if src.is_dir():
+        shutil.copytree(
+            src,
+            dst,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns(".git", "__pycache__"),
+        )
+    elif src.is_file():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def _stage_verleank_dep(src_lean_dir: Path, dst_pkg_dir: Path, *, include_plausible: bool) -> None:
+    """Stage a minimal self-contained `verleank` (`SpecCore` + `PyCompat`) package for `bwrap`."""
+    dst_pkg_dir.mkdir(parents=True, exist_ok=True)
+    _copy_if_exists(src_lean_dir / "lean-toolchain", dst_pkg_dir / "lean-toolchain")
+    _copy_if_exists(src_lean_dir / "SpecCore.lean", dst_pkg_dir / "SpecCore.lean")
+    _copy_if_exists(src_lean_dir / "PyCompat.lean", dst_pkg_dir / "PyCompat.lean")
+    if (src_lean_dir / "SpecCore").is_dir():
+        ignore_fn = (
+            shutil.ignore_patterns()
+            if include_plausible
+            else shutil.ignore_patterns("PBT.lean")
+        )
+        shutil.copytree(
+            src_lean_dir / "SpecCore",
+            dst_pkg_dir / "SpecCore",
+            dirs_exist_ok=True,
+            ignore=ignore_fn,
+        )
+    _copy_if_exists(src_lean_dir / "PyCompat", dst_pkg_dir / "PyCompat")
+
+    # Copy prebuilt `.olean`/`.ilean`/`.trace` caches if available to avoid unnecessary recompilation
+    src_lib = src_lean_dir / ".lake" / "build" / "lib" / "lean"
+    dst_lib = dst_pkg_dir / ".lake" / "build" / "lib" / "lean"
+    if src_lib.is_dir():
+        dst_lib.mkdir(parents=True, exist_ok=True)
+        for pat in ("SpecCore*", "PyCompat*"):
+            for item in src_lib.glob(pat):
+                _copy_if_exists(item, dst_lib / item.name)
+
+    req_block = (
+        '\n[[require]]\nname = "plausible"\npath = "../plausible"\n'
+        if include_plausible
+        else ""
+    )
+    (dst_pkg_dir / "lakefile.toml").write_text(
+        'name = "verleank"\n'
+        'version = "0.1.0"\n'
+        'defaultTargets = ["SpecCore", "PyCompat"]\n'
+        f"{req_block}\n"
+        "[[lean_lib]]\n"
+        'name = "SpecCore"\n\n'
+        "[[lean_lib]]\n"
+        'name = "PyCompat"\n',
+        encoding="utf-8",
+    )
+
+
+@contextlib.contextmanager
+def _bwrap_audit_workspace(
+    lean_dir: Path,
+    lake_bin: str,
+    *,
+    extra_targets: list[str],
+    timeout_s: float,
+) -> Generator[tuple[Path, str | None], None, None]:
+    """Provide a self-contained Lean workspace compatible with `bwrap` (`lake comparator`).
+
+    When `<project>/lean/lakefile.toml` uses external `[[require]] path = ...` dependencies
+    (e.g. pointing to the local `verleank` repo outside `<project>/lean`), `lake comparator`
+    runs inside `bwrap` with `/home` masked off so external paths are invisible. This context
+    manager stages a temporary self-contained copy with dependencies under `.lake/packages/`
+    and runs genuine, unmodified `bwrap`-sandboxed `lake comparator`.
+    """
+    ext_reqs = _external_path_requires(lean_dir)
+    if not ext_reqs:
+        yield lean_dir, None
+        return
+
+    with tempfile.TemporaryDirectory(prefix="verleank_bwrap_audit_") as tmpdir:
+        stage_dir = Path(tmpdir) / "lean"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+
+        # Copy all project sources/configs except `.lake/`, `lakefile.toml`, `lake-manifest.json`, `PBT.lean`
+        skip_names = {".lake", "lakefile.toml", "lake-manifest.json", "PBT.lean", "_verleankAuditCheck.lean"}
+        for entry in lean_dir.iterdir():
+            if entry.name in skip_names:
+                continue
+            _copy_if_exists(entry, stage_dir / entry.name)
+
+        # Detect whether any staged `.lean` proof/spec module actually imports `Plausible` / `SpecCore.PBT`
+        needs_plausible = False
+        for lf in stage_dir.rglob("*.lean"):
+            txt = lf.read_text(encoding="utf-8")
+            if re.search(r"(?m)^\s*import\s+(?:Plausible\b|SpecCore\.PBT\b)", txt):
+                needs_plausible = True
+                break
+
+        raw_cfg = tomllib.loads((lean_dir / "lakefile.toml").read_text(encoding="utf-8"))
+        pkg_name = str(raw_cfg.get("name", "project"))
+        pkg_ver = str(raw_cfg.get("version", "0.1.0"))
+        default_targets = [str(t) for t in raw_cfg.get("defaultTargets", [])]
+        lean_libs = [
+            str(lib["name"])
+            for lib in raw_cfg.get("lean_lib", [])
+            if isinstance(lib, dict) and isinstance(lib.get("name"), str)
+        ]
+
+        pkgs_dir = stage_dir / ".lake" / "packages"
+        pkgs_dir.mkdir(parents=True, exist_ok=True)
+
+        lines: list[str] = [
+            f'name = "{pkg_name}"',
+            f'version = "{pkg_ver}"',
+            "defaultTargets = [" + ", ".join(f'"{t}"' for t in default_targets) + "]",
+        ]
+
+        ext_map = dict(ext_reqs)
+        for req in raw_cfg.get("require", []):
+            if not isinstance(req, dict) or not isinstance(req.get("name"), str):
+                continue
+            rname = req["name"]
+            if rname == "plausible" and not needs_plausible:
+                continue
+            if rname in ext_map:
+                dep_src = ext_map[rname]
+                dep_dst = pkgs_dir / rname
+                if rname == "verleank":
+                    _stage_verleank_dep(dep_src, dep_dst, include_plausible=needs_plausible)
+                else:
+                    _copy_if_exists(dep_src, dep_dst)
+                lines.extend(["", "[[require]]", f'name = "{rname}"', f'path = ".lake/packages/{rname}"'])
+            elif isinstance(req.get("path"), str):
+                lines.extend(["", "[[require]]", f'name = "{rname}"', f'path = "{req["path"]}"'])
+            elif isinstance(req.get("git"), str):
+                lines.extend(["", "[[require]]", f'name = "{rname}"', f'git = "{req["git"]}"'])
+                if isinstance(req.get("rev"), str):
+                    lines.append(f'rev = "{req["rev"]}"')
+
+        for lib in lean_libs:
+            lines.extend(["", "[[lean_lib]]", f'name = "{lib}"'])
+        lines.append("")
+        (stage_dir / "lakefile.toml").write_text("\n".join(lines), encoding="utf-8")
+
+        # Build default targets + comparator targets once so `lake-manifest.json` & `.olean`s exist for `bwrap`
+        build_targets: list[str] = []
+        for t in [*default_targets, *extra_targets]:
+            if t not in build_targets:
+                build_targets.append(t)
+        prep = subprocess.run(
+            [lake_bin, "build", *build_targets],
+            cwd=stage_dir,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if prep.returncode != 0:
+            yield stage_dir, (prep.stdout + "\n" + prep.stderr).strip()
+            return
+        yield stage_dir, None
 
 
 def _render_equiv_and_axiom_audit_file(manifest: ProjectManifest) -> tuple[str, list[str]]:
@@ -409,7 +604,7 @@ def audit_project(
         return report
 
     # ------------------------------------------------------------------
-    # Check 4: `lake build` + `lake check` + SpecEquiv (↔) & `#print axioms`
+    # Check 4: `lake build` + fast-fail SpecEquiv (↔) & `#print axioms`
     # ------------------------------------------------------------------
     lake_bin = shutil.which("lake")
     if lake_bin is None:
@@ -445,7 +640,7 @@ def audit_project(
         AuditCheck(name="lake_build", passed=True, summary="`lake build` succeeded cleanly.")
     )
 
-    # 4b: SpecEquiv biconditional signature check + `#print axioms` (fast fail before `lake check`)
+    # 4b: SpecEquiv biconditional signature check + `#print axioms` (fast fail before `lake comparator`)
     audit_src, decls_to_audit = _render_equiv_and_axiom_audit_file(manifest)
     tmp_audit = lean_dir / "_verleankAuditCheck.lean"
     tmp_audit.write_text(audit_src, encoding="utf-8")
@@ -526,78 +721,81 @@ def audit_project(
             )
             return report
 
-    # 4d: lake check (independent kernel replay on defaultTargets)
-    check_proc = subprocess.run(
-        [lake_bin, "check"],
-        cwd=lean_dir,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-    )
-    check_out = (check_proc.stdout + "\n" + check_proc.stderr).strip()
-    if check_proc.returncode != 0:
+    # ------------------------------------------------------------------
+    # Check 5: `bwrap`-sandboxed `lake comparator` against locked Challenge.lean
+    # (independent Lean kernel replay, permitted axioms, exact `*_correct`,
+    #  and `Spec` / biconditional `SpecEquiv.*_equiv` when `idiomatic_spec = true`)
+    # ------------------------------------------------------------------
+    cmp_cfg = lean_dir / "comparator.json"
+    if not cmp_cfg.exists():
         report.checks.append(
             AuditCheck(
-                name="lake_check_kernel",
+                name="lake_comparator",
                 passed=False,
-                summary="Independent Lean kernel replay (`lake check`) failed.",
-                details=check_out,
+                summary="Missing locked `lean/comparator.json`.",
             )
         )
     else:
-        report.checks.append(
-            AuditCheck(
-                name="lake_check_kernel",
-                passed=True,
-                summary="Independent Lean kernel replay (`lake check`) accepted all default targets.",
-            )
-        )
-
-    # ------------------------------------------------------------------
-    # Check 5: `bwrap`-sandboxed `lake comparator` against locked Challenge.lean
-    # ------------------------------------------------------------------
-    cmp_cfg = lean_dir / "comparator.json"
-    if cmp_cfg.exists():
-        b_chal = subprocess.run(
-            [lake_bin, "build", "Challenge", "Proof"],
-            cwd=lean_dir,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-        if b_chal.returncode != 0:
-            report.checks.append(
-                AuditCheck(
-                    name="lake_comparator",
-                    passed=False,
-                    summary="`lake build Challenge Proof` failed.",
-                    details=(b_chal.stdout + "\n" + b_chal.stderr).strip(),
+        with _bwrap_audit_workspace(
+            lean_dir,
+            lake_bin,
+            extra_targets=["Challenge", "Proof"],
+            timeout_s=timeout_s,
+        ) as (audit_lean_dir, stage_err):
+            if stage_err is not None:
+                report.checks.append(
+                    AuditCheck(
+                        name="lake_comparator",
+                        passed=False,
+                        summary="Staging self-contained `bwrap` audit workspace failed.",
+                        details=stage_err,
+                    )
                 )
-            )
-        else:
-            cmp_proc = subprocess.run(
-                [lake_bin, "comparator", f"--config={cmp_cfg.name}"],
-                cwd=lean_dir,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
-            )
-            cmp_out = (cmp_proc.stdout + "\n" + cmp_proc.stderr).strip()
-            report.checks.append(
-                AuditCheck(
-                    name="lake_comparator",
-                    passed=cmp_proc.returncode == 0,
-                    summary=(
-                        "`lake comparator` verified exact theorem & definition signatures against Challenge.lean."
-                        if cmp_proc.returncode == 0
-                        else "`lake comparator` rejected solution."
-                    ),
-                    details="" if cmp_proc.returncode == 0 else cmp_out,
-                )
-            )
+            else:
+                chal_ok = True
+                chal_err = ""
+                if audit_lean_dir == lean_dir:
+                    b_chal = subprocess.run(
+                        [lake_bin, "build", "Challenge", "Proof"],
+                        cwd=audit_lean_dir,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_s,
+                        check=False,
+                    )
+                    chal_ok = b_chal.returncode == 0
+                    chal_err = (b_chal.stdout + "\n" + b_chal.stderr).strip()
+                if not chal_ok:
+                    report.checks.append(
+                        AuditCheck(
+                            name="lake_comparator",
+                            passed=False,
+                            summary="`lake build Challenge Proof` failed.",
+                            details=chal_err,
+                        )
+                    )
+                else:
+                    cmp_proc = subprocess.run(
+                        [lake_bin, "comparator", f"--config={cmp_cfg.name}"],
+                        cwd=audit_lean_dir,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_s,
+                        check=False,
+                    )
+                    cmp_out = (cmp_proc.stdout + "\n" + cmp_proc.stderr).strip()
+                    report.checks.append(
+                        AuditCheck(
+                            name="lake_comparator",
+                            passed=cmp_proc.returncode == 0,
+                            summary=(
+                                "`lake comparator` independently verified kernel replay, axioms, and exact signatures against Challenge.lean."
+                                if cmp_proc.returncode == 0
+                                else "`lake comparator` rejected solution."
+                            ),
+                            details="" if cmp_proc.returncode == 0 else cmp_out,
+                        )
+                    )
 
     # ------------------------------------------------------------------
     # Check 6: PBT suites (Lean Plausible + Python Hypothesis)

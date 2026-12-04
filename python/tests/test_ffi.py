@@ -373,15 +373,20 @@ def test_end_to_end_fresh_lean_module_emit_compile_strings_errors_and_stress(tmp
     proj_dir.mkdir()
 
     shutil.copy2(LEAN_DIR / "lean-toolchain", proj_dir / "lean-toolchain")
-    shutil.copy2(LEAN_DIR / "PyCompat.lean", proj_dir / "PyCompat.lean")
-    shutil.copytree(LEAN_DIR / "PyCompat", proj_dir / "PyCompat")
 
+    plausible_dir = LEAN_DIR / ".lake" / "packages" / "plausible"
+    plausible_req = (
+        f'\n[[require]]\nname = "plausible"\npath = "{plausible_dir.resolve().as_posix()}"\n'
+        if plausible_dir.is_dir()
+        else ""
+    )
     (proj_dir / "lakefile.toml").write_text(
-        """name = "freshffi"
+        f"""name = "freshffi"
 version = "0.1.0"
-
-[[lean_lib]]
-name = "PyCompat"
+{plausible_req}
+[[require]]
+name = "verleank"
+path = "{LEAN_DIR.resolve().as_posix()}"
 
 [[lean_lib]]
 name = "DemoImpl"

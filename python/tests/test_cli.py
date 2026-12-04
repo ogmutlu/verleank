@@ -10,7 +10,7 @@ Covers:
    (tampered `spec.py`, `sorry`/`native_decide` escape, weakened one-way `SpecEquiv`, stale `.so`).
 3. Lean-origin full lifecycle in real Lean 4.36.0:
    `init --from lean -> sync -> agent Impl + Proof -> pbt -> audit PASS` (verifying
-   `lake check`, `lake comparator`, `Plausible`, and TCB footprint reporting).
+   `bwrap` `lake comparator`, `Plausible`, and TCB footprint reporting).
 """
 
 from __future__ import annotations
@@ -78,6 +78,14 @@ def test_cli_guide_and_python_mixed_spec_step0(
     proj = tmp_path / "mixed_demo"
     assert cli_main(["init", str(proj), "--from", "python"]) == 0
     capsys.readouterr()
+
+    # `init` must NOT copy `SpecCore/`, `PyCompat/`, or `vendor/`; it uses Lake `[[require]] path = ...`
+    assert not (proj / "lean" / "SpecCore").exists()
+    assert not (proj / "lean" / "PyCompat").exists()
+    assert not (proj / "lean" / "vendor").exists()
+    lakefile_toml = (proj / "lean" / "lakefile.toml").read_text(encoding="utf-8")
+    assert 'name = "verleank"' in lakefile_toml
+    assert 'name = "plausible"' in lakefile_toml
 
     (proj / "spec" / "spec.py").write_text(
         '''"""Mixed spec with stub @target (Prop) and executable @oracle."""
@@ -180,6 +188,15 @@ def tri_sum(n: int) -> int:
     assert "transpiler: native" in native_sync_out
     assert (proj / "lean" / "GeneratedSpec.lean").read_text(encoding="utf-8") == py_generated
 
+    # `comparator.json` must lock Spec holes, Impl holes, SpecEquiv biconditionals, and *_correct
+    cmp_cfg = json.loads((proj / "lean" / "comparator.json").read_text(encoding="utf-8"))
+    assert "Spec.tri_sum_pre" in cmp_cfg["definition_names"]
+    assert "Spec.tri_sum_post" in cmp_cfg["definition_names"]
+    assert "Impl.tri_sum" in cmp_cfg["definition_names"]
+    assert "SpecEquiv.tri_sum_pre_equiv" in cmp_cfg["theorem_names"]
+    assert "SpecEquiv.tri_sum_post_equiv" in cmp_cfg["theorem_names"]
+    assert "tri_sum_correct" in cmp_cfg["theorem_names"]
+
     # 2. Step 0 Python PBT on the naive executable target
     assert cli_main(["pbt", str(proj), "--python"]) == 0
     capsys.readouterr()
@@ -281,7 +298,7 @@ theorem tri_sum_correct (n : Int) (h_pre : GeneratedSpec.tri_sum_pre n) :
     assert by_name["retranspile_determinism"]["passed"] is True
     assert by_name["source_escape_scan"]["passed"] is True
     assert by_name["lake_build"]["passed"] is True
-    assert by_name["lake_check_kernel"]["passed"] is True
+    assert "lake_check_kernel" not in by_name
     assert by_name["spec_equiv_and_axioms"]["passed"] is True
     assert by_name["lake_comparator"]["passed"] is True
     assert by_name["lean_plausible_pbt"]["passed"] is True
@@ -381,7 +398,7 @@ theorem isqrt_correct (n : Nat) (_h_pre : Spec.isqrt_pre n) :
     assert "[PASS] pbt (lean):" in pbt_out
     assert "pbt (python)" not in pbt_out
 
-    # Full audit passes (including lake check + lake comparator + TCB footprint)
+    # Full audit passes (including `bwrap` `lake comparator` + TCB footprint)
     assert cli_main(["audit", str(proj)]) == 0
     audit_text = capsys.readouterr().out
     assert "— PASS ===" in audit_text

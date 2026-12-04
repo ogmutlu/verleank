@@ -64,17 +64,14 @@ def isqrt(n: int) -> int:
     ...
 '''
 
-_STARTER_LEAN_SPEC = '''import SpecCore
-
-/-!
+_STARTER_LEAN_SPEC = '''/-!
 User ground-truth Lean 4 specification for `{name}` (`verleank`).
-Edit this file, then run `verleank sync` to lock `Spec.lean`, generate `Challenge.lean`,
-`PBT.lean`, and `prompts/agent_task.md`.
+Edit this file (add e.g. `import SpecCore.Order` / `import SpecCore.Bag` only if needed),
+then run `verleank sync` to lock `Spec.lean`, generate `Challenge.lean`, `PBT.lean`, and
+`prompts/agent_task.md`.
 -/
 
 namespace Spec
-
-open SpecCore
 
 def isqrt_pre (_n : Nat) : Prop := True
 
@@ -119,42 +116,36 @@ def _write_if_missing_or_marker(path: Path, content: str, marker: str) -> bool:
     return True
 
 
-def _copy_lean_runtime_deps(project_lean_dir: Path, repo_lean_dir: Path = REPO_LEAN_DIR) -> None:
-    """Stage pinned `lean-toolchain`, `SpecCore`, `PyCompat`, and vendored `Plausible` offline."""
+def _lake_dep_path(target_dir: Path, project_lean_dir: Path) -> str:
+    """Format a Lake `[[require]] path`: relative if both live inside `REPO_ROOT`, else absolute."""
+    target_abs = target_dir.resolve()
+    proj_abs = project_lean_dir.resolve()
+    try:
+        proj_abs.relative_to(REPO_ROOT.resolve())
+        target_abs.relative_to(REPO_ROOT.resolve())
+        return Path(os.path.relpath(target_abs, proj_abs)).as_posix()
+    except ValueError:
+        return target_abs.as_posix()
+
+
+def _setup_lean_toolchain(project_lean_dir: Path, repo_lean_dir: Path = REPO_LEAN_DIR) -> None:
+    """Create `<project>/lean/` with only the pinned `lean-toolchain` (no duplicated libraries)."""
     project_lean_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(repo_lean_dir / "lean-toolchain", project_lean_dir / "lean-toolchain")
 
-    for mod in ("SpecCore", "PyCompat"):
-        src_file = repo_lean_dir / f"{mod}.lean"
-        dst_file = project_lean_dir / f"{mod}.lean"
-        if src_file.exists():
-            shutil.copy2(src_file, dst_file)
-        src_dir = repo_lean_dir / mod
-        dst_dir = project_lean_dir / mod
-        if src_dir.is_dir():
-            if dst_dir.exists():
-                shutil.rmtree(dst_dir)
-            shutil.copytree(src_dir, dst_dir)
 
-    plausible_src = repo_lean_dir / ".lake" / "packages" / "plausible"
-    plausible_dst = project_lean_dir / "vendor" / "plausible"
-    if plausible_src.is_dir() and not plausible_dst.exists():
-        plausible_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(
-            plausible_src,
-            plausible_dst,
-            ignore=shutil.ignore_patterns(".git", ".lake"),
-        )
-
-
-def _render_lakefile(manifest: ProjectManifest) -> str:
+def _render_lakefile(
+    manifest: ProjectManifest,
+    project_lean_dir: Path,
+    repo_lean_dir: Path = REPO_LEAN_DIR,
+) -> str:
     py_origin = manifest.origin == "python"
     use_idiomatic = py_origin and manifest.idiomatic_spec
 
-    # Keep `defaultTargets` scoped to the proof root(s) so `lake check` transitively replays
-    # everything `Proof` / `SpecEquiv` actually depend on without exporting unused libraries.
+    # Keep `defaultTargets` scoped to the proof root(s) so `lake build` compiles everything
+    # `Proof` / `SpecEquiv` actually depend on without building unused libraries.
     default_targets: list[str] = ["SpecEquiv", "Proof"] if use_idiomatic else ["Proof"]
-    libs: list[str] = ["SpecCore", "PyCompat"]
+    libs: list[str] = []
     if py_origin:
         libs.append("GeneratedSpec")
     if use_idiomatic or not py_origin:
@@ -163,17 +154,34 @@ def _render_lakefile(manifest: ProjectManifest) -> str:
         libs.append("SpecEquiv")
     libs.extend(["Challenge", "Impl", "Proof", "FFIExports"])
 
+    verleank_path = _lake_dep_path(repo_lean_dir, project_lean_dir)
+    plausible_dir = repo_lean_dir / ".lake" / "packages" / "plausible"
+
     targets_toml = ", ".join(f'"{t}"' for t in default_targets)
     parts: list[str] = [
         f'name = "{manifest.safe_pkg_name}"',
         'version = "0.1.0"',
         f"defaultTargets = [{targets_toml}]",
         'testDriver = "pbt_tests"',
-        "",
-        "[[require]]",
-        'name = "plausible"',
-        'path = "vendor/plausible"',
     ]
+    if plausible_dir.is_dir():
+        plausible_path = _lake_dep_path(plausible_dir, project_lean_dir)
+        parts.extend(
+            [
+                "",
+                "[[require]]",
+                'name = "plausible"',
+                f'path = "{plausible_path}"',
+            ]
+        )
+    parts.extend(
+        [
+            "",
+            "[[require]]",
+            'name = "verleank"',
+            f'path = "{verleank_path}"',
+        ]
+    )
     for lib in libs:
         parts.extend(["", "[[lean_lib]]", f'name = "{lib}"'])
     parts.extend(
@@ -198,7 +206,9 @@ def _lean_args(params: list[tuple[str, str]]) -> str:
 
 def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], list[str]]:
     """Generate locked `lean/Challenge.lean`, returning `(source, theorem_names, def_names)`."""
-    spec_mod = "GeneratedSpec" if manifest.origin == "python" else "Spec"
+    py_origin = manifest.origin == "python"
+    use_idiomatic = py_origin and manifest.idiomatic_spec
+    spec_mod = "GeneratedSpec" if py_origin else "Spec"
     imports = [f"import {spec_mod}"]
     if manifest.uses_pycompat:
         imports.append("import PyCompat")
@@ -209,12 +219,36 @@ def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], l
         "/-! LOCKED Challenge obligations generated by `verleank sync`. Do NOT edit. -/",
         "",
     ]
+    if py_origin:
+        lines.append("open GeneratedSpec")
     if manifest.uses_pycompat:
         lines.append("open PyCompat")
+    if py_origin or manifest.uses_pycompat:
         lines.append("")
 
     def_names: list[str] = []
     theorem_names: list[str] = []
+
+    if use_idiomatic:
+        lines.append("namespace Spec")
+        lines.append("")
+        for t in manifest.targets:
+            binders = _lean_binders(t.lean_params)
+            if t.has_pre:
+                sig = f"{binders} : Prop" if binders else ": Prop"
+                lines.append(f"def {t.name}_pre {sig} := sorry")
+                def_names.append(f"Spec.{t.name}_pre")
+            if t.has_post:
+                post_binders = f"{binders} (res : {t.lean_ret_type})".strip()
+                lines.append(f"def {t.name}_post {post_binders} : Prop := sorry")
+                def_names.append(f"Spec.{t.name}_post")
+            elif t.body == "executable":
+                sig = f"{binders} : {t.lean_ret_type}" if binders else f": {t.lean_ret_type}"
+                lines.append(f"def {t.name}_spec {sig} := sorry")
+                def_names.append(f"Spec.{t.name}_spec")
+        lines.append("")
+        lines.append("end Spec")
+        lines.append("")
 
     lines.append("namespace Impl")
     lines.append("")
@@ -226,6 +260,47 @@ def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], l
     lines.append("")
     lines.append("end Impl")
     lines.append("")
+
+    if use_idiomatic:
+        lines.append("namespace SpecEquiv")
+        lines.append("")
+        for t in manifest.targets:
+            binders = _lean_binders(t.lean_params)
+            args = _lean_args(t.lean_params)
+            if t.has_pre:
+                thm_pre = f"{t.name}_pre_equiv"
+                theorem_names.append(f"SpecEquiv.{thm_pre}")
+                lines.append(f"theorem {thm_pre} {binders} :")
+                lines.append(
+                    f"    Spec.{t.name}_pre {args} ↔ GeneratedSpec.{t.name}_pre {args} := by"
+                )
+                lines.append("  sorry")
+                lines.append("")
+            if t.has_post:
+                thm_post = f"{t.name}_post_equiv"
+                theorem_names.append(f"SpecEquiv.{thm_post}")
+                pre_binder = (
+                    f" (h_pre : GeneratedSpec.{t.name}_pre {args})" if t.has_pre else ""
+                )
+                lines.append(
+                    f"theorem {thm_post} {binders} (res : {t.lean_ret_type}){pre_binder} :"
+                )
+                lines.append(
+                    f"    Spec.{t.name}_post {args} res ↔ GeneratedSpec.{t.name}_post {args} res := by"
+                )
+                lines.append("  sorry")
+                lines.append("")
+            elif t.body == "executable":
+                thm_spec = f"{t.name}_spec_equiv"
+                theorem_names.append(f"SpecEquiv.{thm_spec}")
+                lines.append(f"theorem {thm_spec} {binders} :")
+                lines.append(
+                    f"    Spec.{t.name}_spec {args} = GeneratedSpec.{t.name}_spec {args} := by"
+                )
+                lines.append("  sorry")
+                lines.append("")
+        lines.append("end SpecEquiv")
+        lines.append("")
 
     for t in manifest.targets:
         binders = _lean_binders(t.lean_params)
@@ -250,12 +325,13 @@ def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], l
 
 
 def _render_idiomatic_spec_stub(manifest: ProjectManifest) -> str:
-    imports = ["import SpecCore", "import GeneratedSpec"]
+    imports = ["import GeneratedSpec"]
     if manifest.uses_pycompat:
         imports.append("import PyCompat")
     lines: list[str] = [
         PLACEHOLDER_MARKER,
         *imports,
+        "-- Add minimal `SpecCore.*` imports (e.g. `import SpecCore.Order`) only when needed.",
         "",
         "/-!",
         "Idiomatic, human-auditable Lean 4 specification (AGENT-OWNED).",
@@ -265,7 +341,6 @@ def _render_idiomatic_spec_stub(manifest: ProjectManifest) -> str:
         "",
         "namespace Spec",
         "",
-        "open SpecCore",
     ]
     if manifest.uses_pycompat:
         lines.append("open PyCompat")
@@ -341,7 +416,7 @@ def _render_spec_equiv_stub(manifest: ProjectManifest) -> str:
 
 def _render_impl_stub(manifest: ProjectManifest) -> str:
     spec_mod = "Spec" if (manifest.origin == "lean" or manifest.idiomatic_spec) else "GeneratedSpec"
-    imports = ["import SpecCore", f"import {spec_mod}"]
+    imports = [f"import {spec_mod}"]
     if manifest.origin == "python" and manifest.idiomatic_spec:
         imports.append("import GeneratedSpec")
     if manifest.uses_pycompat:
@@ -357,7 +432,6 @@ def _render_impl_stub(manifest: ProjectManifest) -> str:
         "",
         "namespace Impl",
         "",
-        "open SpecCore",
     ]
     if manifest.origin == "python":
         lines.append("open GeneratedSpec")
@@ -376,7 +450,7 @@ def _render_impl_stub(manifest: ProjectManifest) -> str:
 
 def _render_proof_stub(manifest: ProjectManifest) -> str:
     spec_mod = "GeneratedSpec" if manifest.origin == "python" else "Spec"
-    imports = ["import Std.WP", "import SpecCore", f"import {spec_mod}"]
+    imports = [f"import {spec_mod}"]
     if manifest.origin == "python" and manifest.idiomatic_spec:
         imports.extend(["import Spec", "import SpecEquiv"])
     imports.append("import Impl")
@@ -386,16 +460,15 @@ def _render_proof_stub(manifest: ProjectManifest) -> str:
     lines: list[str] = [
         PLACEHOLDER_MARKER,
         *imports,
+        "-- Add `import Std.WP` / `open Std.WP` / `set_option experimental.vcgen true` when using `vcgen`.",
         "",
-        "set_option experimental.vcgen true",
-        "",
-        "open Std.WP SpecCore",
     ]
     if manifest.origin == "python":
         lines.append("open GeneratedSpec")
     if manifest.uses_pycompat:
         lines.append("open PyCompat")
-    lines.append("")
+    if manifest.origin == "python" or manifest.uses_pycompat:
+        lines.append("")
     for t in manifest.targets:
         binders = _lean_binders(t.lean_params)
         args = _lean_args(t.lean_params)
@@ -421,7 +494,7 @@ def _is_plausible_compatible(t: TargetSpec) -> bool:
 
 def _render_lean_pbt(manifest: ProjectManifest, *, impl_ready: bool) -> str:
     spec_mod = "GeneratedSpec" if manifest.origin == "python" else "Spec"
-    imports = ["import SpecCore", "import SpecCore.PBT", f"import {spec_mod}"]
+    imports = ["import SpecCore.PBT", f"import {spec_mod}"]
     if manifest.uses_pycompat:
         imports.append("import PyCompat")
     if impl_ready:
@@ -431,7 +504,7 @@ def _render_lean_pbt(manifest: ProjectManifest, *, impl_ready: bool) -> str:
         AUTOGEN_LEAN_HEADER,
         *imports,
         "",
-        "open SpecCore SpecCore.PBT",
+        "open SpecCore.PBT",
     ]
     if manifest.uses_pycompat:
         lines.append("open PyCompat")
@@ -705,8 +778,11 @@ def init_project(
     (proj_dir / "prompts").mkdir(parents=True, exist_ok=True)
 
     lean_dir = proj_dir / "lean"
-    _copy_lean_runtime_deps(lean_dir, repo_lean_dir=repo_lean_dir)
-    (lean_dir / "lakefile.toml").write_text(_render_lakefile(manifest), encoding="utf-8")
+    _setup_lean_toolchain(lean_dir, repo_lean_dir=repo_lean_dir)
+    (lean_dir / "lakefile.toml").write_text(
+        _render_lakefile(manifest, lean_dir, repo_lean_dir=repo_lean_dir),
+        encoding="utf-8",
+    )
 
     if origin == "python":
         (proj_dir / "spec").mkdir(parents=True, exist_ok=True)
@@ -730,6 +806,7 @@ def sync_project(
     run_stage1: bool = True,
     compile_lean: bool = True,
     transpiler: TranspilerMode | None = None,
+    repo_lean_dir: Path = REPO_LEAN_DIR,
 ) -> SyncReport:
     """Analyze user spec, generate locked Lean spec/challenge, PBT scaffolds, locks & prompt."""
     proj_dir = project_dir.resolve()
@@ -752,7 +829,9 @@ def sync_project(
         manifest.transpiler = transpiler_mode
 
         # Deterministic verified py2lean generation -> locked GeneratedSpec.lean
-        backend = resolve_transpiler_backend(transpiler_mode, proj_dir)
+        backend = resolve_transpiler_backend(
+            transpiler_mode, proj_dir, repo_lean_dir=repo_lean_dir
+        )
         generated_lean = transpile_file(
             spec_py, namespace="GeneratedSpec", run_stage1=run_stage1, backend=backend
         )
@@ -767,8 +846,13 @@ def sync_project(
         )
         manifest = analysis.manifest
 
-    # Refresh lakefile.toml (preserving offline vendor/plausible setup)
-    (lean_dir / "lakefile.toml").write_text(_render_lakefile(manifest), encoding="utf-8")
+    # Refresh lakefile.toml (referencing `verleank` / `plausible` via Lake path deps)
+    if not (lean_dir / "lean-toolchain").exists():
+        _setup_lean_toolchain(lean_dir, repo_lean_dir=repo_lean_dir)
+    (lean_dir / "lakefile.toml").write_text(
+        _render_lakefile(manifest, lean_dir, repo_lean_dir=repo_lean_dir),
+        encoding="utf-8",
+    )
 
     # Generate locked Challenge.lean + comparator.json
     challenge_src, theorem_names, def_names = _render_challenge_lean(manifest)

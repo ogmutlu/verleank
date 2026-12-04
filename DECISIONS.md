@@ -152,6 +152,16 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
 * **Decision** Use lowercase `verleank` for the Python distribution, CLI, Lean package, runtime header, and C ABI prefix. The Python specification language is imported as `pyspec`. Use `index bounds` for the generated Lean proof binder.
 * **Consequence** New projects use `verleank.toml` and `.verleank/locks.json`. Existing projects can load the prior manifest and its associated locks. A sync writes the current layout and refreshes older generated scaffolds. The lock path follows the selected manifest so a missing current lock fails the audit even if an older lock exists.
 
+## ADR-020 — Lake `[[require]] path` Dependencies & Unified `lake comparator` Audit
+
+* **Context:** Copying `SpecCore/`, `PyCompat/`, and `vendor/plausible/` into every `verleank init` project cluttered user workspaces and forced Lake to recompile all dependencies from scratch per project. Running both `lake check` and `lake comparator` inside `verleank audit` also exported and replayed `Proof` twice, while unused `import SpecCore` in starter stubs pulled `SpecCore.Refine` (`Std.WP`) into `bwrap` kernel replays (`test_cli.py` took >5 min). Note that Lean 4.36's `bwrap` sandbox masks `/home` outside the project directory, so neither external `[[require]] path` nor symlinks outside `<project>/lean` are visible inside `bwrap`.
+* **Decision:**
+  1. Replace library copying in `python/verleank/scaffold.py` with native Lake `[[require]]` `path` dependencies pointing to `verleank/lean` (and its local `.lake/packages/plausible`), reusing prebuilt `.olean` and `.c` IR caches across projects. Update `pyspec.ffi_gen.collect_project_c_files` to discover transitive `.c` IR files across `[[require]] path` packages.
+  2. When `idiomatic_spec = true` (default for Python-origin projects), emit `Spec.<target>_*` definition holes and biconditional `SpecEquiv.<target>_*_equiv` obligations directly into locked `Challenge.lean` and `comparator.json` alongside `Impl.<target>` and `<target>_correct`.
+  3. Remove the redundant `lake check` pass from `python/verleank/audit.py`. Run genuine, unmodified `bwrap`-sandboxed `lake comparator` as the single authoritative independent kernel replay + axiom + signature/spec-equivalence gate, automatically staging a temporary self-contained `.lake/packages/` copy inside `tempfile.TemporaryDirectory()` only when `lakefile.toml` has external `path` dependencies.
+  4. Keep starter Lean specs and agent stubs free of unused `import SpecCore` / `import Std.WP` so `Std.WP` is only pulled into `bwrap` replays when actually used.
+* **Consequence:** User `<project>/lean/` directories stay clean with zero duplicated libraries or symlinks, FFI links transitive `PyCompat`/`SpecCore` `.c` files cleanly from `verleank/lean`, `lake comparator` independently verifies both `SpecEquiv` and `Proof` in one `bwrap` pass, and the full 4-test real-Lean `test_cli.py` suite dropped from ~5m12s to ~44s.
+
 ---
 
 <!-- Template for new entries:
