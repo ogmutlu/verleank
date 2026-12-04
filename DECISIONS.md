@@ -162,6 +162,12 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
   4. Keep starter Lean specs and agent stubs free of unused `import SpecCore` / `import Std.WP` so `Std.WP` is only pulled into `bwrap` replays when actually used.
 * **Consequence:** User `<project>/lean/` directories stay clean with zero duplicated libraries or symlinks, FFI links transitive `PyCompat`/`SpecCore` `.c` files cleanly from `verleank/lean`, `lake comparator` independently verifies both `SpecEquiv` and `Proof` in one `bwrap` pass, and the full 4-test real-Lean `test_cli.py` suite dropped from ~5m12s to ~44s.
 
+## ADR-021 — Retire Duplicate `agent/` Harness; Keep `docs/lean_style_guide.md`
+
+* **Context:** The Phase 3 headless API loop under `agent/` duplicated workspace management (`workspace.py`), verification (`verifier.py`), task loading (`task.py`), and prompting (`prompts.py`) that were superseded by the self-contained `python/verleank/` CLI tailored for interactive coding agents.
+* **Decision:** Move `agent/style_guide.md` to `docs/lean_style_guide.md` (referenced from `verleank prompt`), remove `agent/`, and narrow `python/pyproject.toml` and `AGENTS.md` checks to `python/`.
+* **Consequence:** One canonical verification and project-scaffolding implementation (`python/verleank/`), smaller maintenance surface, and faster full `pytest` runs; any future batch LLM benchmark runner can wrap `verleank` directly instead of duplicating it.
+
 ---
 
 <!-- Template for new entries:

@@ -25,11 +25,11 @@ where = ["."]
 include = ["pyspec*", "verleank*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "../agent/tests"]
-pythonpath = [".", ".."]
+testpaths = ["tests"]
+pythonpath = ["."]
 
 [tool.ty.environment]
-extra-paths = [".", ".."]
+extra-paths = ["."]
 python-version = "3.11"
 
 [tool.ty.rules]

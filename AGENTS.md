@@ -23,11 +23,11 @@ Read `PLAN.md`, `STATUS.md`, and `DECISIONS.md` before modifying any file. Every
   3. `cd lean && lake check` (uses `bwrap` `0.12.0` to independently export & replay default targets through Lean's kernel, rejecting any non-standard axioms)
   4. `cd lean && lake test` (executes the `pbt_tests` `testDriver` running `Plausible` PBT checks)
   * *Spec-vs-impl comparator (optional per-benchmark audit):* `cd lean && lake comparator --config=<file>` (available locally with `bwrap 0.12.0`)
-* **Python checks, PBT, round-trip & Phase 3 agent harness (`uv` + `ty`):**
+* **Python checks, PBT, round-trip & `verleank` CLI (`uv` + `ty`):**
   * Package manager & env: `uv` (`python/pyproject.toml` + `python/uv.lock` -> `python/.venv`, Python 3.13+, `ty 1.1.0`, `hypothesis`, `pytest`; no `mypy`/`pyright`).
   * Sync environment: `uv sync --project python`
-  * Static type check (`ty`, Stage 1 & repo-wide): `uv run --project python ty check --project python --error-on-warning python/pyspec python/verleank python/scripts python/tests agent`
-  * Unit, checker, PBT, round-trip, differential & Phase 3 agent suite: `uv run --project python pytest -c python/pyproject.toml -v python/tests agent/tests`
+  * Static type check (`ty`, Stage 1 & repo-wide): `uv run --project python ty check --project python --error-on-warning python/pyspec python/verleank python/scripts python/tests`
+  * Unit, checker, PBT, round-trip, differential, FFI & CLI suite: `uv run --project python pytest -c python/pyproject.toml -v python/tests`
   * Regenerate Lean specs from Python benchmarks & `transpiler_core.py`: `uv run --project python python python/scripts/generate_specs.py`
 
 ### Lean 4.36.0 Toolchain Notes

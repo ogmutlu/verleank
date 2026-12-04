@@ -128,6 +128,7 @@ def render_agent_prompt(project_dir: Path, manifest: ProjectManifest) -> str:
             "- **Strictly banned anywhere in Lean code:** `sorry`, `admit`, custom `axiom`, `opaque`, `native_decide`, `unsafe`, `@[implemented_by]`, `@[extern]`, `@[csimp]`, `partial def`, `set_option debug.*`, `Lean.ofReduceBool`, `Lean.trustCompiler`.",
             "- Use `import Std.WP`, `open Std.WP`, `set_option experimental.vcgen true`, and supply `while` loop invariants externally in `Proof.lean` via `vcgen invariants` (put only `decreasing <measure>` on `while` in `Impl.lean`).",
             "- Keep `Plausible` properties to at most 4 top-level quantified variables (or bundle inputs into a structure/tuple).",
+            f"- For Lean 4.36.0 Perceus `Array`, `UInt64`, and `vcgen`/`grind` patterns, see `{(Path(__file__).resolve().parent.parent.parent / 'docs' / 'lean_style_guide.md')}`.",
             "",
             "---",
             "",

@@ -6,8 +6,8 @@
 * **Python Environment:** `uv 0.12.21` (`python/pyproject.toml` + `python/uv.lock` -> `python/.venv`, Python 3.13.5, `ty 1.1.0`, `hypothesis 6.170.28`, `pytest 9.2.0`; no `mypy`/`pyright`)
 * **Latest verification gates**
   * `./scripts/verify_lean.sh` exited 0 after 94 build jobs. Independent kernel replay accepted `propext`, `Classical.choice`, and `Quot.sound` only. Plausible reported 37 passed and 0 failed.
-  * `uv run --project python --offline --frozen --no-sync ty check --project python --error-on-warning python/pyspec python/verleank python/scripts python/tests agent` reported `All checks passed!`.
-  * `uv run --project python --offline --frozen --no-sync pytest -c python/pyproject.toml -v python/tests agent/tests` reported 123 passed in 449.52s.
+  * `uv run --project python --offline --frozen --no-sync ty check --project python --error-on-warning python/pyspec python/verleank python/scripts python/tests` reported `All checks passed!`.
+  * `uv run --project python --offline --frozen --no-sync pytest -c python/pyproject.toml -v python/tests` (pure Python + CLI + FFI + transpiler + differential suites).
 
 ---
 
@@ -142,18 +142,10 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 
 ---
 
-## Phase 3 Checklist: AI Optimization & Proof Loop (`agent/`) (COMPLETE)
+## Phase 3 Checklist: Verification Style Guide & Agent Harness (SUPERSEDED BY `verleank` CLI)
 
-### Framework-Free Harness, Anti-Cheating Gate & Dual-Path Loop
-- [x] `agent/style_guide.md`: Curated Lean 4.36.0 performance & verification style guide (Perceus single-owner `Array` updates, `UInt64`/`USize`, `while ... decreasing` + external `vcgen invariants`, `Lean.Order.meet_prop_eq_and`, `SpecCore`/`PyCompat` lemmas, strict anti-cheating rules).
-- [x] `agent/task.py`: `OptimizationTask`, `ChallengeSpec`, `PBTSpec`, `BenchmarkSpec`, `make_lean_benchmark_source` (anti-LICM `iterIdx` loop), and dual entry-point loaders `load_lean_task` (Path A native Lean `Spec.lean`) and `load_python_task` (Path B strict Python `spec.py` -> `pyspec.checker` `ty`+AST -> optional `pyspec.pbt` -> `py2lean`).
-- [x] `agent/workspace.py`: Isolated offline Lean 4.36.0 Lake workspace manager (`SpecCore`, `PyCompat`, vendored `vendor/plausible`, read-only `0o444` + SHA-256 locked `TaskSpec.lean` & `TaskChallenge.lean`, `comparator.json`, workspace reuse for cached `.olean` builds).
-- [x] `agent/diagnostics.py`: Structured parser for Lean 4.36.0 diagnostics (both `lake build` prefix & standalone formats), `vcgen` unsolved VC goals, `Plausible` counterexamples, and `#print axioms`.
-- [x] `agent/benchmark.py`: Native compiled `task_bench` executable runner measuring `Impl` vs. naive `Spec` speedup (and optional CPython baseline speedup).
-- [x] `agent/verifier.py`: 6-stage anti-cheating `VerifierGate` (1: SHA-256 spec integrity, 2: comment/string-aware source-escape scan, 3: fast-fail `Plausible` PBT, 4: `lake build` + `sorry` check, 5: `#print axioms` + `bwrap`-sandboxed `lake comparator`, 6: native microbenchmark gate).
-- [x] `agent/prompts.py`, `agent/backends.py`, `agent/loop.py`, `agent/cli.py`: Structured prompt & repair-feedback builder, `SynthesisBackend` protocol (`ScriptedBackend`, stdlib `OpenAICompatibleBackend`, `CommandBackend`), iterative repair loop (`run_optimization_loop`), and `python -m agent` CLI (`prepare`, `verify`, `run`).
-- [x] `agent/tests/test_agent.py`: 11 tests covering unit parsing/scanning/loaders/backends, live Lean 4.36.0 anti-cheating gate rejections (SHA-256 tamper, `sorry`, custom `axiom`, `native_decide`, weakened theorem via `lake comparator`), Path A 4-turn binary search repair loop (`Plausible` counterexample -> `vcgen` goal -> `sorry` blocked -> verified + `lake comparator` + `>= 2x` native speedup), and Path B Python `spec.py` -> `pyspec` -> Lean repair loop (`Plausible` -> verified + `lake comparator` + `>= 2x` vs Lean spec & `> 5x` vs CPython).
-- [x] `uv` + `ty`-only toolchain migration (`python/pyproject.toml` + `python/uv.lock`, removed `mypy`/`pyright` fallback code and config).
+- [x] `docs/lean_style_guide.md` (moved from `agent/style_guide.md`): Curated Lean 4.36.0 performance & verification style guide (Perceus single-owner `Array` updates, `UInt64`/`USize`, `while ... decreasing` + external `vcgen invariants`, `Lean.Order.meet_prop_eq_and`, `SpecCore`/`PyCompat` lemmas, strict anti-cheating rules), referenced by `verleank prompt`.
+- [x] The standalone Phase 3 raw-API loop (`agent/*.py`, `agent/tests/test_agent.py`) was retired (ADR-021) after its workspace, locking, scanning, comparator, PBT, and prompt functionality were superseded by the self-contained `python/verleank/` CLI designed for interactive coding agents.
 
 ---
 
