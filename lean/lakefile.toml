@@ -1,6 +1,6 @@
 name = "antigravity"
 version = "0.1.0"
-defaultTargets = ["SpecCore", "PyCompat", "GeneratedSpecs", "Benchmarks"]
+defaultTargets = ["SpecCore", "PyCompat", "GeneratedSpecs", "Benchmarks", "FFI"]
 testDriver = "pbt_tests"
 
 [[require]]
@@ -19,6 +19,9 @@ name = "GeneratedSpecs"
 
 [[lean_lib]]
 name = "Benchmarks"
+
+[[lean_lib]]
+name = "FFI"
 
 [[lean_exe]]
 name = "pbt_tests"
