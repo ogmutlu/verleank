@@ -243,6 +243,7 @@ projects/<name>/
 │   └── test_domain_pbt.py     # [AGENT / USER] Optional domain-specific Hypothesis PBT & edge cases
 ├── prompts/
 │   └── agent_task.md          # Generated handoff prompt for coding agents
+├── sandbox.py                 # Auto-generated Python playground (imports spec, oracle & FFI `.so`)
 ├── dist/                      # Optional compiled native `.so` + `<name>_ffi.py` wrapper
 └── lean/
     ├── lean-toolchain         # Pinned Lean v4.36.0
@@ -255,7 +256,8 @@ projects/<name>/
     ├── Impl.lean              # [AGENT] Fast verified Lean implementation
     ├── Proof.lean             # [AGENT] Correctness proofs importing `SpecEquiv`
     ├── PBT.lean               # Auto-generated Lean `Plausible` runner (runs auto + `DomainPBT.checks`)
-    └── DomainPBT.lean         # [AGENT / USER] Domain-specific Lean `Plausible` PBT & mutant checks
+    ├── DomainPBT.lean         # [AGENT / USER] Domain-specific Lean `Plausible` PBT & mutant checks
+    └── Sandbox.lean           # Auto-generated Lean `#eval` playground importing verified `Impl`
 ```
 
 ---

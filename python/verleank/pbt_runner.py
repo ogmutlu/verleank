@@ -16,6 +16,7 @@ from verleank.scaffold import (
     REPO_ROOT,
     _render_domain_pbt_stub,
     _render_lean_pbt,
+    _render_lean_sandbox,
     _write_if_missing_or_marker,
     has_scaffold_marker,
 )
@@ -129,6 +130,11 @@ def run_lean_pbt(project_dir: Path, *, timeout_s: float = 240.0) -> PBTSuiteOutc
     _write_if_missing_or_marker(
         lean_dir / "PBT.lean",
         _render_lean_pbt(manifest, impl_ready=impl_ready, include_domain=has_domain_lib),
+        AUTOGEN_LEAN_HEADER,
+    )
+    _write_if_missing_or_marker(
+        lean_dir / "Sandbox.lean",
+        _render_lean_sandbox(manifest, impl_ready=impl_ready),
         AUTOGEN_LEAN_HEADER,
     )
 

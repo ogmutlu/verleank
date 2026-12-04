@@ -843,6 +843,201 @@ def _render_python_pbt(manifest: ProjectManifest) -> str:
     return "\n".join(lines)
 
 
+def _lean_sample_arg(lean_ty: str) -> str | None:
+    """Return a runnable Lean literal for simple types, or None for custom ADTs."""
+    t = lean_ty.strip()
+    mapping = {
+        "Int": "3",
+        "Nat": "3",
+        "Bool": "true",
+        "String": '"hello"',
+        "Array Int": "#[1, 2, 3]",
+        "Array (Int)": "#[1, 2, 3]",
+        "Array Nat": "#[1, 2, 3]",
+        "Array (Nat)": "#[1, 2, 3]",
+        "Array Bool": "#[true, false]",
+        "Array (Bool)": "#[true, false]",
+    }
+    return mapping.get(t)
+
+
+def _py_sample_arg(py_ty: str) -> str | None:
+    """Return a runnable Python literal for simple types, or None for custom ADTs."""
+    t = py_ty.strip()
+    mapping = {
+        "int": "3",
+        "nat": "3",
+        "bool": "True",
+        "str": '"hello"',
+        "list[int]": "[1, 2, 3]",
+        "list[nat]": "[1, 2, 3]",
+        "list[bool]": "[True, False]",
+    }
+    return mapping.get(t)
+
+
+def _render_lean_sandbox(manifest: ProjectManifest, *, impl_ready: bool) -> str:
+    """Generate an interactive Lean 4 playground (`lean/Sandbox.lean`) importing verified `Impl`."""
+    spec_mod = "GeneratedSpec" if manifest.origin == "python" else "Spec"
+    imports = [f"import {spec_mod}"]
+    if impl_ready:
+        imports.append("import Impl")
+    if manifest.uses_pycompat:
+        imports.append("import PyCompat")
+
+    lines: list[str] = [
+        AUTOGEN_LEAN_HEADER,
+        *imports,
+        "",
+        "/-!",
+        f"Interactive Lean 4 sandbox for `{manifest.name}`.",
+        "Open in VS Code (Lean InfoView) or run from the project directory:",
+        "  cd lean && lake env lean Sandbox.lean",
+        "Remove the `-- verleank:autogen` header on line 1 to preserve your edits on `verleank sync`.",
+        "Note: `Sandbox.lean` is excluded from `verleank audit` so you can freely experiment with `#eval`.",
+        "-/",
+        "",
+    ]
+    if manifest.origin == "python":
+        lines.append("open GeneratedSpec")
+    else:
+        lines.append("open Spec")
+    if manifest.uses_pycompat:
+        lines.append("open PyCompat")
+    lines.append("")
+
+    for t in manifest.targets:
+        sample_args = [_lean_sample_arg(ty) for _, ty in t.lean_params]
+        param_desc = ", ".join(f"{n} : {ty}" for n, ty in t.lean_params)
+        lines.append(f"-- Target `{t.name}` ({param_desc}) -> {t.lean_ret_type}")
+        if all(a is not None for a in sample_args):
+            args_s = " ".join(str(a) for a in sample_args)
+            if impl_ready:
+                lines.append(f"#eval Impl.{t.name} {args_s}")
+            else:
+                lines.append(f"-- #eval Impl.{t.name} {args_s}  -- uncomment once Impl.lean is ready")
+            ora = t.effective_oracle
+            if ora is not None:
+                lines.append(f"#eval {spec_mod}.{ora}_spec {args_s}")
+        else:
+            placeholders = " ".join(f"<{n}>" for n, _ in t.lean_params)
+            if impl_ready:
+                lines.append(f"-- #eval Impl.{t.name} {placeholders}")
+            else:
+                lines.append(f"-- #eval Impl.{t.name} {placeholders}  -- uncomment once Impl.lean is ready")
+            ora = t.effective_oracle
+            if ora is not None:
+                lines.append(f"-- #eval {spec_mod}.{ora}_spec {placeholders}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def _render_python_sandbox(manifest: ProjectManifest) -> str:
+    """Generate an interactive Python playground (`sandbox.py`) importing spec, oracle & FFI `.so`."""
+    pkg = manifest.safe_pkg_name
+    py_origin = manifest.origin == "python"
+    ffi_targets = [t for t in manifest.targets if t.ffi]
+
+    lines: list[str] = [
+        AUTOGEN_PY_HEADER,
+        f'"""Interactive Python sandbox for `{manifest.name}` (`verleank`).',
+        "",
+        "Run directly or drop into an interactive REPL with everything pre-loaded:",
+        "  uv run --project python python <project>/sandbox.py",
+        "  uv run --project python python -i <project>/sandbox.py",
+        "",
+        "Remove the `# verleank:autogen` header on line 1 to preserve your edits on `verleank sync`.",
+        '"""',
+        "",
+        "from __future__ import annotations",
+        "",
+        "import importlib.util",
+        "import sys",
+        "from pathlib import Path",
+        "from types import ModuleType",
+        "",
+        "PROJECT_DIR = Path(__file__).resolve().parent",
+        f"VERLEANK_PY_DIR = Path({str((REPO_ROOT / 'python').resolve())!r})",
+        "if VERLEANK_PY_DIR.is_dir() and str(VERLEANK_PY_DIR) not in sys.path:",
+        "    sys.path.insert(0, str(VERLEANK_PY_DIR))",
+        "",
+        "",
+        "def _load_optional(path: Path, mod_name: str) -> ModuleType | None:",
+        "    if not path.exists():",
+        "        return None",
+        "    spec = importlib.util.spec_from_file_location(mod_name, path)",
+        "    if spec is None or spec.loader is None:",
+        "        return None",
+        "    mod = importlib.util.module_from_spec(spec)",
+        "    sys.modules[mod_name] = mod",
+        "    spec.loader.exec_module(mod)",
+        "    return mod",
+        "",
+        "",
+        f"spec_mod = _load_optional(PROJECT_DIR / 'spec' / 'spec.py', '_verleank_sandbox_spec_{pkg}')",
+        f"ffi_mod = _load_optional(PROJECT_DIR / 'dist' / '{pkg}_ffi.py', '_verleank_sandbox_ffi_{pkg}')",
+        "",
+    ]
+
+    # Bind available executable targets & oracles as convenient top-level names
+    exported_py: list[str] = []
+    if py_origin:
+        for t in manifest.targets:
+            if t.body == "executable" and t.name not in exported_py:
+                exported_py.append(t.name)
+            if t.oracle is not None and t.oracle not in exported_py:
+                exported_py.append(t.oracle)
+        for fn_name in exported_py:
+            lines.append(
+                f"{fn_name} = getattr(spec_mod, '{fn_name}', None) if spec_mod is not None else None"
+            )
+    if ffi_targets:
+        for t in ffi_targets:
+            lines.append(
+                f"ffi_{t.name} = getattr(ffi_mod, '{t.name}', None) if ffi_mod is not None else None"
+            )
+
+    lines.extend(
+        [
+            "",
+            "",
+            "def main() -> None:",
+            f"    print('=== verleank Sandbox: {manifest.name} ===')",
+            "    print('  spec_mod (Python spec/oracle):', 'loaded' if spec_mod is not None else 'not present')",
+            "    print('  ffi_mod  (compiled Lean .so) :', 'loaded' if ffi_mod is not None else 'not built yet (run `verleank ffi`)')",
+        ]
+    )
+    if exported_py:
+        lines.append(f"    print('  Python callables             :', {', '.join(repr(x) for x in exported_py)})")
+    if ffi_targets:
+        lines.append(
+            f"    print('  Native FFI callables         :', {', '.join(repr('ffi_' + t.name) for t in ffi_targets)})"
+        )
+    lines.append("")
+
+    for t in manifest.targets:
+        sample_args = [_py_sample_arg(ty) for _, ty in t.params]
+        can_run = all(a is not None for a in sample_args) and not t.fallible
+        args_s = ", ".join(str(a) for a in sample_args) if can_run else ", ".join(f"<{n}>" for n, _ in t.params)
+        ora = t.effective_oracle
+        if py_origin and ora is not None:
+            if can_run:
+                lines.append(f"    if {ora} is not None:")
+                lines.append(f"        print('  [python] {ora}({args_s}) =', {ora}({args_s}))")
+            else:
+                lines.append(f"    # Example (Python): print({ora}({args_s}))")
+        if t.ffi:
+            if can_run:
+                lines.append(f"    if ffi_{t.name} is not None:")
+                lines.append(f"        print('  [ffi]    ffi_{t.name}({args_s}) =', ffi_{t.name}({args_s}))")
+            else:
+                lines.append(f"    # Example (FFI):    print(ffi_{t.name}({args_s}))")
+
+    lines.extend(["", "", "if __name__ == '__main__':", "    main()", ""])
+    return "\n".join(lines)
+
+
 @dataclass
 class SyncReport:
     """Result summary returned by `sync_project`."""
@@ -1041,6 +1236,18 @@ def sync_project(
             _render_python_pbt(manifest),
             AUTOGEN_PY_HEADER,
         )
+
+    # Generate interactive Lean & Python playgrounds (non-destructive if user removes autogen header)
+    _write_if_missing_or_marker(
+        lean_dir / "Sandbox.lean",
+        _render_lean_sandbox(manifest, impl_ready=impl_ready),
+        AUTOGEN_LEAN_HEADER,
+    )
+    _write_if_missing_or_marker(
+        proj_dir / "sandbox.py",
+        _render_python_sandbox(manifest),
+        AUTOGEN_PY_HEADER,
+    )
 
     locked_files: dict[str, str] = {
         "lean/Challenge.lean": sha256_file(challenge_path),

@@ -307,6 +307,7 @@ def _bwrap_audit_workspace(
             "lake-manifest.json",
             "PBT.lean",
             "DomainPBT.lean",
+            "Sandbox.lean",
             "_verleankAuditCheck.lean",
         }
         for entry in lean_dir.iterdir():
