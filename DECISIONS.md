@@ -108,6 +108,13 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
 * **Decision:** Keep the specification in `python/benchmarks/sat_solver.py` -> `lean/GeneratedSpecs/SatSolver.lean` strictly minimal (113 lines, zero `PyCompat`, zero `partial`): explicit frozen ADTs (`Lit`, `CNF`, `SatResult = Sat | Unsat`), executable CNF semantics (`valid_cnf`, `eval_lit`, `eval_clause`, `eval_cnf`), single top-level declarative contract `valid_sat_result` on `solve_sat(...)`, and a total `O(2^n)` `brute_force_sat` oracle (with `variant(cnf.num_vars - len(assign))` -> `termination_by`/`decreasing_by`) validated via Step 0 Hypothesis PBT (`python/tests/test_sat_pbt.py`).
 * **Consequence:** Downstream Lean DPLL and optimized solvers (`Impl.lean`/`Proof.lean`) are free to use any propagation, trail backtracking, or branching heuristic and return any valid model while keeping the Trusted Computing Base under 70 lines of auditable Lean.
 
+
+## ADR-014 — Executable data and control flow in the verified compiler
+
+* **Context** The 2A bootstrap for pyverean needs typed records, tuple binding, ordered patterns, element iteration, and termination measures. Hypothesis found that the old compiler eagerly lifted a fallible Boolean RHS. For example, CPython skips the subscript in `True or xs[0] // d == 0` even when `xs` is empty.
+* **Decision** Carry constructor argument permutations in the IR so evaluation follows source order and construction follows field order. Normalize tuple unpacking to one RHS binding and ordered projections. Share typed patterns across the IRs and carry each match arm as a pattern and a statement block. Emit a branch-local bind for a fallible Boolean RHS. Keep signed dynamic indices checked through PyCompat and prove the Option lookup when a literal array and constant index establish bounds. Reject direct in-place mutation of the named iterated list during element iteration.
+* **Consequence** The strict three-layer route now generates the compiler artifact and the bootstrap test compares CPython and Lean on the compiler's own input IR. Lean 4.36.0 needs an explicit `sizeOf` descent proof for recursive traversal through arrays of pattern/body pairs. Function variants and measured while loops emit native termination obligations. The ranked evaluator agrees with ordinary finite while derivations when the measure decreases at every continuation.
+
 ---
 
 <!-- Template for new entries:

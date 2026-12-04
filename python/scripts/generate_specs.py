@@ -13,7 +13,7 @@ OUT_DIR = REPO_ROOT / "lean" / "GeneratedSpecs"
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 
-from pyspec.transpiler import transpile_file  # noqa: E402
+from pyspec.transpiler import transpile_file, transpile_verified_file  # noqa: E402
 
 BENCHMARK_MAP: list[tuple[Path, str, str]] = [
     (BENCH_DIR / "isqrt.py", "ISqrt.lean", "GeneratedSpecs.ISqrt"),
@@ -35,7 +35,8 @@ def generate_all() -> list[Path]:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
     for src_path, lean_name, ns in BENCHMARK_MAP:
-        lean_code = transpile_file(src_path, namespace=ns, run_stage1=True)
+        transpile = transpile_verified_file if lean_name == "TranspilerCore.lean" else transpile_file
+        lean_code = transpile(src_path, namespace=ns, run_stage1=True)
         out_path = OUT_DIR / lean_name
         out_path.write_text(lean_code, encoding="utf-8")
         written.append(out_path)

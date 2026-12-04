@@ -10,7 +10,7 @@ This module is simultaneously:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TypeAlias
 
 # ============================================================================
@@ -59,7 +59,13 @@ class PTNamed:
     name: str
 
 
-PyType: TypeAlias = PTInt | PTBool | PTStr | PTUnit | PTList | PTOption | PTNamed
+@dataclass(frozen=True)
+class PTPair:
+    left: PyType
+    right: PyType
+
+
+PyType: TypeAlias = PTInt | PTBool | PTStr | PTUnit | PTList | PTOption | PTNamed | PTPair
 
 
 @dataclass(frozen=True)
@@ -169,6 +175,66 @@ class ErrKey:
 PyErrKind: TypeAlias = ErrIndex | ErrZeroDiv | ErrValue | ErrKey
 
 
+# Pure operations whose Python and Lean evaluation agree on their arguments.
+@dataclass(frozen=True)
+class PrimTuple:
+    pass
+
+
+@dataclass(frozen=True)
+class PrimTupleGet:
+    index: int
+    arity: int
+
+
+@dataclass(frozen=True)
+class PrimCtor:
+    name: str
+    field_order: list[int]
+
+
+@dataclass(frozen=True)
+class PrimField:
+    name: str
+    index: int
+
+
+@dataclass(frozen=True)
+class PrimConcat:
+    pass
+
+
+@dataclass(frozen=True)
+class PrimStrInt:
+    pass
+
+
+@dataclass(frozen=True)
+class PrimStrBool:
+    pass
+
+
+@dataclass(frozen=True)
+class PrimSome:
+    pass
+
+
+@dataclass(frozen=True)
+class PrimUnit:
+    pass
+
+
+@dataclass(frozen=True)
+class PrimLiteralIndex:
+    index: int
+
+
+PurePrimitive: TypeAlias = (
+    PrimTuple | PrimTupleGet | PrimCtor | PrimField | PrimConcat | PrimStrInt
+    | PrimStrBool | PrimSome | PrimUnit | PrimLiteralIndex
+)
+
+
 @dataclass(frozen=True)
 class PEInt:
     """Integer constant literal."""
@@ -269,6 +335,18 @@ class PECall:
     args: list[PyExpr]
 
 
+@dataclass(frozen=True)
+class PEApply:
+    op: PurePrimitive
+    args: list[PyExpr]
+
+
+@dataclass(frozen=True)
+class PEAscribe:
+    value: PyExpr
+    ty: PyType
+
+
 PyExpr: TypeAlias = (
     PEInt
     | PEBool
@@ -283,6 +361,60 @@ PyExpr: TypeAlias = (
     | PELen
     | PEList
     | PECall
+    | PEApply
+    | PEAscribe
+)
+
+
+@dataclass(frozen=True)
+class PatWildcard:
+    pass
+
+
+@dataclass(frozen=True)
+class PatCapture:
+    name: str
+
+
+@dataclass(frozen=True)
+class PatAs:
+    pattern: PyPattern
+    name: str
+
+
+@dataclass(frozen=True)
+class PatInt:
+    value: int
+
+
+@dataclass(frozen=True)
+class PatBool:
+    value: bool
+
+
+@dataclass(frozen=True)
+class PatStr:
+    value: str
+
+
+@dataclass(frozen=True)
+class PatNone:
+    pass
+
+
+@dataclass(frozen=True)
+class PatCtor:
+    name: str
+    patterns: list[PyPattern]
+
+
+@dataclass(frozen=True)
+class PatOr:
+    patterns: list[PyPattern]
+
+
+PyPattern: TypeAlias = (
+    PatWildcard | PatCapture | PatAs | PatInt | PatBool | PatStr | PatNone | PatCtor | PatOr
 )
 
 
@@ -331,6 +463,26 @@ class PSForRange:
 
 
 @dataclass(frozen=True)
+class PSForElem:
+    var: str
+    items: PyExpr
+    body: list[PyStmt]
+
+
+@dataclass(frozen=True)
+class PSMatch:
+    subject: PyExpr
+    arms: list[tuple[PyPattern, list[PyStmt]]]
+
+
+@dataclass(frozen=True)
+class PSWhile:
+    cond: PyExpr
+    measure: PyExpr
+    body: list[PyStmt]
+
+
+@dataclass(frozen=True)
 class PSReturn:
     """Function return statement."""
 
@@ -344,7 +496,7 @@ class PSRaise:
     err: PyErrKind
 
 
-PyStmt: TypeAlias = PSLet | PSSet | PSAppend | PSIf | PSForRange | PSReturn | PSRaise
+PyStmt: TypeAlias = PSLet | PSSet | PSAppend | PSIf | PSForRange | PSForElem | PSMatch | PSWhile | PSReturn | PSRaise
 
 
 @dataclass(frozen=True)
@@ -363,6 +515,21 @@ class PyFunc:
     params: list[PyParam]
     ret_ty: PyType
     body: list[PyStmt]
+    variants: list[PyExpr] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class PyCtorDecl:
+    name: str
+    fields: list[PyParam]
+
+
+@dataclass(frozen=True)
+class PyDataDecl:
+    name: str
+    is_sum: bool
+    derives_decidable_eq: bool
+    constructors: list[PyCtorDecl]
 
 
 @dataclass(frozen=True)
@@ -371,6 +538,7 @@ class PyModule:
 
     name: str
     funcs: list[PyFunc]
+    data: list[PyDataDecl] = field(default_factory=list)
 
 
 # ============================================================================
@@ -426,7 +594,13 @@ class LTNamed:
     name: str
 
 
-LeanType: TypeAlias = LTInt | LTBool | LTStr | LTUnit | LTArray | LTOption | LTExcept | LTNamed
+@dataclass(frozen=True)
+class LTPair:
+    left: LeanType
+    right: LeanType
+
+
+LeanType: TypeAlias = LTInt | LTBool | LTStr | LTUnit | LTArray | LTOption | LTExcept | LTNamed | LTPair
 
 
 @dataclass(frozen=True)
@@ -521,6 +695,18 @@ class LECall:
     args: list[LeanExpr]
 
 
+@dataclass(frozen=True)
+class LEApply:
+    op: PurePrimitive
+    args: list[LeanExpr]
+
+
+@dataclass(frozen=True)
+class LEAscribe:
+    value: LeanExpr
+    ty: LeanType
+
+
 LeanExpr: TypeAlias = (
     LEInt
     | LEBool
@@ -534,6 +720,8 @@ LeanExpr: TypeAlias = (
     | LESizeInt
     | LEArray
     | LECall
+    | LEApply
+    | LEAscribe
 )
 
 
@@ -607,12 +795,45 @@ class LSIf:
 
 
 @dataclass(frozen=True)
+class LSBool:
+    """Bind the result of a short-circuiting Boolean operation."""
+
+    target: str
+    skip_value: bool
+    left: LeanExpr
+    right_stmts: list[LeanStmt]
+    right: LeanExpr
+
+
+@dataclass(frozen=True)
 class LSForRange:
     """Total counted `for` loop over `[0:Int.toNat (hi - lo)]`."""
 
     var: str
     lo: LeanExpr
     hi: LeanExpr
+    body: list[LeanStmt]
+
+
+@dataclass(frozen=True)
+class LSForElem:
+    var: str
+    items: LeanExpr
+    body: list[LeanStmt]
+
+
+@dataclass(frozen=True)
+class LSMatch:
+    subject: LeanExpr
+    arms: list[tuple[PyPattern, list[LeanStmt]]]
+
+
+@dataclass(frozen=True)
+class LSWhile:
+    check_stmts: list[LeanStmt]
+    cond: LeanExpr
+    measure_stmts: list[LeanStmt]
+    measure: LeanExpr
     body: list[LeanStmt]
 
 
@@ -630,7 +851,7 @@ class LSThrow:
     err: PyErrKind
 
 
-LeanStmt: TypeAlias = LSBind | LSAssign | LSPush | LSIf | LSForRange | LSReturn | LSThrow
+LeanStmt: TypeAlias = LSBind | LSAssign | LSPush | LSIf | LSBool | LSForRange | LSForElem | LSMatch | LSWhile | LSReturn | LSThrow
 
 
 @dataclass(frozen=True)
@@ -650,6 +871,21 @@ class LeanFunc:
     ret_ty: LeanType
     is_fallible: bool
     body: list[LeanStmt]
+    variants: list[tuple[list[LeanStmt], LeanExpr]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class LeanCtorDecl:
+    name: str
+    fields: list[LeanParam]
+
+
+@dataclass(frozen=True)
+class LeanDataDecl:
+    name: str
+    is_sum: bool
+    derives_decidable_eq: bool
+    constructors: list[LeanCtorDecl]
 
 
 @dataclass(frozen=True)
@@ -659,6 +895,7 @@ class LeanModule:
     name: str
     imports_pycompat: bool
     funcs: list[LeanFunc]
+    data: list[LeanDataDecl] = field(default_factory=list)
 
 
 # ============================================================================
@@ -697,18 +934,14 @@ def expr_is_fallible(e: PyExpr) -> bool:
             return res
         case PELen(arr):
             return expr_is_fallible(arr)
-        case PEList(elems):
+        case PEAscribe(value, _):
+            return expr_is_fallible(value)
+        case PEList(elems) | PECall(_, elems) | PEApply(_, elems):
             found: bool = False
             for elem in elems:
                 if expr_is_fallible(elem):
                     found = True
             return found
-        case PECall(_, args):
-            found_arg: bool = False
-            for arg in args:
-                if expr_is_fallible(arg):
-                    found_arg = True
-            return found_arg
 
 
 def expr_uses_pycompat(e: PyExpr) -> bool:
@@ -728,18 +961,14 @@ def expr_uses_pycompat(e: PyExpr) -> bool:
             return True
         case PELen(arr):
             return expr_uses_pycompat(arr)
-        case PEList(elems):
+        case PEAscribe(value, _):
+            return expr_uses_pycompat(value)
+        case PEList(elems) | PECall(_, elems) | PEApply(_, elems):
             found: bool = False
             for elem in elems:
                 if expr_uses_pycompat(elem):
                     found = True
             return found
-        case PECall(_, args):
-            found_arg: bool = False
-            for arg in args:
-                if expr_uses_pycompat(arg):
-                    found_arg = True
-            return found_arg
 
 
 def stmt_is_fallible(s: PyStmt) -> bool:
@@ -766,6 +995,26 @@ def stmt_is_fallible(s: PyStmt) -> bool:
                 if stmt_is_fallible(bs):
                     res_loop = True
             return res_loop
+        case PSForElem(_, items, body):
+            res_elems: bool = expr_is_fallible(items)
+            for child in body:
+                if stmt_is_fallible(child):
+                    res_elems = True
+            return res_elems
+        case PSMatch(subject, arms):
+            res_match: bool = expr_is_fallible(subject)
+            for arm in arms:
+                _, body = arm
+                for child in body:
+                    if stmt_is_fallible(child):
+                        res_match = True
+            return res_match
+        case PSWhile(cond, measure, body):
+            res_while: bool = expr_is_fallible(cond) or expr_is_fallible(measure)
+            for child in body:
+                if stmt_is_fallible(child):
+                    res_while = True
+            return res_while
         case PSReturn(val):
             return expr_is_fallible(val)
         case PSRaise(_):
@@ -796,6 +1045,26 @@ def stmt_uses_pycompat(s: PyStmt) -> bool:
                 if stmt_uses_pycompat(bs):
                     res_loop = True
             return res_loop
+        case PSForElem(_, items, body):
+            res_elems: bool = expr_uses_pycompat(items)
+            for child in body:
+                if stmt_uses_pycompat(child):
+                    res_elems = True
+            return res_elems
+        case PSMatch(subject, arms):
+            res_match: bool = expr_uses_pycompat(subject)
+            for arm in arms:
+                _, body = arm
+                for child in body:
+                    if stmt_uses_pycompat(child):
+                        res_match = True
+            return res_match
+        case PSWhile(cond, measure, body):
+            res_while: bool = expr_uses_pycompat(cond) or expr_uses_pycompat(measure)
+            for child in body:
+                if stmt_uses_pycompat(child):
+                    res_while = True
+            return res_while
         case PSReturn(val):
             return expr_uses_pycompat(val)
         case PSRaise(_):
@@ -805,6 +1074,9 @@ def stmt_uses_pycompat(s: PyStmt) -> bool:
 def func_is_fallible(f: PyFunc) -> bool:
     """True iff any statement in `f` can raise `PyError`."""
     res: bool = False
+    for measure in f.variants:
+        if expr_is_fallible(measure):
+            res = True
     for s in f.body:
         if stmt_is_fallible(s):
             res = True
@@ -814,6 +1086,9 @@ def func_is_fallible(f: PyFunc) -> bool:
 def func_uses_pycompat(f: PyFunc) -> bool:
     """True iff lowering `f` requires `PyCompat`."""
     res: bool = False
+    for measure in f.variants:
+        if expr_uses_pycompat(measure):
+            res = True
     for s in f.body:
         if stmt_uses_pycompat(s):
             res = True
@@ -851,11 +1126,33 @@ def lower_type(t: PyType) -> LeanType:
             return LTOption(lower_type(elem))
         case PTNamed(name):
             return LTNamed(name)
+        case PTPair(left, right):
+            return LTPair(lower_type(left), lower_type(right))
 
 
 def tmp_name(idx: int) -> str:
     """Deterministic temporary variable name `_t<idx>` for lifted monadic binds."""
     return "_t" + str(idx)
+
+
+
+def lower_bool_binop(
+    op: PyBinOp,
+    skip_value: bool,
+    next_tmp: int,
+    left_stmts: list[LeanStmt],
+    left: LeanExpr,
+    right_stmts: list[LeanStmt],
+    right: LeanExpr,
+) -> tuple[int, list[LeanStmt], LeanExpr]:
+    """Evaluate the right operand's binds only if the left operand requires it."""
+    if len(right_stmts) == 0:
+        return (next_tmp, left_stmts.copy(), LEBinOp(op, left, right))
+    target: str = tmp_name(next_tmp)
+    out: list[LeanStmt] = []
+    out.extend(left_stmts)
+    out.append(LSBool(target, skip_value, left, right_stmts, right))
+    return (next_tmp + 1, out, LEVar(target))
 
 
 def lower_expr(e: PyExpr, next_tmp: int) -> tuple[int, list[LeanStmt], LeanExpr]:
@@ -885,17 +1182,23 @@ def lower_expr(e: PyExpr, next_tmp: int) -> tuple[int, list[LeanStmt], LeanExpr]
             nt2, stmts2, r_expr = lower_expr(right, nt1)
             stmts: list[LeanStmt] = []
             stmts.extend(stmts1)
-            stmts.extend(stmts2)
             match op:
+                case OpAnd():
+                    return lower_bool_binop(op, False, nt2, stmts1, l_expr, stmts2, r_expr)
+                case OpOr():
+                    return lower_bool_binop(op, True, nt2, stmts1, l_expr, stmts2, r_expr)
                 case OpFloorDiv():
+                    stmts.extend(stmts2)
                     tname: str = tmp_name(nt2)
                     stmts.append(LSBind(tname, MOPyDiv(l_expr, r_expr)))
                     return (nt2 + 1, stmts, LEVar(tname))
                 case OpMod():
+                    stmts.extend(stmts2)
                     tname_m: str = tmp_name(nt2)
                     stmts.append(LSBind(tname_m, MOPyMod(l_expr, r_expr)))
                     return (nt2 + 1, stmts, LEVar(tname_m))
                 case _:
+                    stmts.extend(stmts2)
                     return (nt2, stmts, LEBinOp(op, l_expr, r_expr))
         case PEUnOp(op, operand):
             nt1, stmts1, o_expr = lower_expr(operand, next_tmp)
@@ -958,6 +1261,20 @@ def lower_expr(e: PyExpr, next_tmp: int) -> tuple[int, list[LeanStmt], LeanExpr]
                 out_args.append(a_l)
             return (cur_nt_k, stmts_k, LECall(fn, out_args))
 
+        case PEAscribe(value, ty):
+            nt_t, st_t, v_l = lower_expr(value, next_tmp)
+            return (nt_t, st_t, LEAscribe(v_l, lower_type(ty)))
+        case PEApply(op, args):
+            cur_nt_p: int = next_tmp
+            stmts_p: list[LeanStmt] = []
+            out_args_p: list[LeanExpr] = []
+            for arg in args:
+                nt_a, st_a, a_l = lower_expr(arg, cur_nt_p)
+                cur_nt_p = nt_a
+                stmts_p.extend(st_a)
+                out_args_p.append(a_l)
+            return (cur_nt_p, stmts_p, LEApply(op, out_args_p))
+
 
 def lower_stmt(s: PyStmt, next_tmp: int) -> tuple[int, list[LeanStmt]]:
     """Lower a single `PyStmt` into a sequence of `LeanStmt`s."""
@@ -1015,6 +1332,42 @@ def lower_stmt(s: PyStmt, next_tmp: int) -> tuple[int, list[LeanStmt]]:
             out_f.extend(stmts2)
             out_f.append(LSForRange(var, lo_expr, hi_expr, body_l))
             return (cur_nt_b, out_f)
+        case PSForElem(var, items, body):
+            cur_nt_elems, st_elems, items_l = lower_expr(items, next_tmp)
+            body_elems: list[LeanStmt] = []
+            for bs in body:
+                nt_b, st_b = lower_stmt(bs, cur_nt_elems)
+                cur_nt_elems = nt_b
+                body_elems.extend(st_b)
+            out_elems: list[LeanStmt] = []
+            out_elems.extend(st_elems)
+            out_elems.append(LSForElem(var, items_l, body_elems))
+            return (cur_nt_elems, out_elems)
+        case PSMatch(subject, arms):
+            cur_nt_match, st_match, subject_l = lower_expr(subject, next_tmp)
+            arms_l: list[tuple[PyPattern, list[LeanStmt]]] = []
+            for arm in arms:
+                pat, body = arm
+                body_arm: list[LeanStmt] = []
+                for bs in body:
+                    nt_b, st_b = lower_stmt(bs, cur_nt_match)
+                    cur_nt_match = nt_b
+                    body_arm.extend(st_b)
+                arms_l.append((pat, body_arm))
+            out_match: list[LeanStmt] = []
+            out_match.extend(st_match)
+            out_match.append(LSMatch(subject_l, arms_l))
+            return (cur_nt_match, out_match)
+        case PSWhile(cond, measure, body):
+            nt_cond, check_stmts, cond_l = lower_expr(cond, next_tmp)
+            cur_nt_while, measure_stmts, measure_l = lower_expr(measure, nt_cond)
+            body_while: list[LeanStmt] = []
+            for bs in body:
+                nt_b, st_b = lower_stmt(bs, cur_nt_while)
+                cur_nt_while = nt_b
+                body_while.extend(st_b)
+            out_while: list[LeanStmt] = [LSWhile(check_stmts, cond_l, measure_stmts, measure_l, body_while)]
+            return (cur_nt_while, out_while)
         case PSReturn(val):
             nt1, stmts1, v_expr = lower_expr(val, next_tmp)
             out_r: list[LeanStmt] = []
@@ -1044,9 +1397,25 @@ def transpile_func(f: PyFunc) -> LeanFunc:
     for p in f.params:
         l_params.append(LeanParam(p.name, lower_type(p.ty)))
     base_ret: LeanType = lower_type(f.ret_ty)
-    ret_ty: LeanType = LTExcept(base_ret) if fallible else base_ret
-    _, body_l = lower_stmts(f.body, 0)
-    return LeanFunc(f.name, l_params, ret_ty, fallible, body_l)
+    ret_ty: LeanType = base_ret
+    if fallible:
+        ret_ty = LTExcept(base_ret)
+    _body_tmp, body_l = lower_stmts(f.body, 0)
+    variants_l: list[tuple[list[LeanStmt], LeanExpr]] = []
+    for measure in f.variants:
+        _measure_tmp, measure_stmts, measure_l = lower_expr(measure, 0)
+        variants_l.append((measure_stmts, measure_l))
+    return LeanFunc(f.name, l_params, ret_ty, fallible, body_l, variants_l)
+
+
+def lower_data_decl(data: PyDataDecl) -> LeanDataDecl:
+    constructors: list[LeanCtorDecl] = []
+    for c in data.constructors:
+        fields: list[LeanParam] = []
+        for p in c.fields:
+            fields.append(LeanParam(p.name, lower_type(p.ty)))
+        constructors.append(LeanCtorDecl(c.name, fields))
+    return LeanDataDecl(data.name, data.is_sum, data.derives_decidable_eq, constructors)
 
 
 def transpile_module(m: PyModule) -> LeanModule:
@@ -1055,4 +1424,7 @@ def transpile_module(m: PyModule) -> LeanModule:
     l_funcs: list[LeanFunc] = []
     for f in m.funcs:
         l_funcs.append(transpile_func(f))
-    return LeanModule(m.name, uses_pc, l_funcs)
+    l_data: list[LeanDataDecl] = []
+    for decl in m.data:
+        l_data.append(lower_data_decl(decl))
+    return LeanModule(m.name, uses_pc, l_funcs, l_data)

@@ -24,8 +24,41 @@ import pytest
 from pyspec.ast_lower import lower_source_to_pyir
 from pyspec.checker import check_file, check_source
 from pyspec.lean_printer import print_module
-from pyspec.transpiler import transpile_file, transpile_source
+from pyspec.transpiler import transpile_source, transpile_verified_file, transpile_verified_source
 from pyspec.transpiler_core import (
+    LEApply,
+    LEAscribe,
+    LSForElem,
+    LSMatch,
+    PEApply,
+    PEAscribe,
+    PSForElem,
+    PSMatch,
+    PatAs,
+    PatBool,
+    PatCapture,
+    PatCtor,
+    PatInt,
+    PatNone,
+    PatOr,
+    PatStr,
+    PatWildcard,
+    PrimConcat,
+    PrimCtor,
+    PrimField,
+    PrimLiteralIndex,
+    PrimSome,
+    PrimStrBool,
+    PrimStrInt,
+    PrimTuple,
+    PrimTupleGet,
+    PrimUnit,
+    PurePrimitive,
+    PyPattern,
+    LeanDataDecl,
+    LTPair,
+    PTPair,
+    PyDataDecl,
     CmpEq,
     CmpGe,
     CmpGt,
@@ -50,11 +83,13 @@ from pyspec.transpiler_core import (
     LEVar,
     LSAssign,
     LSBind,
+    LSBool,
     LSForRange,
     LSIf,
     LSPush,
     LSReturn,
     LSThrow,
+    LSWhile,
     LTArray,
     LTBool,
     LTExcept,
@@ -101,6 +136,7 @@ from pyspec.transpiler_core import (
     PSRaise,
     PSReturn,
     PSSet,
+    PSWhile,
     PTBool,
     PTInt,
     PTList,
@@ -147,7 +183,7 @@ def _run_lean_eval_lines(lean_code: str) -> list[str]:
         )
         assert proc.returncode == 0, (
             f"`lake env lean` failed (exit {proc.returncode}):\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}\nCODE:\n{lean_code}"
+            f"STDOUT:\n{proc.stdout[:4000]}\nSTDERR:\n{proc.stderr[:4000]}"
         )
         return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     finally:
@@ -351,12 +387,12 @@ def test_transpiler_core_passes_stage1_and_stage2_checks() -> None:
 
 
 def test_transpiler_core_self_transpilation_deterministic_pure_and_up_to_date() -> None:
-    gen1 = transpile_file(
+    gen1 = transpile_verified_file(
         TRANSPILER_CORE_PY,
         namespace="GeneratedSpecs.TranspilerCore",
         run_stage1=True,
     )
-    gen2 = transpile_file(
+    gen2 = transpile_verified_file(
         TRANSPILER_CORE_PY,
         namespace="GeneratedSpecs.TranspilerCore",
         run_stage1=False,
@@ -513,6 +549,8 @@ def _lean_int(n: int) -> str:
 
 def _ser_py_type(t: PyType) -> str:
     match t:
+        case PTPair(left, right):
+            return f"(PyType.PTPair {_ser_py_type(left)} {_ser_py_type(right)})"
         case PTInt():
             return "PyType.PTInt"
         case PTBool():
@@ -583,8 +621,51 @@ def _ser_err(err: PyErrKind) -> str:
             return "PyErrKind.ErrKey"
 
 
+def _ser_primitive(op: PurePrimitive) -> str:
+    name = f"PurePrimitive.{type(op).__name__}"
+    match op:
+        case PrimTupleGet(index, arity):
+            return f"({name} {_lean_int(index)} {_lean_int(arity)})"
+        case PrimCtor(ctor, order):
+            fields = ", ".join(_lean_int(i) for i in order)
+            return f"({name} {_lean_str(ctor)} #[{fields}])"
+        case PrimField(field, index):
+            return f"({name} {_lean_str(field)} {_lean_int(index)})"
+        case PrimLiteralIndex(index):
+            return f"({name} {_lean_int(index)})"
+        case PrimTuple() | PrimConcat() | PrimStrInt() | PrimStrBool() | PrimSome() | PrimUnit():
+            return name
+
+
+def _ser_pattern(pat: PyPattern) -> str:
+    name = f"PyPattern.{type(pat).__name__}"
+    match pat:
+        case PatWildcard() | PatNone():
+            return name
+        case PatCapture(var):
+            return f"({name} {_lean_str(var)})"
+        case PatAs(pattern, var):
+            return f"({name} {_ser_pattern(pattern)} {_lean_str(var)})"
+        case PatBool(value):
+            return f"({name} {_lean_bool(value)})"
+        case PatInt(value):
+            return f"({name} {_lean_int(value)})"
+        case PatStr(value):
+            return f"({name} {_lean_str(value)})"
+        case PatCtor(ctor, patterns):
+            parts = ", ".join(_ser_pattern(p) for p in patterns)
+            return f"({name} {_lean_str(ctor)} #[{parts}])"
+        case PatOr(patterns):
+            return f"({name} #[" + ", ".join(_ser_pattern(p) for p in patterns) + "])"
+
+
 def _ser_py_expr(e: PyExpr) -> str:
     match e:
+        case PEApply(op, args):
+            values = ", ".join(_ser_py_expr(a) for a in args)
+            return f"(PyExpr.PEApply {_ser_primitive(op)} #[{values}])"
+        case PEAscribe(value, ty):
+            return f"(PyExpr.PEAscribe {_ser_py_expr(value)} {_ser_py_type(ty)})"
         case PEInt(v):
             return f"(PyExpr.PEInt {_lean_int(v)})"
         case PEBool(b):
@@ -618,6 +699,18 @@ def _ser_py_expr(e: PyExpr) -> str:
 
 def _ser_py_stmt(s: PyStmt) -> str:
     match s:
+        case PSWhile(cond, measure, body):
+            statements = ", ".join(_ser_py_stmt(st) for st in body)
+            return f"(PyStmt.PSWhile {_ser_py_expr(cond)} {_ser_py_expr(measure)} #[{statements}])"
+        case PSForElem(var, items, body):
+            statements = ", ".join(_ser_py_stmt(st) for st in body)
+            return f"(PyStmt.PSForElem {_lean_str(var)} {_ser_py_expr(items)} #[{statements}])"
+        case PSMatch(subject, arms):
+            branches = ", ".join(
+                f"({_ser_pattern(pattern)}, #[" + ", ".join(_ser_py_stmt(st) for st in body) + "])"
+                for pattern, body in arms
+            )
+            return f"(PyStmt.PSMatch {_ser_py_expr(subject)} #[{branches}])"
         case PSLet(n, v):
             return f"(PyStmt.PSLet {_lean_str(n)} {_ser_py_expr(v)})"
         case PSSet(a, i, v):
@@ -644,16 +737,31 @@ def _ser_py_param(p: PyParam) -> str:
 def _ser_py_func(f: PyFunc) -> str:
     ps = "#[" + ", ".join(_ser_py_param(p) for p in f.params) + "]"
     bs = "#[" + ", ".join(_ser_py_stmt(s) for s in f.body) + "]"
-    return f"(PyFunc.mk {_lean_str(f.name)} {ps} {_ser_py_type(f.ret_ty)} {bs})"
+    variants = ", ".join(_ser_py_expr(v) for v in f.variants)
+    return f"(PyFunc.mk {_lean_str(f.name)} {ps} {_ser_py_type(f.ret_ty)} {bs} #[{variants}])"
+
+
+def _ser_py_data(data: PyDataDecl) -> str:
+    ctors: list[str] = []
+    for ctor in data.constructors:
+        fields = ", ".join(_ser_py_param(field) for field in ctor.fields)
+        ctors.append(f"(PyCtorDecl.mk {_lean_str(ctor.name)} #[{fields}])")
+    return (
+        f"(PyDataDecl.mk {_lean_str(data.name)} {_lean_bool(data.is_sum)} "
+        f"{_lean_bool(data.derives_decidable_eq)} #[" + ", ".join(ctors) + "])"
+    )
 
 
 def _ser_py_module(m: PyModule) -> str:
-    fs = "#[" + ", ".join(_ser_py_func(f) for f in m.funcs) + "]"
-    return f"(PyModule.mk {_lean_str(m.name)} {fs})"
+    funcs = ", ".join(_ser_py_func(f) for f in m.funcs)
+    decls = ", ".join(_ser_py_data(d) for d in m.data)
+    return f"(PyModule.mk {_lean_str(m.name)} #[{funcs}] #[{decls}])"
 
 
 def _ser_lean_type(t: LeanType) -> str:
     match t:
+        case LTPair(left, right):
+            return f"(LeanType.LTPair {_ser_lean_type(left)} {_ser_lean_type(right)})"
         case LTInt():
             return "LeanType.LTInt"
         case LTBool():
@@ -674,6 +782,11 @@ def _ser_lean_type(t: LeanType) -> str:
 
 def _ser_lean_expr(e: LeanExpr) -> str:
     match e:
+        case LEApply(op, args):
+            values = ", ".join(_ser_lean_expr(a) for a in args)
+            return f"(LeanExpr.LEApply {_ser_primitive(op)} #[{values}])"
+        case LEAscribe(value, ty):
+            return f"(LeanExpr.LEAscribe {_ser_lean_expr(value)} {_ser_lean_type(ty)})"
         case LEInt(v):
             return f"(LeanExpr.LEInt {_lean_int(v)})"
         case LEBool(b):
@@ -717,12 +830,35 @@ def _ser_monadic_op(op: LeanMonadicOp) -> str:
 
 def _ser_lean_stmt(s: LeanStmt) -> str:
     match s:
+        case LSWhile(checks, cond, ranks, measure, body):
+            before_check = ", ".join(_ser_lean_stmt(st) for st in checks)
+            before_rank = ", ".join(_ser_lean_stmt(st) for st in ranks)
+            statements = ", ".join(_ser_lean_stmt(st) for st in body)
+            return (
+                f"(LeanStmt.LSWhile #[{before_check}] {_ser_lean_expr(cond)} "
+                f"#[{before_rank}] {_ser_lean_expr(measure)} #[{statements}])"
+            )
+        case LSForElem(var, items, body):
+            statements = ", ".join(_ser_lean_stmt(st) for st in body)
+            return f"(LeanStmt.LSForElem {_lean_str(var)} {_ser_lean_expr(items)} #[{statements}])"
+        case LSMatch(subject, arms):
+            branches = ", ".join(
+                f"({_ser_pattern(pattern)}, #[" + ", ".join(_ser_lean_stmt(st) for st in body) + "])"
+                for pattern, body in arms
+            )
+            return f"(LeanStmt.LSMatch {_ser_lean_expr(subject)} #[{branches}])"
         case LSBind(t, op):
             return f"(LeanStmt.LSBind {_lean_str(t)} {_ser_monadic_op(op)})"
         case LSAssign(n, v):
             return f"(LeanStmt.LSAssign {_lean_str(n)} {_ser_lean_expr(v)})"
         case LSPush(a, v):
             return f"(LeanStmt.LSPush {_lean_str(a)} {_ser_lean_expr(v)})"
+        case LSBool(t, skip, left, binds, right):
+            rhs = "#[" + ", ".join(_ser_lean_stmt(s) for s in binds) + "]"
+            return (
+                f"(LeanStmt.LSBool {_lean_str(t)} {_lean_bool(skip)} "
+                f"{_ser_lean_expr(left)} {rhs} {_ser_lean_expr(right)})"
+            )
         case LSIf(c, tb, eb):
             ts = "#[" + ", ".join(_ser_lean_stmt(x) for x in tb) + "]"
             es = "#[" + ", ".join(_ser_lean_stmt(x) for x in eb) + "]"
@@ -743,15 +879,31 @@ def _ser_lean_param(p: LeanParam) -> str:
 def _ser_lean_func(f: LeanFunc) -> str:
     ps = "#[" + ", ".join(_ser_lean_param(p) for p in f.params) + "]"
     bs = "#[" + ", ".join(_ser_lean_stmt(s) for s in f.body) + "]"
+    variants = ", ".join(
+        "(#[" + ", ".join(_ser_lean_stmt(st) for st in before) + f"], {_ser_lean_expr(v)})"
+        for before, v in f.variants
+    )
     return (
         f"(LeanFunc.mk {_lean_str(f.name)} {ps} {_ser_lean_type(f.ret_ty)} "
-        f"{_lean_bool(f.is_fallible)} {bs})"
+        f"{_lean_bool(f.is_fallible)} {bs} #[{variants}])"
+    )
+
+
+def _ser_lean_data(data: LeanDataDecl) -> str:
+    ctors: list[str] = []
+    for ctor in data.constructors:
+        fields = ", ".join(_ser_lean_param(field) for field in ctor.fields)
+        ctors.append(f"(LeanCtorDecl.mk {_lean_str(ctor.name)} #[{fields}])")
+    return (
+        f"(LeanDataDecl.mk {_lean_str(data.name)} {_lean_bool(data.is_sum)} "
+        f"{_lean_bool(data.derives_decidable_eq)} #[" + ", ".join(ctors) + "])"
     )
 
 
 def _ser_lean_module(m: LeanModule) -> str:
-    fs = "#[" + ", ".join(_ser_lean_func(f) for f in m.funcs) + "]"
-    return f"(LeanModule.mk {_lean_str(m.name)} {_lean_bool(m.imports_pycompat)} {fs})"
+    funcs = ", ".join(_ser_lean_func(f) for f in m.funcs)
+    decls = ", ".join(_ser_lean_data(d) for d in m.data)
+    return f"(LeanModule.mk {_lean_str(m.name)} {_lean_bool(m.imports_pycompat)} #[{funcs}] #[{decls}])"
 
 
 def test_bootstrap_differential_cpython_vs_lean_transpiler_core() -> None:
@@ -826,7 +978,8 @@ def nested_ops(xs: list[int], d: int) -> list[int]:
         ],
     )
 
-    modules = [pure_mod, slice_only_mod, fallible_mod, rich_ir_mod]
+    compiler_module = lower_source_to_pyir(TRANSPILER_CORE_PY.read_text(encoding="utf-8"), "Compiler")
+    modules = [pure_mod, slice_only_mod, fallible_mod, rich_ir_mod, compiler_module]
     lean_decls: list[str] = [
         "import GeneratedSpecs.TranspilerCore",
         "open GeneratedSpecs.TranspilerCore",
@@ -850,4 +1003,22 @@ def nested_ops(xs: list[int], d: int) -> list[int]:
         "SliceMod:true:true",
         "FallibleMod:true:true",
         "RichIR:true:true",
+        "Compiler:true:false",
     ]
+
+
+def test_verified_recursive_variant_compiles_and_evaluates_in_lean() -> None:
+    src = """
+from pyspec import variant
+
+def triangular(n: int) -> int:
+    variant(n)
+    if n <= 0:
+        return 0
+    return n + triangular(n - 1)
+"""
+    lean = transpile_verified_source(src, namespace="Recursive")
+    assert "termination_by Int.toNat" in lean
+    assert "partial" not in lean
+    got = _run_lean_eval_lines(lean + "#eval Recursive.triangular_spec 8\n")
+    assert got == [str(sum(range(1, 9)))]

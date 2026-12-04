@@ -34,6 +34,35 @@ from pyspec.checker import check_ast
 from pyspec.lean_printer import print_module
 from pyspec.transpiler import TranspileError, transpile_source, transpile_verified_source
 from pyspec.transpiler_core import (
+    LEApply,
+    LEAscribe,
+    LSForElem,
+    LSMatch,
+    PEApply,
+    PEAscribe,
+    PSForElem,
+    PSMatch,
+    PatAs,
+    PatBool,
+    PatCapture,
+    PatCtor,
+    PatInt,
+    PatNone,
+    PatOr,
+    PatStr,
+    PatWildcard,
+    PrimConcat,
+    PrimCtor,
+    PrimField,
+    PrimLiteralIndex,
+    PrimSome,
+    PrimStrBool,
+    PrimStrInt,
+    PrimTuple,
+    PrimTupleGet,
+    PrimUnit,
+    PurePrimitive,
+    PyPattern,
     CmpEq,
     CmpGe,
     CmpGt,
@@ -58,11 +87,13 @@ from pyspec.transpiler_core import (
     LEVar,
     LSAssign,
     LSBind,
+    LSBool,
     LSForRange,
     LSIf,
     LSPush,
     LSReturn,
     LSThrow,
+    LSWhile,
     LTExcept,
     LeanExpr,
     LeanFunc,
@@ -99,6 +130,7 @@ from pyspec.transpiler_core import (
     PSRaise,
     PSReturn,
     PSSet,
+    PSWhile,
     PTBool,
     PTInt,
     PTList,
@@ -226,6 +258,65 @@ def _apply_cmp(op: PyCmpOp, v1: Any, v2: Any) -> bool:
             return bool(v1 >= v2)
 
 
+@dataclass(frozen=True)
+class RecordVal:
+    tag: str
+    fields: tuple[Any, ...]
+
+
+def _primitive(op: PurePrimitive, values: list[Any]) -> Any:
+    match op:
+        case PrimTuple():
+            return tuple(values)
+        case PrimTupleGet(index, _):
+            return values[0][index]
+        case PrimCtor(name, order):
+            return RecordVal(name, tuple(values[i] for i in order))
+        case PrimField(_, index):
+            return values[0].fields[index]
+        case PrimConcat():
+            return values[0] + values[1]
+        case PrimStrInt() | PrimStrBool():
+            return str(values[0])
+        case PrimSome():
+            return values[0]
+        case PrimUnit():
+            return None
+        case PrimLiteralIndex(index):
+            return values[0][index]
+
+
+def _match(pat: PyPattern, v: Any) -> dict[str, Any] | None:
+    match pat:
+        case PatWildcard():
+            return {}
+        case PatCapture(name):
+            return {name: v}
+        case PatAs(pattern, name):
+            hit = _match(pattern, v)
+            return {name: v} | hit if hit is not None else None
+        case PatBool(value) | PatInt(value) | PatStr(value):
+            return {} if type(value) is type(v) and value == v else None
+        case PatNone():
+            return {} if v is None else None
+        case PatCtor(tag, patterns):
+            if not isinstance(v, RecordVal) or tag != v.tag or len(patterns) != len(v.fields):
+                return None
+            bindings: dict[str, Any] = {}
+            for child, field in zip(patterns, v.fields, strict=True):
+                hit = _match(child, field)
+                if hit is None:
+                    return None
+                bindings.update(hit)
+            return bindings
+        case PatOr(patterns):
+            for child in patterns:
+                hit = _match(child, v)
+                if hit is not None:
+                    return hit
+            return None
+
+
 def eval_py_expr(env: dict[str, Any], e: PyExpr) -> EvalRes:
     """Big-step evaluator for `PyExpr` matching CPython semantics."""
     match e:
@@ -243,6 +334,10 @@ def eval_py_expr(env: dict[str, Any], e: PyExpr) -> EvalRes:
             r1 = eval_py_expr(env, left)
             if isinstance(r1, ErrVal):
                 return r1
+            if isinstance(op, OpAnd) and not r1.val:
+                return OkVal(False)
+            if isinstance(op, OpOr) and r1.val:
+                return OkVal(True)
             r2 = eval_py_expr(env, right)
             if isinstance(r2, ErrVal):
                 return r2
@@ -308,6 +403,16 @@ def eval_py_expr(env: dict[str, Any], e: PyExpr) -> EvalRes:
                     return re_
                 out.append(re_.val)
             return OkVal(out)
+        case PEApply(op, args):
+            values: list[Any] = []
+            for arg in args:
+                r = eval_py_expr(env, arg)
+                if isinstance(r, ErrVal):
+                    return r
+                values.append(r.val)
+            return OkVal(_primitive(op, values))
+        case PEAscribe(value, _):
+            return eval_py_expr(env, value)
         case PECall(_, _):
             return ErrVal("ValueError")
 
@@ -363,6 +468,42 @@ def eval_py_stmts(env: dict[str, Any], stmts: list[PyStmt]) -> StmtOut:
                     if not isinstance(out, ContOut):
                         return out
                     cur = out.env
+            case PSForElem(var, items, body):
+                value = eval_py_expr(cur, items)
+                if isinstance(value, ErrVal):
+                    return value
+                elements = value.val
+                for element in elements:
+                    cur[var] = element
+                    out = eval_py_stmts(cur, body)
+                    if not isinstance(out, ContOut):
+                        return out
+                    cur = out.env
+            case PSMatch(subject, arms):
+                value = eval_py_expr(cur, subject)
+                if isinstance(value, ErrVal):
+                    return value
+                subject_val = value.val
+                for pattern, body in arms:
+                    hit = _match(pattern, subject_val)
+                    if hit is None:
+                        continue
+                    out = eval_py_stmts(cur | hit, body)
+                    if not isinstance(out, ContOut):
+                        return out
+                    cur = out.env
+                    break
+            case PSWhile(cond, _, body):
+                while True:
+                    check = eval_py_expr(cur, cond)
+                    if isinstance(check, ErrVal):
+                        return check
+                    if not check.val:
+                        break
+                    out = eval_py_stmts(cur, body)
+                    if not isinstance(out, ContOut):
+                        return out
+                    cur = out.env
             case PSReturn(val):
                 rv = eval_py_expr(cur, val)
                 if isinstance(rv, ErrVal):
@@ -414,6 +555,10 @@ def eval_lean_expr(env: dict[str, Any], e: LeanExpr) -> Any:
             return len(eval_lean_expr(env, arr))
         case LEArray(elems):
             return [eval_lean_expr(env, el) for el in elems]
+        case LEApply(op, args):
+            return _primitive(op, [eval_lean_expr(env, arg) for arg in args])
+        case LEAscribe(value, _):
+            return eval_lean_expr(env, value)
         case LECall(_, _):
             raise AssertionError("Unexpected LECall in closed expression test")
 
@@ -446,6 +591,15 @@ def eval_lean_stmts(env: dict[str, Any], stmts: list[LeanStmt]) -> StmtOut:
                 xs = copy.deepcopy(cur[arr])
                 xs.append(eval_lean_expr(cur, val))
                 cur[arr] = xs
+            case LSBool(target, skip_value, left, right_stmts, right):
+                if eval_lean_expr(cur, left) == skip_value:
+                    cur[target] = skip_value
+                    continue
+                out = eval_lean_stmts(cur, right_stmts)
+                if not isinstance(out, ContOut):
+                    return out
+                cur = out.env
+                cur[target] = eval_lean_expr(cur, right)
             case LSIf(cond, then_body, else_body):
                 branch = then_body if eval_lean_expr(cur, cond) else else_body
                 out = eval_lean_stmts(cur, branch)
@@ -461,6 +615,35 @@ def eval_lean_stmts(env: dict[str, Any], stmts: list[LeanStmt]) -> StmtOut:
                     if not isinstance(out, ContOut):
                         return out
                     cur = out.env
+            case LSForElem(var, items, body):
+                elements = eval_lean_expr(cur, items)
+                for element in elements:
+                    cur[var] = element
+                    out = eval_lean_stmts(cur, body)
+                    if not isinstance(out, ContOut):
+                        return out
+                    cur = out.env
+            case LSMatch(subject, arms):
+                subject_val = eval_lean_expr(cur, subject)
+                for pattern, body in arms:
+                    hit = _match(pattern, subject_val)
+                    if hit is None:
+                        continue
+                    out = eval_lean_stmts(cur | hit, body)
+                    if not isinstance(out, ContOut):
+                        return out
+                    cur = out.env
+                    break
+            case LSWhile(checks, cond, ranks, measure, body):
+                assert not checks and not ranks, "Source tests use total condition and measure"
+                while eval_lean_expr(cur, cond):
+                    rank = max(eval_lean_expr(cur, measure), 0)
+                    out = eval_lean_stmts(cur, body)
+                    if not isinstance(out, ContOut):
+                        return out
+                    cur = out.env
+                    if max(eval_lean_expr(cur, measure), 0) >= rank:
+                        return ErrVal("ValueError")
             case LSReturn(val):
                 return RetOut(eval_lean_expr(cur, val))
             case LSThrow(err):
@@ -487,6 +670,10 @@ def eval_lean_func(f: LeanFunc, args: list[Any]) -> EvalRes:
 
 def _lean_expr_has_raw_divmod(e: LeanExpr) -> bool:
     match e:
+        case LEAscribe(value, _):
+            return _lean_expr_has_raw_divmod(value)
+        case LEApply(_, args):
+            return any(_lean_expr_has_raw_divmod(arg) for arg in args)
         case LEBinOp(op, l, r):
             if isinstance(op, (OpFloorDiv, OpMod)):
                 return True
@@ -510,6 +697,20 @@ def _lean_expr_has_raw_divmod(e: LeanExpr) -> bool:
 def _lean_stmts_has_raw_divmod(stmts: list[LeanStmt]) -> bool:
     for s in stmts:
         match s:
+            case LSWhile(checks, cond, ranks, measure, body):
+                if (_lean_expr_has_raw_divmod(cond) or _lean_expr_has_raw_divmod(measure)
+                        or any(_lean_stmts_has_raw_divmod(block) for block in (checks, ranks, body))):
+                    return True
+            case LSForElem(_, items, body):
+                if _lean_expr_has_raw_divmod(items) or _lean_stmts_has_raw_divmod(body):
+                    return True
+            case LSMatch(subject, arms):
+                if _lean_expr_has_raw_divmod(subject) or any(_lean_stmts_has_raw_divmod(body) for _, body in arms):
+                    return True
+            case LSBool(_, _, left, right_stmts, right):
+                if (_lean_expr_has_raw_divmod(left) or _lean_expr_has_raw_divmod(right)
+                        or _lean_stmts_has_raw_divmod(right_stmts)):
+                    return True
             case LSAssign(_, v) | LSPush(_, v) | LSReturn(v):
                 if _lean_expr_has_raw_divmod(v):
                     return True
@@ -542,6 +743,10 @@ def _lean_stmts_has_raw_divmod(stmts: list[LeanStmt]) -> bool:
 
 def _lean_expr_has_pyslice(e: LeanExpr) -> bool:
     match e:
+        case LEAscribe(value, _):
+            return _lean_expr_has_pyslice(value)
+        case LEApply(_, args):
+            return any(_lean_expr_has_pyslice(arg) for arg in args)
         case LEPySlice(_, _, _, _, _):
             return True
         case LEBinOp(_, l, r) | LECmp(_, l, r):
@@ -557,6 +762,20 @@ def _lean_expr_has_pyslice(e: LeanExpr) -> bool:
 def _lean_stmts_has_pycompat(stmts: list[LeanStmt]) -> bool:
     for s in stmts:
         match s:
+            case LSWhile(checks, cond, ranks, measure, body):
+                if (_lean_expr_has_pyslice(cond) or _lean_expr_has_pyslice(measure)
+                        or any(_lean_stmts_has_pycompat(block) for block in (checks, ranks, body))):
+                    return True
+            case LSForElem(_, items, body):
+                if _lean_expr_has_pyslice(items) or _lean_stmts_has_pycompat(body):
+                    return True
+            case LSMatch(subject, arms):
+                if _lean_expr_has_pyslice(subject) or any(_lean_stmts_has_pycompat(body) for _, body in arms):
+                    return True
+            case LSBool(_, _, left, right_stmts, right):
+                if (_lean_expr_has_pyslice(left) or _lean_expr_has_pyslice(right)
+                        or _lean_stmts_has_pycompat(right_stmts)):
+                    return True
             case LSBind(_, _) | LSThrow(_):
                 return True
             case LSAssign(_, v) | LSPush(_, v) | LSReturn(v):
@@ -743,6 +962,9 @@ def _render_py_expr_src(e: PyExpr) -> str:
         case PECall(fn, args):
             return f"{fn}(" + ", ".join(_render_py_expr_src(a) for a in args) + ")"
 
+        case PEApply() | PEAscribe():
+            raise AssertionError("The Slice 1 source generator only produces its original IR")
+
 
 def _render_py_stmts_src(stmts: list[PyStmt], indent: int = 4) -> list[str]:
     pad = " " * indent
@@ -779,57 +1001,6 @@ def _render_pyfunc_src(f: PyFunc) -> str:
     # Skip initial PSLet("acc", PEInt(0)) already emitted with type annotation
     lines.extend(_render_py_stmts_src(f.body[1:], indent=4))
     return "\n".join(lines) + "\n"
-
-
-def _contains_bool_op(e: PyExpr) -> bool:
-    """Exclude short-circuiting `and`/`or` with fallible RHS from CPython-vs-eager comparison."""
-    match e:
-        case PEBinOp(op, l, r):
-            if isinstance(op, (OpAnd, OpOr)):
-                return True
-            return _contains_bool_op(l) or _contains_bool_op(r)
-        case PEUnOp(_, o) | PELen(o):
-            return _contains_bool_op(o)
-        case PECmp(_, l, r) | PEGet(l, r):
-            return _contains_bool_op(l) or _contains_bool_op(r)
-        case PESlice(a, hl, lo, hh, hi):
-            return (
-                _contains_bool_op(a)
-                or (hl and _contains_bool_op(lo))
-                or (hh and _contains_bool_op(hi))
-            )
-        case PEList(elems) | PECall(_, elems):
-            return any(_contains_bool_op(el) for el in elems)
-        case _:
-            return False
-
-
-def _stmts_contain_bool_op(stmts: list[PyStmt]) -> bool:
-    for s in stmts:
-        match s:
-            case PSLet(_, v) | PSAppend(_, v) | PSReturn(v):
-                if _contains_bool_op(v):
-                    return True
-            case PSSet(_, i, v):
-                if _contains_bool_op(i) or _contains_bool_op(v):
-                    return True
-            case PSIf(c, tb, eb):
-                if (
-                    _contains_bool_op(c)
-                    or _stmts_contain_bool_op(tb)
-                    or _stmts_contain_bool_op(eb)
-                ):
-                    return True
-            case PSForRange(_, lo, hi, body):
-                if (
-                    _contains_bool_op(lo)
-                    or _contains_bool_op(hi)
-                    or _stmts_contain_bool_op(body)
-                ):
-                    return True
-            case PSRaise(_):
-                pass
-    return False
 
 
 def _exec_cpython_func(src: str, args: list[Any]) -> EvalRes:
@@ -912,8 +1083,6 @@ def test_pbt_cpython_vs_ast_lower_and_transpiler_core() -> None:
     def _run(data: tuple[PyFunc, list[Any]]) -> None:
         nonlocal checked
         fn, args = data
-        if _stmts_contain_bool_op(fn.body):
-            return
         src = _render_pyfunc_src(fn)
         errs, effects = check_ast(src)
         assert not errs, f"Generated Python failed Stage 2 checker: {errs}\n{src}"
@@ -937,6 +1106,133 @@ def test_pbt_cpython_vs_ast_lower_and_transpiler_core() -> None:
 
     _run()
     assert checked >= 60
+
+
+@settings(max_examples=40, derandomize=True, database=None)
+@given(
+    use_and=st.booleans(),
+    flag=st.booleans(),
+    xs=st.lists(st.integers(-10, 10), max_size=3),
+    divisor=st.integers(-1, 1),
+)
+def test_fallible_boolean_rhs_is_short_circuited(
+    use_and: bool, flag: bool, xs: list[int], divisor: int
+) -> None:
+    operator = "and" if use_and else "or"
+    src = f"""
+def fuzz_fn(flag: bool, xs: list[int], divisor: int) -> bool:
+    return flag {operator} xs[0] // divisor == 0
+"""
+    args = [flag, xs, divisor]
+    py_func = lower_source_to_pyir(src).funcs[0]
+    expected = _exec_cpython_func(src, args)
+    assert eval_py_func(py_func, args) == expected
+    assert eval_lean_func(transpile_func(py_func), args) == expected
+
+
+@settings(max_examples=40, derandomize=True, database=None)
+@given(
+    low=st.integers(-10, 10),
+    high=st.integers(-10, 10),
+    xs=st.lists(st.integers(-10, 10), max_size=5),
+)
+def test_step0_tuple_and_element_iteration(low: int, high: int, xs: list[int]) -> None:
+    src = """
+def fuzz_fn(low: int, high: int, xs: list[int]) -> str:
+    end: int = low
+    low, high, end = high, low, end
+    rest: list[int] = [high] + xs
+    rest.extend([low])
+    for end in rest:
+        low = low + end
+    return str(low) + ":" + str(end)
+"""
+    args = [low, high, xs]
+    py_func = lower_source_to_pyir(src).funcs[-1]
+    expected = _exec_cpython_func(src, args)
+    assert eval_py_func(py_func, args) == expected
+    assert eval_lean_func(transpile_func(py_func), args) == expected
+
+
+@settings(max_examples=30, derandomize=True, database=None)
+@given(
+    xs=st.lists(st.integers(-10, 10), max_size=3),
+    index=st.integers(-4, 4),
+    divisor=st.integers(-1, 1),
+)
+def test_step0_constructor_keyword_order(xs: list[int], index: int, divisor: int) -> None:
+    src = """
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Pair:
+    left: int
+    right: int
+
+def fuzz_fn(xs: list[int], index: int, divisor: int) -> int:
+    pair: Pair = Pair(right=xs[index], left=1 // divisor)
+    return pair.left * 10 + pair.right
+"""
+    args = [xs, index, divisor]
+    py_func = lower_source_to_pyir(src).funcs[-1]
+    expected = _exec_cpython_func(src, args)
+    assert eval_py_func(py_func, args) == expected
+    assert eval_lean_func(transpile_func(py_func), args) == expected
+
+
+@settings(max_examples=30, derandomize=True, database=None)
+@given(value=st.integers(-10, 10), index=st.integers(-3, 3))
+def test_step0_indexed_match_binding_and_errors(value: int, index: int) -> None:
+    src = """
+from dataclasses import dataclass
+from typing import TypeAlias
+
+@dataclass(frozen=True)
+class Some:
+    value: int
+
+@dataclass(frozen=True)
+class Empty:
+    pass
+
+Tagged: TypeAlias = Some | Empty
+
+def fuzz_fn(value: int, index: int) -> int:
+    xs: list[Tagged] = [Some(value), Empty()]
+    found: int = 0
+    match xs[index]:
+        case Some(found):
+            pass
+        case Empty():
+            found = -1
+    return found
+"""
+    args = [value, index]
+    py_func = lower_source_to_pyir(src).funcs[-1]
+    expected = _exec_cpython_func(src, args)
+    assert eval_py_func(py_func, args) == expected
+    assert eval_lean_func(transpile_func(py_func), args) == expected
+
+
+@settings(max_examples=30, derandomize=True, database=None)
+@given(n=st.integers(-4, 8), xs=st.lists(st.integers(-10, 10), max_size=3))
+def test_step0_measured_while_retests_the_condition(n: int, xs: list[int]) -> None:
+    src = """
+from pyspec import variant
+
+def fuzz_fn(n: int, xs: list[int]) -> int:
+    result: int = 0
+    while n > 0:
+        variant(n)
+        result = result + xs[-1] + n
+        n = n - 1
+    return result
+"""
+    args = [n, xs]
+    py_func = lower_source_to_pyir(src).funcs[-1]
+    expected = _exec_cpython_func(src, args)
+    assert eval_py_func(py_func, args) == expected
+    assert eval_lean_func(transpile_func(py_func), args) == expected
 
 
 def test_regression_pss_set_rhs_evaluated_before_index() -> None:
@@ -1028,7 +1324,8 @@ def _expected_lean_repr(res: EvalRes, *, fallible: bool) -> str:
         }
         return mapping[res.err]
     if fallible:
-        return f"Except.ok {res.val}"
+        val = f"({res.val})" if isinstance(res.val, int) and res.val < 0 else str(res.val)
+        return f"Except.ok {val}"
     return str(res.val)
 
 
@@ -1096,6 +1393,79 @@ def loop_capture(x: int) -> int:
 """,
             [[1], [-5], [10]],
         ),
+        (
+            "data_and_loops",
+            """
+from dataclasses import dataclass
+from typing import TypeAlias
+
+@dataclass(frozen=True)
+class WithValue:
+    end: int
+
+@dataclass(frozen=True)
+class Empty:
+    pass
+
+Tagged: TypeAlias = WithValue | Empty
+
+def data_and_loops(value: int, index: int, rest: list[int]) -> int:
+    left, right = value, 0
+    left, right = right, left
+    cases: list[Tagged] = [WithValue(end=right), Empty()]
+    match cases[index]:
+        case WithValue(end=left):
+            pass
+        case Empty():
+            left = -1
+    items: list[int] = [left] + rest
+    items.extend([right])
+    for end in items:
+        left = left + end
+    return left
+""",
+            [[2, 0, [3, 5]], [2, -1, []], [2, 4, []], [2, -4, []]],
+        ),
+        (
+            "pure_indexed_match",
+            """
+from dataclasses import dataclass
+from typing import TypeAlias
+
+@dataclass(frozen=True)
+class Item:
+    value: int
+
+@dataclass(frozen=True)
+class Empty:
+    pass
+
+Choice: TypeAlias = Item | Empty
+
+def pure_indexed_match(x: int) -> int:
+    match [Empty(), Item(x)][-1]:
+        case Item(n):
+            return n
+        case Empty():
+            return 0
+""",
+            [[12], [-9]],
+        ),
+        (
+            "while_sum",
+            """
+from pyspec import variant
+
+def while_sum(n: int, xs: list[int]) -> int:
+    result: int = 0
+    while n > 0:
+        variant(n)
+        result = result + xs[-1] + n
+        n = n - 1
+    return result
+""",
+            [[4, [2]], [5, []], [-2, []]],
+        ),
     ]
 
     # Deterministically collect 10 diverse valid multi-statement Hypothesis programs
@@ -1109,11 +1479,9 @@ def loop_capture(x: int) -> int:
     )
     @given(data=pyfunc_and_inputs_strategy())
     def _gather(data: tuple[PyFunc, list[Any]]) -> None:
-        if len(cases) >= 12:
+        if len(cases) >= 15:
             return
         fn, args = data
-        if _stmts_contain_bool_op(fn.body):
-            return
         src = _render_pyfunc_src(fn)
         if src in collected_src:
             return
@@ -1130,6 +1498,7 @@ def loop_capture(x: int) -> int:
 
     # 2. Emit every function via the wired verified backend and build a single Lean 4 runner script
     lean_blocks: list[str] = [
+        "import Std.WP",
         "import SpecCore",
         "import PyCompat",
         "open SpecCore PyCompat",
@@ -1141,6 +1510,8 @@ def loop_capture(x: int) -> int:
 
     for fname, src, arg_sets in cases:
         emitted = transpile_verified_source(src, namespace=f"Mod_{fname}", run_stage1=False)
+        if fname == "pure_indexed_match":
+            assert "import PyCompat" not in emitted
         # Strip top-level imports (hoisted once at top of scratch file)
         body_lines = [
             ln

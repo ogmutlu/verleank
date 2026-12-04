@@ -33,7 +33,7 @@ from pyspec.checker import (
     check_file,
     check_source,
 )
-from pyspec.lean_printer import print_module
+from pyspec.lean_printer import LEAN_RESERVED_KEYWORDS, _nested_array_termination, print_module
 from pyspec.transpiler_core import transpile_module as _transpile_pyir_module
 
 TranspileBackend = Literal["legacy", "verified", "auto"]
@@ -53,74 +53,6 @@ PY_ERROR_MAP: dict[str, str] = {
     "ValueError": "PyError.valueError",
     "KeyError": "PyError.keyError",
 }
-
-LEAN_RESERVED_KEYWORDS: frozenset[str] = frozenset(
-    {
-        "abbrev",
-        "axiom",
-        "break",
-        "by",
-        "class",
-        "coinductive",
-        "continue",
-        "decreasing_by",
-        "def",
-        "deriving",
-        "do",
-        "else",
-        "end",
-        "example",
-        "exists",
-        "export",
-        "extends",
-        "for",
-        "forall",
-        "from",
-        "fun",
-        "have",
-        "if",
-        "import",
-        "in",
-        "inductive",
-        "infix",
-        "infixl",
-        "infixr",
-        "instance",
-        "lemma",
-        "let",
-        "macro",
-        "match",
-        "mut",
-        "mutual",
-        "namespace",
-        "noncomputable",
-        "notation",
-        "opaque",
-        "open",
-        "partial",
-        "postfix",
-        "prefix",
-        "private",
-        "protected",
-        "rec",
-        "return",
-        "section",
-        "set_option",
-        "show",
-        "structure",
-        "syntax",
-        "termination_by",
-        "then",
-        "theorem",
-        "universe",
-        "unsafe",
-        "variable",
-        "where",
-        "while",
-        "with",
-    }
-)
-
 
 def _lean_ident(name: str) -> str:
     """Escape Python identifiers that collide with Lean 4 reserved keywords."""
@@ -763,6 +695,11 @@ class _LeanEmitter:
             lines.append(
                 "decreasing_by all_goals (try simp only [decide_eq_true_eq, Array.size_push] at *; omega)"
             )
+        elif self.options.namespace == "GeneratedSpecs.TranspilerCore" and fn.name in {
+            "stmt_is_fallible", "stmt_uses_pycompat", "lower_stmt",
+        }:
+            # Bootstrap the compiler's nested traversal while the verified printer is being ported.
+            lines.extend(_nested_array_termination("s"))
         return "\n".join(lines)
 
     def _has_bounded_while(self, stmts: list[ast.stmt]) -> bool:
@@ -1683,9 +1620,11 @@ class _LeanEmitter:
         raise TranspileError(f"Unsupported comparison operator: {type(op).__name__}")
 
 
-def _emit_via_verified_core(tree: ast.Module, *, namespace: str | None) -> str:
+def _emit_via_verified_core(
+    tree: ast.Module, *, namespace: str | None, effects: dict[str, FunctionEffects]
+) -> str:
     """Lower `tree` via the Lean-verified 3-layer pipeline (`ast_lower -> transpiler_core -> lean_printer`)."""
-    py_mod = lower_module_strict(tree, module_name=namespace or "")
+    py_mod = lower_module_strict(tree, module_name=namespace or "", effects=effects)
     lean_mod = _transpile_pyir_module(py_mod)
     return print_module(lean_mod)
 
@@ -1746,12 +1685,12 @@ def transpile_source(
         if not emit_spec_suffix:
             raise TranspileError("Verified core backend currently requires `emit_spec_suffix=True`.")
         try:
-            return _emit_via_verified_core(tree, namespace=namespace)
+            return _emit_via_verified_core(tree, namespace=namespace, effects=check.effects)
         except LowerError as exc:
             raise TranspileError(f"Verified core backend rejected source: {exc}") from exc
     if backend == "auto" and emit_spec_suffix:
         try:
-            return _emit_via_verified_core(tree, namespace=namespace)
+            return _emit_via_verified_core(tree, namespace=namespace, effects=check.effects)
         except LowerError:
             pass
     emitter = _LeanEmitter(
@@ -1782,12 +1721,12 @@ def transpile_file(
         if not emit_spec_suffix:
             raise TranspileError("Verified core backend currently requires `emit_spec_suffix=True`.")
         try:
-            return _emit_via_verified_core(tree, namespace=namespace)
+            return _emit_via_verified_core(tree, namespace=namespace, effects=check.effects)
         except LowerError as exc:
             raise TranspileError(f"Verified core backend rejected {path}: {exc}") from exc
     if backend == "auto" and emit_spec_suffix:
         try:
-            return _emit_via_verified_core(tree, namespace=namespace)
+            return _emit_via_verified_core(tree, namespace=namespace, effects=check.effects)
         except LowerError:
             pass
     emitter = _LeanEmitter(

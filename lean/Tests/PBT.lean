@@ -47,7 +47,7 @@ private def mkPureLoopFunc : PyFunc :=
         #[.PSIf (.PECmp .CmpLt (.PEVar "i") (.PEVar "x"))
             #[.PSLet "acc" (.PEBinOp .OpAdd (.PEVar "acc") (.PEBinOp .OpMul (.PEVar "i") (.PEVar "y")))]
             #[.PSAppend "arr" (.PEBinOp .OpSub (.PEVar "i") (.PEVar "x"))]],
-      .PSReturn (.PEBinOp .OpAdd (.PEVar "acc") (.PELen (.PEVar "arr")))]⟩
+      .PSReturn (.PEBinOp .OpAdd (.PEVar "acc") (.PELen (.PEVar "arr")))], #[]⟩
 
 private def mkFallibleFunc : PyFunc :=
   ⟨"fallible_fn",
@@ -57,14 +57,14 @@ private def mkFallibleFunc : PyFunc :=
       .PSLet "r" (.PEBinOp .OpMod (.PEVar "x") (.PEVar "d")),
       .PSSet "xs" (.PEVar "i") (.PEBinOp .OpAdd (.PEVar "q") (.PEVar "r")),
       .PSLet "tail" (.PESlice (.PEVar "xs") true (.PEInt 0) false (.PEInt 0)),
-      .PSReturn (.PEBinOp .OpAdd (.PEGet (.PEVar "tail") (.PEInt (-1))) (.PELen (.PEVar "tail")))]⟩
+      .PSReturn (.PEBinOp .OpAdd (.PEGet (.PEVar "tail") (.PEInt (-1))) (.PELen (.PEVar "tail")))], #[]⟩
 
 private def mkRhsFirstSetFunc : PyFunc :=
   ⟨"rhs_first_set",
     #[⟨"d", .PTInt⟩, ⟨"i", .PTInt⟩, ⟨"xs", .PTList .PTInt⟩],
     .PTInt,
     #[.PSSet "xs" (.PEBinOp .OpFloorDiv (.PEInt 1) (.PEVar "d")) (.PEGet (.PEVar "xs") (.PEVar "i")),
-      .PSReturn (.PELen (.PEVar "xs"))]⟩
+      .PSReturn (.PELen (.PEVar "xs"))], #[]⟩
 
 private def mkLoopCaptureFunc : PyFunc :=
   ⟨"loop_capture",
@@ -74,7 +74,7 @@ private def mkLoopCaptureFunc : PyFunc :=
       .PSForRange "i" (.PEVar "x") (.PEBinOp .OpAdd (.PEVar "x") (.PEInt 4))
         #[.PSLet "total" (.PEBinOp .OpAdd (.PEVar "total") (.PEVar "i")),
           .PSLet "x" (.PEBinOp .OpAdd (.PEVar "x") (.PEVar "step"))],
-      .PSReturn (.PEVar "total")]⟩
+      .PSReturn (.PEVar "total")], #[]⟩
 
 def main : IO Unit := do
   runSuite [
@@ -202,12 +202,62 @@ def main : IO Unit := do
         let args : List Val := [.vInt x, .vInt step]
         let lf := transpile_func_spec mkLoopCaptureFunc
         exceptValEq (evalLeanFunc emptyFnEnv lf args) (evalPyFunc emptyFnEnv mkLoopCaptureFunc args) = true),
+    checkPropIO "TranspilerCore: a fallible Boolean operand is evaluated only if needed"
+      (∀ (flag : Bool) (d : Int) (xs : Array Int),
+        let pf : PyFunc := ⟨"guard", #[⟨"flag", .PTBool⟩, ⟨"d", .PTInt⟩, ⟨"xs", .PTList .PTInt⟩],
+          .PTBool, #[.PSReturn (.PEBinOp .OpOr (.PEVar "flag")
+            (.PECmp .CmpEq (.PEBinOp .OpFloorDiv (.PEGet (.PEVar "xs") (.PEInt 0)) (.PEVar "d"))
+              (.PEInt 0)))], #[]⟩
+        let args : List Val := [.vBool flag, .vInt d, toValArray xs]
+        exceptValEq (evalLeanFunc emptyFnEnv (transpile_func_spec pf) args)
+          (evalPyFunc emptyFnEnv pf args) = true),
+    expectFailsIO "TranspilerCore: eager Boolean lowering changes a skipped error into an exception"
+      (∀ (n : Int),
+        let pf : PyFunc := ⟨"guard", #[⟨"n", .PTInt⟩], .PTBool, #[.PSReturn
+          (.PEBinOp .OpOr (.PEBool true)
+            (.PECmp .CmpEq (.PEBinOp .OpFloorDiv (.PEVar "n") (.PEInt 0)) (.PEInt 0)))], #[]⟩
+        let eager : LeanFunc := ⟨"guard", #[⟨"n", .LTInt⟩], .LTExcept .LTBool, true, #[
+          .LSBind "_t0" (.MOPyDiv (.LEVar "n") (.LEInt 0)), .LSReturn (.LEBool true)], #[]⟩
+        exceptValEq (evalLeanFunc emptyFnEnv eager [.vInt n]) (evalPyFunc emptyFnEnv pf [.vInt n])
+          = true),
+    checkPropIO "TranspilerCore: case bindings and element iteration preserve order"
+      (∀ (seed : Int) (xs : Array Int),
+        let pf : PyFunc := ⟨"sum", #[⟨"seed", .PTInt⟩, ⟨"xs", .PTList .PTInt⟩], .PTInt, #[
+          .PSForElem "x" (.PEVar "xs") #[
+            .PSMatch (.PEApply (.PrimCtor "Value" #[0]) #[.PEVar "x"])
+              #[(.PatCtor "Value" #[.PatCapture "value"],
+                 #[.PSLet "seed" (.PEBinOp .OpAdd (.PEVar "seed") (.PEVar "value"))])]],
+          .PSReturn (.PEVar "seed")], #[]⟩
+        let args : List Val := [.vInt seed, toValArray xs]
+        exceptValEq (evalLeanFunc emptyFnEnv (transpile_func_spec pf) args)
+          (evalPyFunc emptyFnEnv pf args) = true),
+    expectFailsIO "TranspilerCore: reversed constructor fields change projection results"
+      (∀ (x y : Int),
+        let pf : PyFunc := ⟨"first", #[⟨"x", .PTInt⟩, ⟨"y", .PTInt⟩], .PTInt, #[
+          .PSReturn (.PEApply (.PrimField "first" 0) #[
+            .PEApply (.PrimCtor "Pair.mk" #[0, 1]) #[.PEVar "x", .PEVar "y"]])], #[]⟩
+        let bad : LeanFunc := ⟨"first", #[⟨"x", .LTInt⟩, ⟨"y", .LTInt⟩], .LTInt, false, #[
+          .LSReturn (.LEApply (.PrimField "first" 0) #[
+            .LEApply (.PrimCtor "Pair.mk" #[1, 0]) #[.LEVar "x", .LEVar "y"]])], #[]⟩
+        let args : List Val := [.vInt x, .vInt y]
+        exceptValEq (evalLeanFunc emptyFnEnv bad args) (evalPyFunc emptyFnEnv pf args) = true),
+    checkPropIO "TranspilerCore: measured while re-evaluates its condition after mutation"
+      (∀ (n : Int) (xs : Array Int),
+        let pf : PyFunc := ⟨"loop", #[⟨"n", .PTInt⟩, ⟨"xs", .PTList .PTInt⟩], .PTInt, #[
+          .PSLet "acc" (.PEInt 0),
+          .PSWhile (.PECmp .CmpGt (.PEVar "n") (.PEInt 0)) (.PEVar "n") #[
+            .PSLet "acc" (.PEBinOp .OpAdd (.PEVar "acc") (.PEGet (.PEVar "xs") (.PEInt 0))),
+            .PSLet "n" (.PEBinOp .OpSub (.PEVar "n") (.PEInt 1))],
+          .PSReturn (.PEVar "acc")], #[]⟩
+        let args : List Val := [.vInt (n % 8), toValArray xs]
+        exceptValEq (evalLeanFunc emptyFnEnv (transpile_func_spec pf) args)
+          (evalPyFunc emptyFnEnv pf args) = true),
     expectFailsIO "TranspilerCore: broken OpAdd->OpSub mutant rejected by big-step semantics"
       (∀ (x y : Int),
         let pf : PyFunc := ⟨"add", #[⟨"x", .PTInt⟩, ⟨"y", .PTInt⟩], .PTInt,
-          #[.PSReturn (.PEBinOp .OpAdd (.PEVar "x") (.PEVar "y"))]⟩
+          #[.PSReturn (.PEBinOp .OpAdd (.PEVar "x") (.PEVar "y"))], #[]⟩
         let badLf : LeanFunc := ⟨"add", #[⟨"x", .LTInt⟩, ⟨"y", .LTInt⟩], .LTInt, false,
-          #[.LSReturn (.LEBinOp .OpSub (.LEVar "x") (.LEVar "y"))]⟩
+          #[.LSReturn (.LEBinOp .OpSub (.LEVar "x") (.LEVar "y"))], #[]⟩
         let args : List Val := [.vInt x, .vInt y]
         exceptValEq (evalLeanFunc emptyFnEnv badLf args) (evalPyFunc emptyFnEnv pf args) = true)
   ]
