@@ -85,6 +85,7 @@ PURE_PREDICATE_CALLS: frozenset[str] = frozenset(
         "min",
         "max",
         "abs",
+        "str",
         "range",
         "invariant",
         "variant",
@@ -226,6 +227,49 @@ def _find_lean_target(fn: ast.FunctionDef) -> str | None:
     return None
 
 
+def _is_type_alias_ann(ann: ast.expr) -> bool:
+    if isinstance(ann, ast.Name) and ann.id == "TypeAlias":
+        return True
+    if isinstance(ann, ast.Attribute) and ann.attr == "TypeAlias":
+        return True
+    return False
+
+
+def _extract_union_variants(expr: ast.expr) -> list[str] | None:
+    if isinstance(expr, ast.Name):
+        return [expr.id]
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+        left = _extract_union_variants(expr.left)
+        right = _extract_union_variants(expr.right)
+        if left is not None and right is not None:
+            return left + right
+    if (
+        isinstance(expr, ast.Subscript)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == "Union"
+        and isinstance(expr.slice, ast.Tuple)
+    ):
+        out: list[str] = []
+        for elt in expr.slice.elts:
+            sub = _extract_union_variants(elt)
+            if sub is None:
+                return None
+            out.extend(sub)
+        return out
+    return None
+
+
+def _tuple_return_heads(ann: ast.expr | None) -> list[str]:
+    if (
+        isinstance(ann, ast.Subscript)
+        and isinstance(ann.value, ast.Name)
+        and ann.value.id == "tuple"
+        and isinstance(ann.slice, ast.Tuple)
+    ):
+        return [_type_head(e) or "unknown" for e in ann.slice.elts]
+    return []
+
+
 class _Stage2Analyzer:
     """Conservative AST checker for a single Python specification module."""
 
@@ -233,8 +277,13 @@ class _Stage2Analyzer:
         self.tree = tree
         self.errors: list[CheckError] = []
         self.dataclasses: set[str] = set()
+        self.dataclass_fields: dict[str, dict[str, str]] = {}
+        self.dataclass_field_order: dict[str, list[str]] = {}
+        self.sum_types: dict[str, list[str]] = {}
+        self.variant_to_sum: dict[str, str] = {}
         self.func_defs: dict[str, ast.FunctionDef] = {}
         self.func_returns: dict[str, str] = {}
+        self.func_return_tuples: dict[str, list[str]] = {}
         self.const_types: dict[str, str] = {}
 
     def _err(self, code: str, msg: str, node: ast.AST) -> None:
@@ -256,6 +305,11 @@ class _Stage2Analyzer:
         return self.errors, effects
 
     def _collect_top_level(self) -> None:
+        # Pass 1: register all frozen dataclass names, sum-type aliases, and function signatures
+        # so forward/recursive references between ADT variants and sum types validate cleanly.
+        class_nodes: list[ast.ClassDef] = []
+        alias_nodes: list[tuple[str, ast.expr, ast.AST]] = []
+
         for stmt in self.tree.body:
             if isinstance(stmt, ast.ClassDef):
                 if not any(_is_frozen_dataclass_decorator(d) for d in stmt.decorator_list):
@@ -265,29 +319,84 @@ class _Stage2Analyzer:
                         stmt,
                     )
                 self.dataclasses.add(stmt.name)
-                for item in stmt.body:
-                    if isinstance(item, ast.AnnAssign):
-                        self._check_type_annotation(item.annotation)
-                    elif (
-                        isinstance(item, ast.Expr)
-                        and isinstance(item.value, ast.Constant)
-                        and isinstance(item.value.value, str)
-                    ):
-                        continue
-                    elif isinstance(item, ast.Pass):
-                        continue
-                    else:
-                        self._err(
-                            "E_SOUNDNESS",
-                            f"Frozen dataclass '{stmt.name}' may only contain typed field declarations.",
-                            item,
-                        )
+                class_nodes.append(stmt)
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and _is_type_alias_ann(stmt.annotation)
+                and stmt.value is not None
+            ):
+                alias_nodes.append((stmt.target.id, stmt.value, stmt))
             elif isinstance(stmt, ast.FunctionDef):
                 self.func_defs[stmt.name] = stmt
                 ret_head = _type_head(stmt.returns)
                 self.func_returns[stmt.name] = ret_head or "unknown"
+                self.func_return_tuples[stmt.name] = _tuple_return_heads(stmt.returns)
             elif isinstance(stmt, ast.AsyncFunctionDef):
                 self._err("E_CONTROL_FLOW", "Async functions are not supported in pyspec.", stmt)
+
+        # Register sum-type aliases before checking dataclass field annotations
+        for alias_name, rhs_expr, node in alias_nodes:
+            variants = _extract_union_variants(rhs_expr)
+            if variants is None or len(variants) == 0:
+                self._err(
+                    "E_TYPE",
+                    f"TypeAlias '{alias_name}' must be a union of @dataclass(frozen=True) variants.",
+                    node,
+                )
+                continue
+            bad = [v for v in variants if v not in self.dataclasses]
+            if bad:
+                self._err(
+                    "E_TYPE",
+                    f"TypeAlias '{alias_name}' references non-dataclass variant(s): {', '.join(bad)}.",
+                    node,
+                )
+                continue
+            if len(set(variants)) != len(variants):
+                self._err(
+                    "E_TYPE",
+                    f"TypeAlias '{alias_name}' contains duplicate variants.",
+                    node,
+                )
+                continue
+            for v in variants:
+                if v in self.variant_to_sum:
+                    self._err(
+                        "E_TYPE",
+                        f"Variant '{v}' already belongs to sum type '{self.variant_to_sum[v]}'.",
+                        node,
+                    )
+                else:
+                    self.variant_to_sum[v] = alias_name
+            self.sum_types[alias_name] = variants
+
+        # Pass 2: validate dataclass fields and record their types/order
+        for cls in class_nodes:
+            field_types: dict[str, str] = {}
+            field_order: list[str] = []
+            for item in cls.body:
+                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                    self._check_type_annotation(item.annotation)
+                    fname = item.target.id
+                    field_types[fname] = _type_head(item.annotation) or "unknown"
+                    field_order.append(fname)
+                elif (
+                    isinstance(item, ast.Expr)
+                    and isinstance(item.value, ast.Constant)
+                    and isinstance(item.value.value, str)
+                ):
+                    continue
+                elif isinstance(item, ast.Pass):
+                    continue
+                else:
+                    self._err(
+                        "E_SOUNDNESS",
+                        f"Frozen dataclass '{cls.name}' may only contain typed field declarations.",
+                        item,
+                    )
+            self.dataclass_fields[cls.name] = field_types
+            self.dataclass_field_order[cls.name] = field_order
 
     def _check_imports_and_globals(self) -> None:
         seen_globals: set[str] = set()
@@ -303,6 +412,12 @@ class _Stage2Analyzer:
             elif isinstance(stmt, ast.Import):
                 continue
             elif isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and _is_type_alias_ann(stmt.annotation)
+            ):
                 continue
             elif (
                 isinstance(stmt, ast.Expr)
@@ -376,7 +491,11 @@ class _Stage2Analyzer:
         if isinstance(ann, ast.Name):
             if ann.id in BANNED_TYPES:
                 self._err("E_TYPE", f"Type '{ann.id}' is banned in pyspec.", ann)
-            elif ann.id in ALLOWED_BASE_TYPES or ann.id in self.dataclasses:
+            elif (
+                ann.id in ALLOWED_BASE_TYPES
+                or ann.id in self.dataclasses
+                or ann.id in self.sum_types
+            ):
                 return
             elif ann.id in ALLOWED_GENERIC_BASES:
                 self._err(
@@ -715,11 +834,19 @@ class _Stage2Analyzer:
                 return
             if isinstance(target, ast.Tuple):
                 self._check_expr_with_ownership(stmt.value, var_types, mut_alive, in_contract=False)
-                for elt in target.elts:
+                elem_types: list[str] = []
+                if isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name):
+                    elem_types = self.func_return_tuples.get(stmt.value.func.id, [])
+                elif isinstance(stmt.value, ast.Tuple):
+                    elem_types = [self._infer_expr_type(e, var_types) for e in stmt.value.elts]
+                for idx, elt in enumerate(target.elts):
                     if not isinstance(elt, ast.Name):
                         self._err("E_SOUNDNESS", "Tuple unpacking target must be plain variable names.", elt)
                     else:
-                        var_types.setdefault(elt.id, "unknown")
+                        inferred_t = elem_types[idx] if idx < len(elem_types) else "unknown"
+                        var_types[elt.id] = inferred_t
+                        if inferred_t in MUTABLE_CONTAINER_BASES:
+                            mut_alive[elt.id] = True
                 return
             self._err("E_SOUNDNESS", f"Unsupported assignment target '{type(target).__name__}'.", target)
             return
@@ -785,6 +912,22 @@ class _Stage2Analyzer:
                         stmt,
                     )
             return
+        if isinstance(stmt, ast.Match):
+            self._check_expr_with_ownership(stmt.subject, var_types, mut_alive, in_contract=False)
+            subj_t = self._infer_expr_type(stmt.subject, var_types)
+            arm_muts: list[dict[str, bool]] = []
+            for case in stmt.cases:
+                case_types = dict(var_types)
+                case_mut = dict(mut_alive)
+                self._check_match_pattern(case.pattern, subj_t, case_types, case_mut)
+                if case.guard is not None:
+                    self._check_condition(case.guard, case_types, case_mut)
+                self._check_block(case.body, case_types, case_mut, ret_type, in_loop=in_loop)
+                arm_muts.append(case_mut)
+            if arm_muts:
+                for k in list(mut_alive.keys()):
+                    mut_alive[k] = all(m.get(k, False) for m in arm_muts)
+            return
         if isinstance(stmt, (ast.Break, ast.Continue)):
             if not in_loop:
                 self._err("E_CONTROL_FLOW", "break/continue outside of a loop.", stmt)
@@ -793,6 +936,62 @@ class _Stage2Analyzer:
             "E_CONTROL_FLOW",
             f"Unsupported statement '{type(stmt).__name__}' in pyspec.",
             stmt,
+        )
+
+    def _check_match_pattern(
+        self,
+        pat: ast.pattern,
+        expected_type: str,
+        var_types: dict[str, str],
+        mut_alive: dict[str, bool],
+    ) -> None:
+        if isinstance(pat, ast.MatchAs):
+            if pat.pattern is not None:
+                self._check_match_pattern(pat.pattern, expected_type, var_types, mut_alive)
+            if pat.name is not None:
+                var_types[pat.name] = expected_type
+                if expected_type in MUTABLE_CONTAINER_BASES:
+                    mut_alive[pat.name] = True
+            return
+        if isinstance(pat, ast.MatchValue):
+            self._check_expr_soundness(pat.value, var_types, in_contract=False)
+            return
+        if isinstance(pat, ast.MatchSingleton):
+            return
+        if isinstance(pat, ast.MatchOr):
+            for sub in pat.patterns:
+                self._check_match_pattern(sub, expected_type, var_types, mut_alive)
+            return
+        if isinstance(pat, ast.MatchClass):
+            if not isinstance(pat.cls, ast.Name) or pat.cls.id not in self.dataclasses:
+                self._err(
+                    "E_TYPE",
+                    "Match class pattern must target a @dataclass(frozen=True) declared in the module.",
+                    pat,
+                )
+                return
+            cls_name = pat.cls.id
+            f_order = self.dataclass_field_order.get(cls_name, [])
+            f_types = self.dataclass_fields.get(cls_name, {})
+            if len(pat.patterns) > len(f_order):
+                self._err(
+                    "E_TYPE",
+                    f"Too many positional patterns for '{cls_name}' (expected at most {len(f_order)}).",
+                    pat,
+                )
+            for idx, sub in enumerate(pat.patterns):
+                ft = f_types.get(f_order[idx], "unknown") if idx < len(f_order) else "unknown"
+                self._check_match_pattern(sub, ft, var_types, mut_alive)
+            for attr, sub in zip(pat.kwd_attrs, pat.kwd_patterns):
+                if attr not in f_types:
+                    self._err("E_TYPE", f"Unknown field '{attr}' on dataclass '{cls_name}'.", pat)
+                    continue
+                self._check_match_pattern(sub, f_types[attr], var_types, mut_alive)
+            return
+        self._err(
+            "E_CONTROL_FLOW",
+            f"Unsupported match pattern '{type(pat).__name__}' in pyspec.",
+            pat,
         )
 
     def _check_assignment_rhs(
@@ -895,6 +1094,20 @@ class _Stage2Analyzer:
                                 arg,
                             )
                         seen_mut.add(arg.id)
+                for kw in sub.keywords:
+                    if isinstance(kw.value, ast.Name) and kw.value.id in mut_alive:
+                        if kw.value.id in seen_mut:
+                            self._err(
+                                "E_ALIAS",
+                                f"Aliased mutable container '{kw.value.id}' passed multiple times to call.",
+                                kw.value,
+                            )
+                        seen_mut.add(kw.value.id)
+                # Constructing a frozen dataclass with a mutable container moves ownership into it
+                if isinstance(sub.func, ast.Name) and sub.func.id in self.dataclasses:
+                    for arg in list(sub.args) + [kw.value for kw in sub.keywords]:
+                        if isinstance(arg, ast.Name) and arg.id in mut_alive:
+                            mut_alive[arg.id] = False
             elif isinstance(sub, (ast.List, ast.Tuple)):
                 # Embedding a mutable container inside another container moves it unless `.copy()`
                 for elt in sub.elts:
@@ -1068,6 +1281,11 @@ class _Stage2Analyzer:
             return "unknown"
         if isinstance(expr, ast.Name):
             return var_types.get(expr.id, "unknown")
+        if isinstance(expr, ast.Attribute):
+            base_t = self._infer_expr_type(expr.value, var_types)
+            if base_t in self.dataclass_fields:
+                return self.dataclass_fields[base_t].get(expr.attr, "unknown")
+            return "unknown"
         if isinstance(expr, ast.List):
             return "list"
         if isinstance(expr, ast.Dict):
@@ -1101,6 +1319,8 @@ class _Stage2Analyzer:
                 fname = expr.func.id
                 if fname in {"len", "abs", "sum_range", "count_p"}:
                     return "int"
+                if fname == "str":
+                    return "str"
                 if fname in {
                     "sorted_list",
                     "sorted_range",

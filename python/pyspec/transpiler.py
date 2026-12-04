@@ -23,6 +23,10 @@ from pathlib import Path
 from pyspec.checker import (
     CheckError,
     FunctionEffects,
+    _extract_union_variants,
+    _is_type_alias_ann,
+    _tuple_return_heads,
+    _type_head,
     check_ast,
     check_file,
     check_source,
@@ -157,6 +161,19 @@ class TranspileOptions:
     emit_spec_suffix: bool = True
 
 
+def _tuple_proj(base: str, idx: int, total: int) -> str:
+    """Emit right-nested Lean tuple projection for index `idx` of a `total`-tuple."""
+    if idx == total - 1:
+        return base + (".2" * idx)
+    return base + (".2" * idx) + ".1"
+
+
+def _annotation_names(ann: ast.expr | None) -> set[str]:
+    if ann is None:
+        return set()
+    return {node.id for node in ast.walk(ann) if isinstance(node, ast.Name)}
+
+
 class _LeanEmitter:
     """Deterministic AST -> Lean 4.36.0 code generator."""
 
@@ -173,12 +190,44 @@ class _LeanEmitter:
         self.uses_intrinsic = False
         self.option_funcs: set[str] = set(OPTION_RETURNING_BUILTINS)
         self.func_defs: dict[str, ast.FunctionDef] = {}
+        self.func_returns: dict[str, str] = {}
+        self.func_return_tuples: dict[str, list[str]] = {}
         self.const_names: set[str] = set()
+        self.class_defs: dict[str, ast.ClassDef] = {}
+        self.dataclass_fields: dict[str, list[tuple[str, str, ast.expr]]] = {}
+        self.dataclass_field_heads: dict[str, dict[str, str]] = {}
+        self.sum_types: dict[str, list[str]] = {}
+        self.variant_to_sum: dict[str, str] = {}
+        self.beq_only_types: set[str] = set()
+        self.local_types: dict[str, str] = {}
         self.temp_counter = 0
 
         for stmt in tree.body:
-            if isinstance(stmt, ast.FunctionDef):
+            if isinstance(stmt, ast.ClassDef):
+                self.class_defs[stmt.name] = stmt
+                fields: list[tuple[str, str, ast.expr]] = []
+                heads: dict[str, str] = {}
+                for item in stmt.body:
+                    if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        fields.append((item.target.id, _transpile_type(item.annotation), item.annotation))
+                        heads[item.target.id] = _type_head(item.annotation) or "unknown"
+                self.dataclass_fields[stmt.name] = fields
+                self.dataclass_field_heads[stmt.name] = heads
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and _is_type_alias_ann(stmt.annotation)
+                and stmt.value is not None
+            ):
+                variants = _extract_union_variants(stmt.value)
+                if variants is not None and len(variants) > 0:
+                    self.sum_types[stmt.target.id] = variants
+                    for v in variants:
+                        self.variant_to_sum[v] = stmt.target.id
+            elif isinstance(stmt, ast.FunctionDef):
                 self.func_defs[stmt.name] = stmt
+                self.func_returns[stmt.name] = _type_head(stmt.returns) or "unknown"
+                self.func_return_tuples[stmt.name] = _tuple_return_heads(stmt.returns)
                 if _is_optional_annotation(stmt.returns):
                     self.option_funcs.add(stmt.name)
             elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
@@ -190,10 +239,99 @@ class _LeanEmitter:
             ):
                 self.const_names.add(stmt.targets[0].id)
 
+        # Any sum type or structure transitively containing a sum type derives `Repr, BEq`
+        # (Lean 4's `deriving DecidableEq` does not support nested `Array` inductives).
+        self.beq_only_types = set(self.sum_types.keys())
+        changed = True
+        while changed:
+            changed = False
+            for cname, fields in self.dataclass_fields.items():
+                if cname in self.variant_to_sum or cname in self.beq_only_types:
+                    continue
+                referenced: set[str] = set()
+                for _, _, ann in fields:
+                    referenced |= _annotation_names(ann)
+                if referenced & self.beq_only_types:
+                    self.beq_only_types.add(cname)
+                    changed = True
+
     def _fresh_tmp(self) -> str:
         name = f"_t{self.temp_counter}"
         self.temp_counter += 1
         return name
+
+    def _is_concat_expr(self, expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return True
+        if isinstance(expr, ast.List):
+            return True
+        if isinstance(expr, ast.Name):
+            return self.local_types.get(expr.id) in {"str", "list"}
+        if isinstance(expr, ast.Attribute):
+            base_t = self._expr_head_type(expr.value)
+            if base_t in self.dataclass_field_heads:
+                return self.dataclass_field_heads[base_t].get(expr.attr) in {"str", "list"}
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            if expr.func.id == "str":
+                return True
+            if self.func_returns.get(expr.func.id) in {"str", "list"}:
+                return True
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return self._is_concat_expr(expr.left) or self._is_concat_expr(expr.right)
+        return False
+
+    def _expr_head_type(self, expr: ast.expr) -> str:
+        if isinstance(expr, ast.Constant):
+            if isinstance(expr.value, bool):
+                return "bool"
+            if isinstance(expr.value, int):
+                return "int"
+            if isinstance(expr.value, str):
+                return "str"
+            return "unknown"
+        if isinstance(expr, ast.Name):
+            return self.local_types.get(expr.id, "unknown")
+        if isinstance(expr, ast.List):
+            return "list"
+        if isinstance(expr, ast.Attribute):
+            base_t = self._expr_head_type(expr.value)
+            if base_t in self.dataclass_field_heads:
+                return self.dataclass_field_heads[base_t].get(expr.attr, "unknown")
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            fname = expr.func.id
+            if fname == "str":
+                return "str"
+            if fname in self.func_returns:
+                return self.func_returns[fname]
+            if fname in self.class_defs:
+                return fname
+        return "unknown"
+
+    def _resolve_ctor_args(
+        self, cls_name: str, pos_args: list[str], kw_args: dict[str, str]
+    ) -> list[str]:
+        fields = self.dataclass_fields[cls_name]
+        ordered: list[str] = []
+        for idx, (fname, _, _) in enumerate(fields):
+            if idx < len(pos_args):
+                ordered.append(pos_args[idx])
+            elif fname in kw_args:
+                ordered.append(kw_args[fname])
+            else:
+                raise TranspileError(f"Missing field '{fname}' in constructor '{cls_name}(...)'.")
+        return ordered
+
+    def _emit_ctor_call(
+        self, cls_name: str, pos_args: list[str], kw_args: dict[str, str]
+    ) -> str:
+        ordered = self._resolve_ctor_args(cls_name, pos_args, kw_args)
+        if cls_name in self.variant_to_sum:
+            ctor = f"{self.variant_to_sum[cls_name]}.{cls_name}"
+        else:
+            ctor = f"{cls_name}.mk"
+        if not ordered:
+            return ctor
+        return f"({ctor} " + " ".join(f"({a})" for a in ordered) + ")"
 
     def emit(self) -> str:
         body_blocks: list[str] = []
@@ -208,7 +346,15 @@ class _LeanEmitter:
             ):
                 continue
             if isinstance(stmt, ast.ClassDef):
+                if stmt.name in self.variant_to_sum:
+                    continue
                 body_blocks.append(self._emit_dataclass(stmt))
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and _is_type_alias_ann(stmt.annotation)
+            ):
+                body_blocks.append(self._emit_sum_type(stmt.target.id))
             elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
                 body_blocks.append(self._emit_const_ann(stmt))
             elif (
@@ -253,6 +399,19 @@ class _LeanEmitter:
             out_parts.append(f"end {self.options.namespace}")
         return "\n\n".join(out_parts) + "\n"
 
+    def _emit_sum_type(self, sum_name: str) -> str:
+        variants = self.sum_types[sum_name]
+        lines = [f"inductive {sum_name} where"]
+        for vname in variants:
+            fields = self.dataclass_fields.get(vname, [])
+            if not fields:
+                lines.append(f"  | {vname}")
+            else:
+                f_sig = " ".join(f"({fname} : {ft})" for fname, ft, _ in fields)
+                lines.append(f"  | {vname} {f_sig}")
+        lines.append("  deriving Repr, BEq")
+        return "\n".join(lines)
+
     def _emit_dataclass(self, cls: ast.ClassDef) -> str:
         lines = _format_doc_comment(ast.get_docstring(cls))
         lines.append(f"structure {cls.name} where")
@@ -260,7 +419,8 @@ class _LeanEmitter:
             if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
                 lean_t = _transpile_type(item.annotation)
                 lines.append(f"  {item.target.id} : {lean_t}")
-        lines.append("  deriving Repr, DecidableEq")
+        deriving = "Repr, BEq" if cls.name in self.beq_only_types else "Repr, DecidableEq"
+        lines.append(f"  deriving {deriving}")
         return "\n".join(lines)
 
     def _emit_const_ann(self, stmt: ast.AnnAssign) -> str:
@@ -450,6 +610,8 @@ class _LeanEmitter:
             )
         ]
 
+        self.temp_counter = 0
+        self.local_types = {a.arg: (_type_head(a.annotation) or "unknown") for a in fn.args.args}
         # Fast path for single-return pure expression
         if (
             not eff.is_fallible
@@ -461,7 +623,6 @@ class _LeanEmitter:
             lines.append(f"def {lean_name} {params} : {ret_sig} :=\n  {expr_str}")
             return "\n".join(lines)
 
-        self.temp_counter = 0
         defined_vars: set[str] = {a.arg for a in fn.args.args}
         do_lines = self._emit_do_block(
             stmts,
@@ -541,6 +702,7 @@ class _LeanEmitter:
                 lifted, val_str = self._emit_exec_expr(stmt.value, fallible=fallible)
                 for l in lifted:
                     out.append(f"{pad}{l}")
+                self.local_types[name] = _type_head(stmt.annotation) or "unknown"
                 if name in defined_vars:
                     out.append(f"{pad}{name} := {val_str}")
                 else:
@@ -553,11 +715,37 @@ class _LeanEmitter:
                     lifted, val_str = self._emit_exec_expr(stmt.value, fallible=fallible)
                     for l in lifted:
                         out.append(f"{pad}{l}")
+                    self.local_types[name] = self._expr_head_type(stmt.value)
                     if name in defined_vars:
                         out.append(f"{pad}{name} := {val_str}")
                     else:
                         defined_vars.add(name)
                         out.append(f"{pad}let mut {name} := {val_str}")
+                elif isinstance(target, ast.Tuple) and all(
+                    isinstance(e, ast.Name) for e in target.elts
+                ):
+                    lifted, val_str = self._emit_exec_expr(stmt.value, fallible=fallible)
+                    for l in lifted:
+                        out.append(f"{pad}{l}")
+                    tmp = self._fresh_tmp()
+                    out.append(f"{pad}let {tmp} := {val_str}")
+                    elem_types: list[str] = []
+                    if isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name):
+                        elem_types = self.func_return_tuples.get(stmt.value.func.id, [])
+                    elif isinstance(stmt.value, ast.Tuple):
+                        elem_types = [self._expr_head_type(e) for e in stmt.value.elts]
+                    total = len(target.elts)
+                    for idx, elt in enumerate(target.elts):
+                        assert isinstance(elt, ast.Name)
+                        ename = elt.id
+                        proj = _tuple_proj(tmp, idx, total)
+                        if idx < len(elem_types):
+                            self.local_types[ename] = elem_types[idx]
+                        if ename in defined_vars:
+                            out.append(f"{pad}{ename} := {proj}")
+                        else:
+                            defined_vars.add(ename)
+                            out.append(f"{pad}let mut {ename} := {proj}")
                 elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
                     arr_name = target.value.id
                     l1, idx_str = self._emit_exec_expr(target.slice, fallible=fallible)
@@ -595,6 +783,14 @@ class _LeanEmitter:
                         for l in lifted:
                             out.append(f"{pad}{l}")
                         out.append(f"{pad}{recv} := {recv}.push ({arg_str})")
+                        continue
+                    if meth == "extend" and len(stmt.value.args) == 1:
+                        lifted, arg_str = self._emit_exec_expr(
+                            stmt.value.args[0], fallible=fallible
+                        )
+                        for l in lifted:
+                            out.append(f"{pad}{l}")
+                        out.append(f"{pad}{recv} := {recv} ++ ({arg_str})")
                         continue
                     if meth == "pop" and not stmt.value.args:
                         out.append(f"{pad}{recv} := {recv}.pop")
@@ -692,6 +888,27 @@ class _LeanEmitter:
                     ret_is_opt=ret_is_opt,
                 )
                 out.extend(body_lines or [f"{pad}  pure ()"])
+            elif isinstance(stmt, ast.Match):
+                lifted, subj_s = self._emit_exec_expr(stmt.subject, fallible=fallible)
+                for l in lifted:
+                    out.append(f"{pad}{l}")
+                out.append(f"{pad}match {subj_s} with")
+                saved_types = dict(self.local_types)
+                for case in stmt.cases:
+                    self.local_types = dict(saved_types)
+                    pat_str, bound_types = self._emit_match_pattern(case.pattern)
+                    self.local_types.update(bound_types)
+                    arm_vars = set(defined_vars) | set(bound_types.keys())
+                    out.append(f"{pad}| {pat_str} =>")
+                    arm_lines = self._emit_do_block(
+                        case.body,
+                        indent=indent + 2,
+                        defined_vars=arm_vars,
+                        fallible=fallible,
+                        ret_is_opt=ret_is_opt,
+                    )
+                    out.extend(arm_lines or [f"{pad}  pure ()"])
+                self.local_types = saved_types
             elif isinstance(stmt, ast.Break):
                 out.append(f"{pad}break")
             elif isinstance(stmt, ast.Continue):
@@ -699,6 +916,64 @@ class _LeanEmitter:
             else:
                 raise TranspileError(f"Unsupported statement in py2lean: {ast.dump(stmt)}")
         return out
+
+    def _emit_match_pattern(self, pat: ast.pattern) -> tuple[str, dict[str, str]]:
+        if isinstance(pat, ast.MatchAs):
+            if pat.pattern is None:
+                if pat.name is None:
+                    return "_", {}
+                return pat.name, {pat.name: "unknown"}
+            sub_s, sub_types = self._emit_match_pattern(pat.pattern)
+            if pat.name is None:
+                return sub_s, sub_types
+            sub_types[pat.name] = "unknown"
+            return f"{pat.name}@{sub_s}", sub_types
+        if isinstance(pat, ast.MatchValue):
+            return self._emit_pure_expr(pat.value), {}
+        if isinstance(pat, ast.MatchSingleton):
+            if pat.value is True:
+                return "true", {}
+            if pat.value is False:
+                return "false", {}
+            return "none", {}
+        if isinstance(pat, ast.MatchOr):
+            parts: list[str] = []
+            bound: dict[str, str] = {}
+            for sub in pat.patterns:
+                ps, bt = self._emit_match_pattern(sub)
+                parts.append(ps)
+                bound.update(bt)
+            return " | ".join(parts), bound
+        if isinstance(pat, ast.MatchClass) and isinstance(pat.cls, ast.Name):
+            cls_name = pat.cls.id
+            ctor = (
+                f"{self.variant_to_sum[cls_name]}.{cls_name}"
+                if cls_name in self.variant_to_sum
+                else f"{cls_name}.mk"
+            )
+            fields = self.dataclass_fields.get(cls_name, [])
+            field_heads = self.dataclass_field_heads.get(cls_name, {})
+            if not fields:
+                return ctor, {}
+            kw_map = dict(zip(pat.kwd_attrs, pat.kwd_patterns))
+            pat_parts: list[str] = []
+            bound = {}
+            for idx, (fname, _, _) in enumerate(fields):
+                sub_pat: ast.pattern | None = None
+                if idx < len(pat.patterns):
+                    sub_pat = pat.patterns[idx]
+                elif fname in kw_map:
+                    sub_pat = kw_map[fname]
+                if sub_pat is None:
+                    pat_parts.append("_")
+                else:
+                    ps, bt = self._emit_match_pattern(sub_pat)
+                    if isinstance(sub_pat, ast.MatchAs) and sub_pat.pattern is None and sub_pat.name is not None:
+                        bt[sub_pat.name] = field_heads.get(fname, "unknown")
+                    bound.update(bt)
+                    pat_parts.append(f"({ps})" if " " in ps else ps)
+            return f"{ctor} " + " ".join(pat_parts), bound
+        raise TranspileError(f"Unsupported match pattern in py2lean: {ast.dump(pat)}")
 
     def _emit_raise_exc(self, exc: ast.expr | None) -> str:
         self.uses_pycompat = True
@@ -772,6 +1047,10 @@ class _LeanEmitter:
                 self.uses_pycompat = True
                 tmp = self._fresh_tmp()
                 return [*l1, *l2, f"let {tmp} ← pyMod ({left}) ({right})"], tmp
+            if isinstance(expr.op, ast.Add) and (
+                self._is_concat_expr(expr.left) or self._is_concat_expr(expr.right)
+            ):
+                return [*l1, *l2], f"({left} ++ {right})"
             sym = self._binop_symbol(expr.op)
             return [*l1, *l2], f"({left} {sym} {right})"
         if isinstance(expr, ast.UnaryOp):
@@ -819,6 +1098,14 @@ class _LeanEmitter:
                 args.append(sa)
             if isinstance(expr.func, ast.Name):
                 fname = expr.func.id
+                if fname in self.class_defs:
+                    kw_vals: dict[str, str] = {}
+                    for kw in expr.keywords:
+                        if kw.arg is not None:
+                            lk, sk = self._emit_exec_expr(kw.value, fallible=True)
+                            lifted.extend(lk)
+                            kw_vals[kw.arg] = sk
+                    return lifted, self._emit_ctor_call(fname, args, kw_vals)
                 if fname in self.effects and self.effects[fname].is_fallible:
                     target = f"{fname}_spec" if self.options.emit_spec_suffix else fname
                     tmp = self._fresh_tmp()
@@ -854,6 +1141,10 @@ class _LeanEmitter:
                 return f"Int.fdiv ({left}) ({right})"
             if isinstance(expr.op, ast.Mod):
                 return f"Int.fmod ({left}) ({right})"
+            if isinstance(expr.op, ast.Add) and (
+                self._is_concat_expr(expr.left) or self._is_concat_expr(expr.right)
+            ):
+                return f"({left} ++ {right})"
             sym = self._binop_symbol(expr.op)
             return f"({left} {sym} {right})"
         if isinstance(expr, ast.UnaryOp):
@@ -887,6 +1178,13 @@ class _LeanEmitter:
             if isinstance(expr.func, ast.Name):
                 fname = expr.func.id
                 args = [self._emit_pure_expr(a) for a in expr.args]
+                if fname in self.class_defs:
+                    kw_vals = {
+                        kw.arg: self._emit_pure_expr(kw.value)
+                        for kw in expr.keywords
+                        if kw.arg is not None
+                    }
+                    return self._emit_ctor_call(fname, args, kw_vals)
                 return self._emit_named_call(fname, args, in_prop=False)
             args = [self._emit_pure_expr(a) for a in expr.args]
             fstr = self._emit_pure_expr(expr.func)
@@ -1035,6 +1333,10 @@ class _LeanEmitter:
                 return f"(Int.fdiv ({left}) ({right}))"
             if isinstance(expr.op, ast.Mod):
                 return f"(Int.fmod ({left}) ({right}))"
+            if isinstance(expr.op, ast.Add) and (
+                self._is_concat_expr(expr.left) or self._is_concat_expr(expr.right)
+            ):
+                return f"({left} ++ {right})"
             sym = self._binop_symbol(expr.op)
             return f"({left} {sym} {right})"
         if isinstance(expr, ast.UnaryOp):
@@ -1046,8 +1348,16 @@ class _LeanEmitter:
             if isinstance(expr.op, ast.Not):
                 return f"(!({operand}))"
         if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            fname = expr.func.id
             args = [self._emit_prop_term(a, rename) for a in expr.args]
-            return self._emit_named_call(expr.func.id, args, in_prop=True)
+            if fname in self.class_defs:
+                kw_vals = {
+                    kw.arg: self._emit_prop_term(kw.value, rename)
+                    for kw in expr.keywords
+                    if kw.arg is not None
+                }
+                return self._emit_ctor_call(fname, args, kw_vals)
+            return self._emit_named_call(fname, args, in_prop=True)
         if isinstance(expr, ast.Lambda):
             bvars = " ".join(a.arg for a in expr.args.args)
             inner = dict(rename)
@@ -1066,6 +1376,8 @@ class _LeanEmitter:
             return f"(max ({args[0]}) ({args[1]}))"
         if fname == "abs" and len(args) == 1:
             return f"((Int.natAbs ({args[0]})) : Int)"
+        if fname == "str" and len(args) == 1:
+            return f"(toString ({args[0]}))"
         if fname == "sorted_list" and len(args) == 1:
             return f"(SpecCore.Sorted ({args[0]}))" if in_prop else f"(decide (SpecCore.Sorted ({args[0]})))"
         if fname == "sorted_range" and len(args) == 3:
