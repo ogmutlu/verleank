@@ -1,4 +1,4 @@
-# Antigravity — Project Context & Plan
+# pyverean — Project Context & Plan
 **Verified Specification, Property-Based Testing & Refinement Pipeline (Native Lean 4 + Strict Python Front End)**
 
 ---
@@ -204,7 +204,7 @@ Every AI-synthesized implementation (`Impl.lean` + `Proof.lean`) must pass all c
 ## 7. Proposed Repository Structure
 
 ```text
-antigravity/
+pyverean/
 ├── lean/
 │   ├── lakefile.toml
 │   ├── lean-toolchain               # Pinned Lean 4.35+ release

@@ -1,4 +1,4 @@
-"""Antigravity Phase 3: AI Optimization, Anti-Cheating Verifier Gate, and Proof Repair Loop."""
+"""pyverean Phase 3: AI Optimization, Anti-Cheating Verifier Gate, and Proof Repair Loop."""
 
 from agent.backends import (
     CommandBackend,

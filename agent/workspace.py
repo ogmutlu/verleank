@@ -120,7 +120,7 @@ class TaskWorkspace:
         """Create and populate a fresh isolated offline Lake workspace."""
         owns_root = work_dir is None
         root = (
-            Path(tempfile.mkdtemp(prefix=f"antigravity_agent_{task.name}_"))
+            Path(tempfile.mkdtemp(prefix=f"pyverean_agent_{task.name}_"))
             if work_dir is None
             else work_dir
         )

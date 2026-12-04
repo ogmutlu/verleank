@@ -1,4 +1,4 @@
-name = "antigravity"
+name = "pyverean"
 version = "0.1.0"
 defaultTargets = ["SpecCore", "PyCompat", "GeneratedSpecs", "Benchmarks", "FFI"]
 testDriver = "pbt_tests"

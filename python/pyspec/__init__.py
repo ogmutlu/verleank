@@ -1,4 +1,4 @@
-"""Antigravity Python specification DSL (`pyspec`) and verification front end."""
+"""pyverean Python specification DSL (`pyspec`) and verification front end."""
 
 from pyspec.decorators import (
     ensures,

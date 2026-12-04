@@ -1,4 +1,4 @@
-# DECISIONS.md — Antigravity Architecture Decision Records (ADRs)
+# DECISIONS.md — pyverean Architecture Decision Records (ADRs)
 
 Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviation from `PLAN.md` here so later agents do not undo intentional design decisions.
 
@@ -85,12 +85,12 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
   1. Lean 4.36.0 module initializers take a single parameter `lean_object* initialize_<pkg>_<Module>(uint8_t builtin)` (no erased `IO` world argument) and double-underscore package names containing `_`.
   2. `@[export]` functions receive **owned** (`lean_obj_arg`) Lean heap objects (enabling Perceus refcount-1 in-place mutation inside `sortImpl`) and return owned `lean_obj_res` objects.
   3. Lean's bundled `leanc` uses a minimal sysroot lacking standard system libc headers (`<stdlib.h>`), whereas compiling generated `.c` IR + our C shim via system `cc -shared -fPIC -O2 -I$(lean --print-prefix)/include` and linking with `-L$(lean --print-prefix)/lib/lean -Wl,-rpath,... -lleanshared -lInit_shared` produces a self-contained `.so`/`.dylib` loadable via `ctypes.CDLL` with zero `LD_LIBRARY_PATH` setup.
-  4. `PyDivIndexing`'s fast unboxed `UInt64` kernel (`fastTransformImpl`) refines `pyTransformSpec` conditionally under `pyTransformPre`; wrapping it in `FFI.Exports.agPyTransform` with a decidable `if pyTransformPre ... then Except.ok (fastTransformImpl ...) else pyTransformSpec ...` preserves unconditional equality (`theorem agPyTransform_eq_spec`, verified via `lean_verify`) while accelerating valid inputs.
+  4. `PyDivIndexing`'s fast unboxed `UInt64` kernel (`fastTransformImpl`) refines `pyTransformSpec` conditionally under `pyTransformPre`; wrapping it in `FFI.Exports.pyvereanPyTransform` with a decidable `if pyTransformPre ... then Except.ok (fastTransformImpl ...) else pyTransformSpec ...` preserves unconditional equality (`theorem pyvereanPyTransform_eq_spec`, verified via `lean_verify`) while accelerating valid inputs.
 * **Decision:**
-  1. Place the refcount-safe C runtime header (`lean/FFI/ag_runtime.h`) and verified benchmark `@[export]` wrappers (`lean/FFI/Exports.lean`) in a dedicated Lake library `FFI` (keeping `SpecCore` untouched and `PyCompat`-free).
+  1. Place the refcount-safe C runtime header (`lean/FFI/pyverean_runtime.h`) and verified benchmark `@[export]` wrappers (`lean/FFI/Exports.lean`) in a dedicated Lake library `FFI` (keeping `SpecCore` untouched and `PyCompat`-free).
   2. Implement `python/pyspec/ffi_gen.py` to generate Lean `@[export]` modules, C shims, and strictly typed (`ty --error-on-warning` clean) Python `ctypes` drop-in wrappers, auto-detecting `initialize_*` symbols and transitive project `.c` IR files directly from `.lake/build/ir/`.
   3. Add `pyspec.pbt.check_compiled_binary` to run Hypothesis contract PBT and optional naive-spec differential fuzzing directly on compiled shared libraries.
-* **Consequence:** All 6 verified Phase 1 benchmarks compile into a native `.so` shared library, pass Hypothesis binary PBT and exact CPython exception parity (`IndexError`, `ZeroDivisionError`, `ValueError`, `KeyError`) via `ctypes` with clean buffer deallocation (`ag_free_*`), and achieve >10× measured native speedup on `max_window_sum`.
+* **Consequence:** All 6 verified Phase 1 benchmarks compile into a native `.so` shared library, pass Hypothesis binary PBT and exact CPython exception parity (`IndexError`, `ZeroDivisionError`, `ValueError`, `KeyError`) via `ctypes` with clean buffer deallocation (`pyverean_free_*`), and achieve >10× measured native speedup on `max_window_sum`.
 
 ## ADR-012: Transpiler Slice 1 — Big-Step Statement/Function Semantics, Compiler Bug Fixes & Verified Backend Routing
 * **Context:** Extending compiler verification for `pyverean` from expression lowering (`lower_expr_preserves_semantics`) to full statement & function lowering (`lower_stmt`, `lower_stmts`, `transpile_func`) and wiring the verified 3-layer core back into `pyspec.transpiler` surfaced two real compiler semantic bugs during Step 0 Hypothesis PBT:
@@ -128,6 +128,12 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
 * **Decision** Use the existing `ffi_gen` builder and string ABI for a JSON-encoded `PyModule` request and `LeanModule` response. Derive the Lean codecs in `FFI.Transpiler` and use the Python IR dataclass annotations to preserve constructor tags, products, and field types. A loaded backend can be passed explicitly to either checked Python entry point. The default is the Python reference core.
 * **Runtime initialization** Loading the transpiler after a benchmark shared library exposed Lean 4.36.0's option-registration guard. The transpiler's shim sets Lean's importing flag while initializing the module and clears it on return. The generated Python wrappers hold the GIL during initialization. A regression test runs both library load orders in fresh Python processes.
 * **Consequence** Both backends use the same checker, AST adapter, and printer. The bootstrap and Hypothesis cases exercise native calls directly, and all eight generated files match byte for byte. The preservation proofs apply to typed IR lowering. Tests cover serialization and the compiled ABI.
+
+## ADR-018 — pyverean names for the runtime and Lake package
+
+* **Context** pyverean's runtime header, native exports, Lake package, and project documentation used different project names.
+* **Decision** Use `pyverean_runtime.h`, the `pyverean_` prefix for the C interface, and `pyverean` as the Lake package name. Align the benchmark export declarations, generated bindings, agent messages, and documentation with those names.
+* **Consequence** Rebuild the shared library and generated bindings together so their exported symbols agree. The Python wrapper uses the callable names from each `FFIFuncSpec`.
 
 ---
 

@@ -1,12 +1,12 @@
 /*
- * Antigravity Lean 4.36.0 C FFI Runtime & Refcount-Safe Marshaling Helpers
+ * pyverean Lean 4.36.0 C FFI Runtime & Refcount-Safe Marshaling Helpers
  *
  * Bridges Lean 4.36.0 `@[export]` symbols to a minimal C ABI consumable by
  * Python `ctypes` / C callers without leaking Lean heap objects or C buffers.
  */
 
-#ifndef ANTIGRAVITY_FFI_RUNTIME_H
-#define ANTIGRAVITY_FFI_RUNTIME_H
+#ifndef PYVEREAN_FFI_RUNTIME_H
+#define PYVEREAN_FFI_RUNTIME_H
 
 #include <lean/lean.h>
 #include <stdint.h>
@@ -24,59 +24,59 @@ extern lean_obj_res initialize_Lean_ImportingFlag(uint8_t builtin);
 extern lean_obj_res lean_set_initializing(uint8_t importing);
 
 /* Error codes matching `PyCompat.PyError` constructor tags + 1 */
-#define AG_OK            0
-#define AG_ERR_INDEX     1  /* PyError.indexError        -> Python IndexError        */
-#define AG_ERR_ZERO_DIV  2  /* PyError.zeroDivisionError -> Python ZeroDivisionError */
-#define AG_ERR_VALUE     3  /* PyError.valueError        -> Python ValueError        */
-#define AG_ERR_KEY       4  /* PyError.keyError          -> Python KeyError          */
-#define AG_ERR_INIT      5  /* Lean runtime init failure -> Python RuntimeError      */
-#define AG_ERR_OOM       6  /* Out of memory             -> Python MemoryError       */
+#define PYVEREAN_OK            0
+#define PYVEREAN_ERR_INDEX     1  /* PyError.indexError        -> Python IndexError        */
+#define PYVEREAN_ERR_ZERO_DIV  2  /* PyError.zeroDivisionError -> Python ZeroDivisionError */
+#define PYVEREAN_ERR_VALUE     3  /* PyError.valueError        -> Python ValueError        */
+#define PYVEREAN_ERR_KEY       4  /* PyError.keyError          -> Python KeyError          */
+#define PYVEREAN_ERR_INIT      5  /* Lean runtime init failure -> Python RuntimeError      */
+#define PYVEREAN_ERR_OOM       6  /* Out of memory             -> Python MemoryError       */
 
 /* Idempotent Lean module initialization (Lean 4.36.0 1-arg initializer ABI). */
-static inline int ag_init_lean_module(
+static inline int pyverean_init_lean_module(
     int *initialized_flag,
     lean_object *(*module_init_fn)(uint8_t)
 ) {
     if (*initialized_flag) {
-        return AG_OK;
+        return PYVEREAN_OK;
     }
     lean_initialize_runtime_module();
     lean_object *res = module_init_fn(1);
     if (lean_io_result_is_error(res)) {
         lean_dec_ref(res);
-        return AG_ERR_INIT;
+        return PYVEREAN_ERR_INIT;
     }
     lean_dec_ref(res);
     lean_io_mark_end_initialization();
     *initialized_flag = 1;
-    return AG_OK;
+    return PYVEREAN_OK;
 }
 
 /* Modules importing the Lean library may register options after another FFI
  * module has ended startup. Hold Lean's importing flag during initialization. */
-static inline int ag_init_lean_importing_module(
+static inline int pyverean_init_lean_importing_module(
     int *initialized_flag,
     lean_object *(*module_init_fn)(uint8_t)
 ) {
     if (*initialized_flag) {
-        return AG_OK;
+        return PYVEREAN_OK;
     }
     lean_initialize_runtime_module();
     lean_obj_res res = initialize_Lean_ImportingFlag(1);
     if (lean_io_result_is_error(res)) {
         lean_dec_ref(res);
-        return AG_ERR_INIT;
+        return PYVEREAN_ERR_INIT;
     }
     lean_dec_ref(res);
 
     lean_dec(lean_set_initializing(1));
-    int status = ag_init_lean_module(initialized_flag, module_init_fn);
+    int status = pyverean_init_lean_module(initialized_flag, module_init_fn);
     lean_dec(lean_set_initializing(0));
     return status;
 }
 
 /* Convert a C `int64_t` slice into a fresh owned Lean `Array Int` (refcount = 1). */
-static inline lean_obj_res ag_array_int_from_i64(const int64_t *data, size_t len) {
+static inline lean_obj_res pyverean_array_int_from_i64(const int64_t *data, size_t len) {
     lean_object *arr = lean_alloc_array(len, len);
     for (size_t i = 0; i < len; ++i) {
         lean_array_set_core(arr, i, lean_int64_to_int(data[i]));
@@ -85,7 +85,7 @@ static inline lean_obj_res ag_array_int_from_i64(const int64_t *data, size_t len
 }
 
 /* Convert a C `uint64_t` slice into a fresh owned Lean `Array Nat` (refcount = 1). */
-static inline lean_obj_res ag_array_nat_from_u64(const uint64_t *data, size_t len) {
+static inline lean_obj_res pyverean_array_nat_from_u64(const uint64_t *data, size_t len) {
     lean_object *arr = lean_alloc_array(len, len);
     for (size_t i = 0; i < len; ++i) {
         lean_array_set_core(arr, i, lean_uint64_to_nat(data[i]));
@@ -97,7 +97,7 @@ static inline lean_obj_res ag_array_nat_from_u64(const uint64_t *data, size_t le
  * Convert a CSR adjacency list (`offsets` of length `num_verts + 1`, `edges` of length
  * `offsets[num_verts]`) into a fresh owned Lean `Array (Array Nat)`.
  */
-static inline lean_obj_res ag_graph_adj_from_csr(
+static inline lean_obj_res pyverean_graph_adj_from_csr(
     const uint64_t *offsets,
     size_t num_verts,
     const uint64_t *edges
@@ -118,9 +118,9 @@ static inline lean_obj_res ag_graph_adj_from_csr(
 
 /*
  * Copy an owned Lean `Array Int` into a newly `malloc`-allocated `int64_t` buffer and
- * decrement the Lean array's reference count. Caller frees `*out_data` via `ag_free_i64_buf`.
+ * decrement the Lean array's reference count. Caller frees `*out_data` via `pyverean_free_i64_buf`.
  */
-static inline int ag_array_int_to_i64(
+static inline int pyverean_array_int_to_i64(
     lean_obj_arg arr,
     int64_t **out_data,
     size_t *out_len
@@ -130,14 +130,14 @@ static inline int ag_array_int_to_i64(
     if (n == 0) {
         *out_data = NULL;
         lean_dec(arr);
-        return AG_OK;
+        return PYVEREAN_OK;
     }
     int64_t *buf = (int64_t *)malloc(n * sizeof(int64_t));
     if (buf == NULL) {
         lean_dec(arr);
         *out_data = NULL;
         *out_len = 0;
-        return AG_ERR_OOM;
+        return PYVEREAN_ERR_OOM;
     }
     for (size_t i = 0; i < n; ++i) {
         b_lean_obj_res elem = lean_array_uget_borrowed(arr, i);
@@ -145,11 +145,11 @@ static inline int ag_array_int_to_i64(
     }
     lean_dec(arr);
     *out_data = buf;
-    return AG_OK;
+    return PYVEREAN_OK;
 }
 
 /* Copy an owned Lean `Array Nat` into a `malloc`-allocated `uint64_t` buffer. */
-static inline int ag_array_nat_to_u64(
+static inline int pyverean_array_nat_to_u64(
     lean_obj_arg arr,
     uint64_t **out_data,
     size_t *out_len
@@ -159,14 +159,14 @@ static inline int ag_array_nat_to_u64(
     if (n == 0) {
         *out_data = NULL;
         lean_dec(arr);
-        return AG_OK;
+        return PYVEREAN_OK;
     }
     uint64_t *buf = (uint64_t *)malloc(n * sizeof(uint64_t));
     if (buf == NULL) {
         lean_dec(arr);
         *out_data = NULL;
         *out_len = 0;
-        return AG_ERR_OOM;
+        return PYVEREAN_ERR_OOM;
     }
     for (size_t i = 0; i < n; ++i) {
         b_lean_obj_res elem = lean_array_uget_borrowed(arr, i);
@@ -174,27 +174,27 @@ static inline int ag_array_nat_to_u64(
     }
     lean_dec(arr);
     *out_data = buf;
-    return AG_OK;
+    return PYVEREAN_OK;
 }
 
 /* Copy an owned Lean `String` into a newly `malloc`-allocated NUL-terminated UTF-8 string. */
-static inline int ag_string_to_cstr(lean_obj_arg s, char **out_str) {
+static inline int pyverean_string_to_cstr(lean_obj_arg s, char **out_str) {
     const char *src = lean_string_cstr(s);
     size_t sz = lean_string_size(s); /* includes trailing NUL */
     char *buf = (char *)malloc(sz);
     if (buf == NULL) {
         lean_dec(s);
         *out_str = NULL;
-        return AG_ERR_OOM;
+        return PYVEREAN_ERR_OOM;
     }
     memcpy(buf, src, sz);
     lean_dec(s);
     *out_str = buf;
-    return AG_OK;
+    return PYVEREAN_OK;
 }
 
 /* Unpack owned Lean `Option Int` into `out_is_some` + `out_val` and release `opt`. */
-static inline void ag_option_int_to_i64(
+static inline void pyverean_option_int_to_i64(
     lean_obj_arg opt,
     int8_t *out_is_some,
     int64_t *out_val
@@ -210,7 +210,7 @@ static inline void ag_option_int_to_i64(
 }
 
 /* Unpack owned Lean `Option Nat` into `out_is_some` + `out_val` and release `opt`. */
-static inline void ag_option_nat_to_u64(
+static inline void pyverean_option_nat_to_u64(
     lean_obj_arg opt,
     int8_t *out_is_some,
     uint64_t *out_val
@@ -225,26 +225,26 @@ static inline void ag_option_nat_to_u64(
     }
 }
 
-/* Decode a `PyCompat.PyError` scalar tag into an `AG_ERR_*` code. */
-static inline int ag_decode_pyerror(b_lean_obj_arg err) {
+/* Decode a `PyCompat.PyError` scalar tag into an `PYVEREAN_ERR_*` code. */
+static inline int pyverean_decode_pyerror(b_lean_obj_arg err) {
     unsigned tag = lean_obj_tag(err);
     switch (tag) {
-        case 0: return AG_ERR_INDEX;
-        case 1: return AG_ERR_ZERO_DIV;
-        case 2: return AG_ERR_VALUE;
-        case 3: return AG_ERR_KEY;
-        default: return AG_ERR_VALUE;
+        case 0: return PYVEREAN_ERR_INDEX;
+        case 1: return PYVEREAN_ERR_ZERO_DIV;
+        case 2: return PYVEREAN_ERR_VALUE;
+        case 3: return PYVEREAN_ERR_KEY;
+        default: return PYVEREAN_ERR_VALUE;
     }
 }
 
 /*
  * Unpack an owned Lean `Except PyError α`.
- * Returns `AG_OK` and sets `*out_val` (owned, incremented) on `.ok`, or returns
- * `AG_ERR_*` and sets `*out_val = NULL` on `.error`. Always decrements `exc`.
+ * Returns `PYVEREAN_OK` and sets `*out_val` (owned, incremented) on `.ok`, or returns
+ * `PYVEREAN_ERR_*` and sets `*out_val = NULL` on `.error`. Always decrements `exc`.
  */
-static inline int ag_unpack_except(lean_obj_arg exc, lean_obj_res *out_val) {
+static inline int pyverean_unpack_except(lean_obj_arg exc, lean_obj_res *out_val) {
     if (lean_obj_tag(exc) == 0) {
-        int code = ag_decode_pyerror(lean_ctor_get(exc, 0));
+        int code = pyverean_decode_pyerror(lean_ctor_get(exc, 0));
         lean_dec(exc);
         *out_val = NULL;
         return code;
@@ -253,11 +253,11 @@ static inline int ag_unpack_except(lean_obj_arg exc, lean_obj_res *out_val) {
     lean_inc(v);
     lean_dec(exc);
     *out_val = v;
-    return AG_OK;
+    return PYVEREAN_OK;
 }
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* ANTIGRAVITY_FFI_RUNTIME_H */
+#endif /* PYVEREAN_FFI_RUNTIME_H */

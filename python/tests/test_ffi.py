@@ -101,18 +101,18 @@ def test_ffi_codegen_deterministic_and_generated_wrapper_passes_ty(tmp_path: Pat
     lean1 = generate_lean_exports(rich_spec)
     lean2 = generate_lean_exports(rich_spec)
     assert lean1 == lean2
-    assert "@[export ag_echo]" in lean1
+    assert "@[export pyverean_echo]" in lean1
     assert "Except PyError (Int)" in lean1
 
     c_shim = generate_c_shim(rich_spec, "initialize_pkg_RichDemo_Exports")
-    assert '#include "ag_runtime.h"' in c_shim
-    assert "ag_unpack_except" in c_shim
-    assert "ag_free_cstr" in c_shim
-    assert "ag_free_u64_buf" in c_shim
+    assert '#include "pyverean_runtime.h"' in c_shim
+    assert "pyverean_unpack_except" in c_shim
+    assert "pyverean_free_cstr" in c_shim
+    assert "pyverean_free_u64_buf" in c_shim
 
     py_wrap = generate_python_wrapper(rich_spec, "librich_demo.so")
-    assert "ag_free_cstr" in py_wrap
-    assert "ag_free_u64_buf" in py_wrap
+    assert "pyverean_free_cstr" in py_wrap
+    assert "pyverean_free_u64_buf" in py_wrap
     wrapper_path = tmp_path / "rich_demo_ffi.py"
     wrapper_path.write_text(py_wrap, encoding="utf-8")
     _assert_ty_clean(wrapper_path)
@@ -127,7 +127,7 @@ def test_ffi_codegen_deterministic_and_generated_wrapper_passes_ty(tmp_path: Pat
 def built_benchmarks_ffi() -> Generator[tuple[BuiltFFILibrary, ModuleType], None, None]:
     if not HAS_LAKE:
         pytest.skip("`lake` executable not found on PATH")
-    tmp_dir = Path(tempfile.mkdtemp(prefix="antigravity_ffi_bench_"))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="pyverean_ffi_bench_"))
     try:
         built = build_shared_library(
             BENCHMARKS_FFI_SPEC,
@@ -440,7 +440,7 @@ end DemoImpl
     _assert_ty_clean(built.wrapper_path)
 
     mod = built.load_module()
-    assert mod.greet("Antigravity") == "Hello, Antigravity!"
+    assert mod.greet("pyverean") == "Hello, pyverean!"
     assert mod.greet("") == "Hello, !"
     assert mod.double_nats([0, 3, 7, 100]) == [0, 6, 14, 200]
     assert mod.double_nats([]) == []

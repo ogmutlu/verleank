@@ -1,4 +1,4 @@
-"""Command-line interface for the Antigravity Phase 3 verification & synthesis harness."""
+"""Command-line interface for the pyverean Phase 3 verification & synthesis harness."""
 
 from __future__ import annotations
 
@@ -117,7 +117,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m agent",
-        description="Antigravity Lean 4.36.0 verified optimization & proof repair harness.",
+        description="pyverean Lean 4.36.0 verified optimization & proof repair harness.",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 

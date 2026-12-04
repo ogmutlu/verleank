@@ -11,6 +11,6 @@
    "inputRev": "v4.36.0",
    "inherited": false,
    "configFile": "lakefile.toml"}],
- "name": "antigravity",
+ "name": "pyverean",
  "lakeDir": ".lake",
  "fixedToolchain": false}

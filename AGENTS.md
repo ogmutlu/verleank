@@ -1,4 +1,4 @@
-# AGENTS.md — Antigravity Engineering & Verification Contract
+# AGENTS.md — pyverean Engineering & Verification Contract
 
 Read `PLAN.md`, `STATUS.md`, and `DECISIONS.md` before modifying any file. Every agent working in this repository owns code quality, proof soundness, and clean handoff state.
 

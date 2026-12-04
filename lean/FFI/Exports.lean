@@ -21,47 +21,47 @@ namespace FFI.Exports
 
 open PyCompat
 
-@[export ag_isqrt]
-def agIsqrt (n : Nat) : Nat :=
+@[export pyverean_isqrt]
+def pyvereanIsqrt (n : Nat) : Nat :=
   Benchmarks.ISqrt.isqrtImpl n
 
-@[export ag_binary_search]
-def agBinarySearch (a : Array Int) (target : Int) : Option Nat :=
+@[export pyverean_binary_search]
+def pyvereanBinarySearch (a : Array Int) (target : Int) : Option Nat :=
   Benchmarks.BinarySearch.binarySearchImpl a target
 
-@[export ag_sort]
-def agSort (a : Array Int) : Array Int :=
+@[export pyverean_sort]
+def pyvereanSort (a : Array Int) : Array Int :=
   Benchmarks.Sort.sortImpl a
 
-@[export ag_prefix_sums]
-def agPrefixSums (a : Array Int) : Array Int :=
+@[export pyverean_prefix_sums]
+def pyvereanPrefixSums (a : Array Int) : Array Int :=
   Benchmarks.PrefixSums.prefixSumsImpl a
 
-@[export ag_max_window_sum]
-def agMaxWindowSum (a : Array Int) (k : Nat) : Option Int :=
+@[export pyverean_max_window_sum]
+def pyvereanMaxWindowSum (a : Array Int) (k : Nat) : Option Int :=
   Benchmarks.PrefixSums.maxWindowSumImpl a k
 
 /-- Fast-path wrapper for `PyDivIndexing`: dispatches to the verified unboxed `UInt64` kernel
 whenever `pyTransformPre` holds, and preserves exact `PyCompat` error/floored-division semantics
 on all remaining inputs (negative values, empty list -> `IndexError`, `d = 0` -> `ZeroDivisionError`). -/
-@[export ag_py_transform]
-def agPyTransform (xs : Array Int) (d : Int) : Except PyError (Array Int) :=
+@[export pyverean_py_transform]
+def pyvereanPyTransform (xs : Array Int) (d : Int) : Except PyError (Array Int) :=
   if Benchmarks.PyDivIndexing.pyTransformPre xs d then
     Except.ok (Benchmarks.PyDivIndexing.fastTransformImpl xs d)
   else
     Benchmarks.PyDivIndexing.pyTransformSpec xs d
 
-/-- Soundness check: `agPyTransform` matches `pyTransformSpec` on ALL inputs unconditionally. -/
-theorem agPyTransform_eq_spec (xs : Array Int) (d : Int) :
-    agPyTransform xs d = Benchmarks.PyDivIndexing.pyTransformSpec xs d := by
-  unfold agPyTransform
+/-- Soundness check: `pyvereanPyTransform` matches `pyTransformSpec` on ALL inputs unconditionally. -/
+theorem pyvereanPyTransform_eq_spec (xs : Array Int) (d : Int) :
+    pyvereanPyTransform xs d = Benchmarks.PyDivIndexing.pyTransformSpec xs d := by
+  unfold pyvereanPyTransform
   split
   · rename_i hpre
     exact Benchmarks.PyDivIndexing.pyTransform_correct xs d hpre
   · rfl
 
-@[export ag_reach]
-def agReach (adj : Array (Array Nat)) (src dst : Nat) : Bool :=
+@[export pyverean_reach]
+def pyvereanReach (adj : Array (Array Nat)) (src dst : Nat) : Bool :=
   Benchmarks.GraphReachability.reachImpl ⟨adj⟩ src dst
 
 end FFI.Exports
