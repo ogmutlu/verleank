@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
 from pyspec.ast_lower import LowerError, lower_module_strict
 from pyspec.checker import CheckError, FunctionEffects, check_ast, check_file, check_source
-from pyspec.lean_printer import print_module
-from pyspec.transpiler_core import PyModule, transpile_module
+from pyspec.lean_printer import print_module, print_types_module
+from pyspec.transpiler_core import LeanModule, PyModule, transpile_module
 from pyspec.transpiler_native import NativeTranspiler
 
 TranspileBackend = Literal["verified", "auto"] | NativeTranspiler
@@ -123,20 +123,30 @@ def _oracle_only_function_names(tree: ast.Module) -> set[str]:
     return _closure(oracle_roots) - spec_reachable
 
 
-def _lower_py_module(py_module: PyModule, backend: TranspileBackend) -> str:
+@dataclass(frozen=True)
+class SplitTranspileResult:
+    """Output of `transpile_file_split`: optional shared ADTs, pure spec, and optional oracles."""
+
+    types_lean: str | None
+    spec_lean: str
+    oracle_lean: str | None
+
+
+def _lower_ir(py_module: PyModule, backend: TranspileBackend) -> LeanModule:
     if isinstance(backend, NativeTranspiler):
-        return print_module(backend.transpile_module(py_module))
-    return print_module(transpile_module(py_module))
+        return backend.transpile_module(py_module)
+    return transpile_module(py_module)
 
 
 def _emit_split(
     source: str,
     effects: dict[str, FunctionEffects],
+    types_namespace: str,
     spec_namespace: str,
     oracle_namespace: str,
     emit_spec_suffix: bool,
     backend: TranspileBackend = "verified",
-) -> tuple[str, str | None]:
+) -> SplitTranspileResult:
     try:
         tree = ast.parse(source)
         oracle_only = _oracle_only_function_names(tree)
@@ -146,11 +156,52 @@ def _emit_split(
             effects=effects,
             emit_spec_suffix=emit_spec_suffix,
         )
+
+        # 1. Optional `GeneratedTypes.lean` containing ONLY pure ADT declarations (zero imports)
+        types_lean: str | None = None
+        spec_extra_imports: tuple[str, ...] = ()
+        spec_extra_opens: tuple[str, ...] = ()
+        remaining_data = py_module.data
+        if py_module.data:
+            types_py_mod = PyModule(
+                name=types_namespace,
+                funcs=[],
+                data=py_module.data,
+                logic=[],
+                doc="Shared algebraic data types generated from `spec/spec.py` (LOCKED TCB).",
+            )
+            types_ir = _lower_ir(types_py_mod, backend)
+            types_lean = print_types_module(
+                types_ir.data,
+                namespace=types_namespace,
+                doc=types_ir.doc,
+            )
+            remaining_data = []
+            spec_extra_imports = (types_namespace,)
+            spec_extra_opens = (types_namespace,)
+
         if not oracle_only:
-            return _lower_py_module(py_module, backend), None
+            spec_py_mod = PyModule(
+                name=spec_namespace,
+                funcs=py_module.funcs,
+                data=remaining_data,
+                logic=py_module.logic,
+                doc=py_module.doc,
+            )
+            spec_ir = _lower_ir(spec_py_mod, backend)
+            spec_lean = print_module(
+                spec_ir,
+                extra_imports=spec_extra_imports,
+                extra_opens=spec_extra_opens,
+            )
+            return SplitTranspileResult(types_lean=types_lean, spec_lean=spec_lean, oracle_lean=None)
 
         oracle_func_names = oracle_only | {f"{n}_spec" for n in oracle_only}
-        oracle_logic_names = oracle_only | {f"{n}_pre" for n in oracle_only} | {f"{n}_post" for n in oracle_only}
+        oracle_logic_names = (
+            oracle_only
+            | {f"{n}_pre" for n in oracle_only}
+            | {f"{n}_post" for n in oracle_only}
+        )
 
         spec_funcs = []
         oracle_funcs = []
@@ -174,14 +225,19 @@ def _emit_split(
         spec_py_mod = PyModule(
             name=spec_namespace,
             funcs=spec_funcs,
-            data=py_module.data,
+            data=remaining_data,
             logic=spec_logic,
             doc=py_module.doc,
         )
-        spec_lean = _lower_py_module(spec_py_mod, backend)
+        spec_ir = _lower_ir(spec_py_mod, backend)
+        spec_lean = print_module(
+            spec_ir,
+            extra_imports=spec_extra_imports,
+            extra_opens=spec_extra_opens,
+        )
 
         if not oracle_funcs:
-            return spec_lean, None
+            return SplitTranspileResult(types_lean=types_lean, spec_lean=spec_lean, oracle_lean=None)
 
         oracle_py_mod = PyModule(
             name=oracle_namespace,
@@ -190,17 +246,17 @@ def _emit_split(
             logic=[],
             doc="Auto-generated non-TCB Lean PBT oracles (`@oracle` definitions from `spec/spec.py`).",
         )
-        oracle_ir = (
-            backend.transpile_module(oracle_py_mod)
-            if isinstance(backend, NativeTranspiler)
-            else transpile_module(oracle_py_mod)
-        )
+        oracle_ir = _lower_ir(oracle_py_mod, backend)
+        oracle_imports = (*spec_extra_imports, spec_namespace)
+        oracle_opens = (*spec_extra_opens, spec_namespace)
         oracle_lean = print_module(
             oracle_ir,
-            extra_imports=(spec_namespace,),
-            extra_opens=(spec_namespace,),
+            extra_imports=oracle_imports,
+            extra_opens=oracle_opens,
         )
-        return spec_lean, oracle_lean
+        return SplitTranspileResult(
+            types_lean=types_lean, spec_lean=spec_lean, oracle_lean=oracle_lean
+        )
     except (LowerError, ValueError) as error:
         raise TranspileError(f"Verified core backend rejected source: {error}") from error
 
@@ -208,13 +264,14 @@ def _emit_split(
 def transpile_file_split(
     file_path: str | Path,
     *,
+    types_namespace: str = "GeneratedTypes",
     spec_namespace: str = "GeneratedSpec",
     oracle_namespace: str = "GeneratedOracle",
     emit_spec_suffix: bool = True,
     run_stage1: bool = True,
     backend: TranspileBackend = "verified",
-) -> tuple[str, str | None]:
-    """Check Python file and emit `(spec_lean, oracle_lean)` with `@oracle` defs separated."""
+) -> SplitTranspileResult:
+    """Check Python file and split into optional `GeneratedTypes`, pure `GeneratedSpec`, and optional `GeneratedOracle`."""
     if backend not in ("verified", "auto") and not isinstance(backend, NativeTranspiler):
         raise TranspileError(f"Unknown transpiler backend {backend!r}.")
     path = Path(file_path)
@@ -225,6 +282,7 @@ def transpile_file_split(
     return _emit_split(
         path.read_text(encoding="utf-8"),
         checked.effects,
+        types_namespace,
         spec_namespace,
         oracle_namespace,
         emit_spec_suffix,

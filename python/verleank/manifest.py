@@ -68,6 +68,7 @@ class ProjectManifest:
     idiomatic_spec: bool = True
     transpiler: TranspilerMode = "python"
     uses_pycompat: bool = False
+    has_types: bool = False
     targets: list[TargetSpec] = field(default_factory=list)
     specs: list[str] = field(default_factory=list)
     oracles: dict[str, str] = field(default_factory=dict)  # oracle_fn -> target_name
@@ -150,6 +151,7 @@ def dump_manifest(manifest: ProjectManifest) -> str:
         f"idiomatic_spec = {_toml_bool(manifest.idiomatic_spec)}",
         f"transpiler = {_toml_str(manifest.transpiler)}",
         f"uses_pycompat = {_toml_bool(manifest.uses_pycompat)}",
+        f"has_types = {_toml_bool(manifest.has_types)}",
         f"lean_pkg_name = {_toml_str(manifest.safe_pkg_name)}",
         f"specs = {_toml_str_list(manifest.specs)}",
     ]
@@ -253,6 +255,7 @@ def load_manifest(project_dir: Path) -> ProjectManifest:
         idiomatic_spec=bool(proj.get("idiomatic_spec", idiomatic_default)),
         transpiler=transpiler_mode,
         uses_pycompat=bool(proj.get("uses_pycompat", False)),
+        has_types=bool(proj.get("has_types", False)),
         targets=targets,
         specs=[str(s) for s in proj.get("specs", [])],
         oracles=oracles,

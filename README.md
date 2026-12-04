@@ -248,7 +248,8 @@ projects/<name>/
 └── lean/
     ├── lean-toolchain         # Pinned Lean v4.36.0
     ├── lakefile.toml          # References `verleank` & `plausible` via `[[require]] path`
-    ├── GeneratedSpec.lean     # [LOCKED] Pure `py2lean` spec (TCB; excludes `@oracle` functions)
+    ├── GeneratedTypes.lean    # [LOCKED] Pure shared ADTs (only emitted for custom dataclasses/unions)
+    ├── GeneratedSpec.lean     # [LOCKED] Pure `py2lean` spec (TCB; only `SpecEquiv` / `Challenge` import it)
     ├── GeneratedOracle.lean   # Non-TCB Lean `@oracle` defs for `DomainPBT` / `Sandbox` (if present)
     ├── Challenge.lean         # [LOCKED] Exact obligations (`Spec`, `SpecEquiv`, `Impl`, `*_correct`)
     ├── comparator.json        # [LOCKED] `lake comparator` config

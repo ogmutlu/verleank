@@ -750,6 +750,26 @@ def _has_while(stmts: list[LeanStmt]) -> bool:
     return False
 
 
+def print_types_module(
+    data: Sequence[LeanDataDecl],
+    *,
+    namespace: str = "GeneratedTypes",
+    doc: str = "",
+) -> str:
+    """Render pure Lean 4 ADT (`structure` / `inductive`) declarations with zero imports."""
+    parts: list[str] = []
+    if doc:
+        docs = doc.replace("/-", "/ -").replace("-/", "- /")
+        parts.extend(["/-!", docs, "-/", ""])
+    if namespace:
+        parts.append(f"namespace {_qualified(namespace)}")
+    for decl in data:
+        parts.extend(["", _print_data(decl)])
+    if namespace:
+        parts.extend(["", f"end {_qualified(namespace)}"])
+    return "\n".join(parts) + "\n"
+
+
 def print_module(
     m: LeanModule,
     *,

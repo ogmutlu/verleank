@@ -131,12 +131,15 @@ def naive_bound(n: int) -> int:
     assert manifest.targets[0].oracle == "naive_bound"
     assert manifest.targets[0].pbt_relation == "contract_and_status"
     assert (proj / "lean" / "GeneratedSpec.lean").exists()
+    assert not (proj / "lean" / "GeneratedTypes.lean").exists()
     assert (proj / "lean" / "GeneratedOracle.lean").exists()
     gen_spec_src = (proj / "lean" / "GeneratedSpec.lean").read_text(encoding="utf-8")
     gen_oracle_src = (proj / "lean" / "GeneratedOracle.lean").read_text(encoding="utf-8")
+    spec_stub_src = (proj / "lean" / "Spec.lean").read_text(encoding="utf-8")
     assert "naive_bound" not in gen_spec_src
     assert "naive_bound_spec" in gen_oracle_src
     assert "import GeneratedSpec" in gen_oracle_src
+    assert "import GeneratedSpec" not in spec_stub_src
     assert (proj / "lean" / "Challenge.lean").exists()
     assert (proj / "lean" / "SpecEquiv.lean").exists()
     pbt_src = (proj / "pbt" / "test_spec_pbt.py").read_text(encoding="utf-8")
@@ -163,6 +166,54 @@ def naive_bound(n: int) -> int:
     assert "find_bound_correct" in prompt_out
     assert "pbt/test_domain_pbt.py" in prompt_out
     assert "lean/DomainPBT.lean" in prompt_out
+
+
+def test_cli_splits_generated_types_for_custom_adts(tmp_path: Path) -> None:
+    """Custom ADTs emit locked `GeneratedTypes.lean`; `Spec.lean` & `Impl.lean` never import `GeneratedSpec`."""
+    proj = tmp_path / "adt_demo"
+    assert cli_main(["init", str(proj), "--from", "python"]) == 0
+    (proj / "spec" / "spec.py").write_text(
+        '''"""Boxed integer spec testing `GeneratedTypes.lean` split."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from pyspec import ensures, target
+
+
+@dataclass(frozen=True)
+class Box:
+    val: int
+
+
+@target(ffi=False)
+@ensures(lambda b, res: res.val == b.val + 1)
+def inc_box(b: Box) -> Box:
+    ...
+''',
+        encoding="utf-8",
+    )
+    assert cli_main(["sync", str(proj), "--no-compile"]) == 0
+
+    manifest = load_manifest(proj)
+    assert manifest.has_types is True
+    locks = load_locks(proj)
+    assert "lean/GeneratedTypes.lean" in locks.files
+
+    types_src = (proj / "lean" / "GeneratedTypes.lean").read_text(encoding="utf-8")
+    gen_spec_src = (proj / "lean" / "GeneratedSpec.lean").read_text(encoding="utf-8")
+    spec_stub = (proj / "lean" / "Spec.lean").read_text(encoding="utf-8")
+    impl_stub = (proj / "lean" / "Impl.lean").read_text(encoding="utf-8")
+
+    assert "structure Box where" in types_src
+    assert "import SpecCore" not in types_src
+    assert "import PyCompat" not in types_src
+    assert "import GeneratedTypes" in gen_spec_src
+    assert "structure Box where" not in gen_spec_src
+    assert "import GeneratedTypes" in spec_stub
+    assert "import GeneratedSpec" not in spec_stub
+    assert "import Spec" in impl_stub
+    assert "import GeneratedSpec" not in impl_stub
 
 
 def test_cli_python_end_to_end_idiomatic_ffi_audit_and_anticheat(

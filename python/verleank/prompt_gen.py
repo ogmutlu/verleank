@@ -69,8 +69,12 @@ def render_agent_prompt(project_dir: Path, manifest: ProjectManifest) -> str:
     )
     if py_origin:
         lines.append("- `spec/spec.py` — user's original Python specification (SHA-256 locked)")
+        if manifest.has_types:
+            lines.append(
+                "- `lean/GeneratedTypes.lean` — shared ADT declarations from `spec/spec.py` (SHA-256 locked; import in `Spec.lean` instead of `GeneratedSpec.lean`)"
+            )
         lines.append(
-            "- `lean/GeneratedSpec.lean` — deterministic `py2lean` output (SHA-256 locked & re-transpile checked)"
+            "- `lean/GeneratedSpec.lean` — deterministic `py2lean` output (SHA-256 locked & re-transpile checked; only `SpecEquiv.lean` needs to import it)"
         )
     else:
         lines.append("- `lean/Spec.lean` — user's ground-truth Lean specification (SHA-256 locked)")
@@ -83,7 +87,7 @@ def render_agent_prompt(project_dir: Path, manifest: ProjectManifest) -> str:
         lines.extend(
             [
                 "1. **`lean/Spec.lean`** — Write a clean, human-auditable **idiomatic Lean 4 specification**:",
-                "   - Keep `Spec.lean` **pure functional / declarative** (`Array.any`, `Array.all`, structural recursion, `match`, clean `Prop`s).",
+                "   - Keep `Spec.lean` **pure functional / declarative** (`Array.any`, `Array.all`, structural recursion, `match`, clean `Prop`s) and do **not** import `GeneratedSpec` (import `GeneratedTypes` if custom ADTs exist).",
                 "   - Avoid `Id.run do` + `let mut` + imperative loops in `Spec.lean` (straight-line monadic `do` with `←` on `Option`/`Except` is fine when clearer).",
                 "   - Keep imports minimal (avoid pulling in unneeded helper libraries; `SpecCore` is fine when a predicate genuinely matches, e.g. `Sorted` / `Perm`).",
                 "   - Use the exact same parameter/result signatures as `GeneratedSpec` for `Spec.<target>_pre`, `Spec.<target>_post`, and/or `Spec.<target>_spec` so biconditional equivalence theorems type-check cleanly.",

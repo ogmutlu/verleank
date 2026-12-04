@@ -403,6 +403,8 @@ def _render_equiv_and_axiom_audit_file(manifest: ProjectManifest) -> tuple[str, 
     decls_to_audit: list[str] = []
 
     if manifest.origin == "python" and manifest.idiomatic_spec:
+        if manifest.has_types:
+            lines.append("open GeneratedTypes")
         lines.append("open GeneratedSpec")
         if manifest.uses_pycompat:
             lines.append("open PyCompat")
@@ -466,8 +468,14 @@ def audit_project(
     tcb = report.tcb
     if manifest.origin == "python":
         gen_path = lean_dir / "GeneratedSpec.lean"
+        types_path = lean_dir / "GeneratedTypes.lean"
         tcb.tcb_files = [
             ("spec/spec.py", _count_lines(proj_dir / "spec" / "spec.py")),
+            *(
+                [("lean/GeneratedTypes.lean", _count_lines(types_path))]
+                if manifest.has_types or types_path.exists()
+                else []
+            ),
             ("lean/GeneratedSpec.lean", _count_lines(gen_path)),
             ("lean/Challenge.lean", _count_lines(lean_dir / "Challenge.lean")),
         ]
@@ -531,33 +539,47 @@ def audit_project(
     if manifest.origin == "python":
         spec_py = proj_dir / "spec" / "spec.py"
         gen_lean = lean_dir / "GeneratedSpec.lean"
+        types_lean = lean_dir / "GeneratedTypes.lean"
         try:
             backend = resolve_transpiler_backend(transpiler_mode, proj_dir)
-            re_emitted, _re_oracle = transpile_file_split(
+            split = transpile_file_split(
                 spec_py,
+                types_namespace="GeneratedTypes",
                 spec_namespace="GeneratedSpec",
                 oracle_namespace="GeneratedOracle",
                 run_stage1=run_stage1,
                 backend=backend,
             )
-            on_disk = gen_lean.read_text(encoding="utf-8") if gen_lean.exists() else ""
-            if re_emitted == on_disk:
+            on_disk_spec = gen_lean.read_text(encoding="utf-8") if gen_lean.exists() else ""
+            spec_match = split.spec_lean == on_disk_spec
+            if split.types_lean is not None:
+                on_disk_types = types_lean.read_text(encoding="utf-8") if types_lean.exists() else ""
+                types_match = split.types_lean == on_disk_types
+            else:
+                types_match = not types_lean.exists()
+            if spec_match and types_match:
+                types_note = " + `lean/GeneratedTypes.lean`" if split.types_lean is not None else ""
                 report.checks.append(
                     AuditCheck(
                         name="retranspile_determinism",
                         passed=True,
                         summary=(
                             f"Re-running checker + py2lean ({transpiler_mode} backend) "
-                            "matches `lean/GeneratedSpec.lean` byte-for-byte."
+                            f"matches `lean/GeneratedSpec.lean`{types_note} byte-for-byte."
                         ),
                     )
                 )
             else:
+                drifted = []
+                if not spec_match:
+                    drifted.append("`lean/GeneratedSpec.lean`")
+                if not types_match:
+                    drifted.append("`lean/GeneratedTypes.lean`")
                 report.checks.append(
                     AuditCheck(
                         name="retranspile_determinism",
                         passed=False,
-                        summary="`lean/GeneratedSpec.lean` drifted from `spec/spec.py`.",
+                        summary=f"{' and '.join(drifted)} drifted from `spec/spec.py`.",
                     )
                 )
         except Exception as exc:  # noqa: BLE001
