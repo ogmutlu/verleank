@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import fields, is_dataclass
+
 from pyspec.transpiler_core import (
     CmpEq,
     CmpGe,
@@ -45,11 +47,25 @@ from pyspec.transpiler_core import (
     LTNamed,
     LTOption,
     LTPair,
+    LTProp,
     LTStr,
     LTUnit,
     LeanDataDecl,
     LeanExpr,
     LeanFunc,
+    LeanLogicDecl,
+    LeanParam,
+    LogicArm,
+    LogicBind,
+    LogicBool,
+    LogicCall,
+    LogicExpr,
+    LogicInt,
+    LogicMatch,
+    LogicName,
+    LogicOp,
+    LogicStr,
+    lower_type,
     LeanModule,
     LeanMonadicOp,
     LeanStmt,
@@ -84,6 +100,10 @@ from pyspec.transpiler_core import (
     PrimTuple,
     PrimTupleGet,
     PrimUnit,
+    PrimDecide,
+    PrimOptionToInt,
+    PrimProvenIndex,
+    PrimToNat,
     PurePrimitive,
     PyBinOp,
     PyPattern,
@@ -162,14 +182,14 @@ LEAN_RESERVED_KEYWORDS: frozenset[str] = frozenset(
 )
 
 
-def _ident(name: str) -> str:
+def _lean_ident(name: str) -> str:
     if name in LEAN_RESERVED_KEYWORDS or name in {"_", "Prop", "Type", "Sort", "true", "false"}:
         return f"«{name}»"
     return name
 
 
 def _qualified(name: str) -> str:
-    return ".".join(_ident(part) for part in name.split("."))
+    return ".".join(_lean_ident(part) for part in name.split("."))
 
 
 def _nested_array_termination(param: str) -> list[str]:
@@ -200,6 +220,8 @@ def print_type(t: LeanType) -> str:
             return "String"
         case LTUnit():
             return "Unit"
+        case LTProp():
+            return "Prop"
         case LTArray(elem):
             return f"Array ({print_type(elem)})"
         case LTOption(elem):
@@ -252,7 +274,7 @@ def print_expr(e: LeanExpr) -> str:
         case LENone():
             return "none"
         case LEVar(name):
-            return _ident(name)
+            return _lean_ident(name)
         case LEBinOp(op, left, right):
             return f"({print_expr(left)} {_print_binop(op)} {print_expr(right)})"
         case LEUnOp(op, operand):
@@ -315,7 +337,7 @@ def _print_primitive(op: PurePrimitive, args: list[str]) -> str:
         case PrimCtor(name, order):
             return _application(_qualified(name), [args[i] for i in order])
         case PrimField(name, _):
-            return f"({args[0]}).{_ident(name)}"
+            return f"({args[0]}).{_lean_ident(name)}"
         case PrimConcat():
             return f"(({args[0]}) ++ ({args[1]}))"
         case PrimStrInt():
@@ -324,6 +346,19 @@ def _print_primitive(op: PurePrimitive, args: list[str]) -> str:
             return f'(if {args[0]} then "True" else "False")'
         case PrimSome():
             return f"(some ({args[0]}))"
+        case PrimToNat():
+            return f"(Int.toNat ({args[0]}))"
+        case PrimOptionToInt():
+            return f"(({args[0]}).map (fun n => (n : Int)))"
+        case PrimDecide():
+            return f"(decide ({args[0]}))"
+        case PrimProvenIndex():
+            arr, idx = args
+            return (
+                f"((({arr})[Int.toNat ({idx})]?).get "
+                f"(by have hi : Int.toNat ({idx}) < ({arr}).size := "
+                "(by simp_all only [Bool.or_eq_true, decide_eq_true_eq, not_or]; omega); simp [hi]))"
+            )
         case PrimUnit():
             return "()"
         case PrimLiteralIndex(index):
@@ -347,9 +382,9 @@ def _print_pattern(pat: PyPattern, rename: dict[str, str]) -> str:
         case PatWildcard():
             return "_"
         case PatCapture(name):
-            return rename.get(name, _ident(name))
+            return rename.get(name, _lean_ident(name))
         case PatAs(pattern, name):
-            return f"{rename.get(name, _ident(name))}@({_print_pattern(pattern, rename)})"
+            return f"{rename.get(name, _lean_ident(name))}@({_print_pattern(pattern, rename)})"
         case PatInt(value):
             return str(value) if value >= 0 else f"({value})"
         case PatBool(value):
@@ -374,7 +409,17 @@ def _print_monadic_op(op: LeanMonadicOp) -> str:
         case MOPyGet(arr, index):
             return f"pyGet ({print_expr(arr)}) ({print_expr(index)})"
         case MOPySet(arr, index, val):
-            return f"pySet {_ident(arr)} ({print_expr(index)}) ({print_expr(val)})"
+            return f"pySet {_lean_ident(arr)} ({print_expr(index)}) ({print_expr(val)})"
+
+
+def _uses_proven_index(value: object) -> bool:
+    if isinstance(value, LEApply) and isinstance(value.op, PrimProvenIndex):
+        return True
+    if isinstance(value, (tuple, list)):
+        return any(_uses_proven_index(item) for item in value)
+    if is_dataclass(value):
+        return any(_uses_proven_index(getattr(value, f.name)) for f in fields(value))
+    return False
 
 
 def _print_stmts(stmts: list[LeanStmt], indent: int, defined: set[str]) -> list[str]:
@@ -384,21 +429,21 @@ def _print_stmts(stmts: list[LeanStmt], indent: int, defined: set[str]) -> list[
         match s:
             case LSBind(target, op):
                 if isinstance(op, MOPySet):
-                    out.append(f"{pad}{_ident(target)} ← {_print_monadic_op(op)}")
+                    out.append(f"{pad}{_lean_ident(target)} ← {_print_monadic_op(op)}")
                 else:
                     defined.add(target)
-                    out.append(f"{pad}let {_ident(target)} ← {_print_monadic_op(op)}")
+                    out.append(f"{pad}let {_lean_ident(target)} ← {_print_monadic_op(op)}")
             case LSAssign(name, val):
                 if name in defined:
-                    out.append(f"{pad}{_ident(name)} := {print_expr(val)}")
+                    out.append(f"{pad}{_lean_ident(name)} := {print_expr(val)}")
                 else:
                     defined.add(name)
-                    out.append(f"{pad}let mut {_ident(name)} := {print_expr(val)}")
+                    out.append(f"{pad}let mut {_lean_ident(name)} := {print_expr(val)}")
             case LSPush(arr, val):
-                out.append(f"{pad}{_ident(arr)} := {_ident(arr)}.push ({print_expr(val)})")
+                out.append(f"{pad}{_lean_ident(arr)} := {_lean_ident(arr)}.push ({print_expr(val)})")
             case LSBool(target, skip_value, left, right_stmts, right):
                 defined.add(target)
-                out.append(f"{pad}let {_ident(target)} ← do")
+                out.append(f"{pad}let {_lean_ident(target)} ← do")
                 if skip_value:
                     out.append(f"{pad}  if {print_expr(left)} then")
                     out.append(f"{pad}    pure true")
@@ -410,7 +455,8 @@ def _print_stmts(stmts: list[LeanStmt], indent: int, defined: set[str]) -> list[
                 out.extend(_print_stmts(right_stmts, indent + 4, set(defined)))
                 out.append(f"{pad}    pure {print_expr(right)}")
             case LSIf(cond, then_body, else_body):
-                out.append(f"{pad}if {print_expr(cond)} then")
+                fact = "«pyverean bounds» : " if _uses_proven_index((then_body, else_body)) else ""
+                out.append(f"{pad}if {fact}{print_expr(cond)} then")
                 out.extend(_print_stmts(then_body, indent + 2, set(defined)) or [f"{pad}  pure ()"])
                 if else_body:
                     out.append(f"{pad}else")
@@ -418,27 +464,32 @@ def _print_stmts(stmts: list[LeanStmt], indent: int, defined: set[str]) -> list[
                         _print_stmts(else_body, indent + 2, set(defined)) or [f"{pad}  pure ()"]
                     )
             case LSForRange(var, lo, hi, body):
-                lo_var = f"_{var}_lo" if f"_{var}_lo" not in defined else f"«range {var} lower»"
-                off = f"_{var}_off" if f"_{var}_off" not in defined else f"«range {var} offset»"
-                out.append(f"{pad}let {lo_var} : Int := ({print_expr(lo)})")
-                out.append(
-                    f"{pad}for {off} in [0:Int.toNat (({print_expr(hi)}) - {lo_var})] do"
-                )
+                if isinstance(lo, LEInt) and lo.value == 0:
+                    off = f"_{var}_nat" if f"_{var}_nat" not in defined else f"«range {var} offset»"
+                    bound = print_expr(hi)
+                    value = f"({off} : Int)"
+                else:
+                    lo_var = f"_{var}_lo" if f"_{var}_lo" not in defined else f"«range {var} lower»"
+                    off = f"_{var}_off" if f"_{var}_off" not in defined else f"«range {var} offset»"
+                    out.append(f"{pad}let {lo_var} : Int := ({print_expr(lo)})")
+                    bound = f"({print_expr(hi)}) - {lo_var}"
+                    value = f"{lo_var} + ({off} : Int)"
+                out.append(f"{pad}for {off} in [0:Int.toNat ({bound})] do")
                 if var in defined:
-                    bind = f"{_ident(var)} :="
+                    bind = f"{_lean_ident(var)} :="
                 else:
                     mutable = "mut " if var in _mutated_vars(body) else ""
-                    bind = f"let {mutable}{_ident(var)} : Int :="
-                out.append(f"{pad}  {bind} {lo_var} + ({off} : Int)")
+                    bind = f"let {mutable}{_lean_ident(var)} : Int :="
+                out.append(f"{pad}  {bind} {value}")
                 out.extend(_print_stmts(body, indent + 2, set(defined) | {var}) or [f"{pad}  pure ()"])
             case LSForElem(var, items, body):
                 if var in defined or var in _mutated_vars(body):
                     elem = f"«element {var}»"
                     out.append(f"{pad}for {elem} in {print_expr(items)} do")
-                    bind = f"{_ident(var)} :=" if var in defined else f"let mut {_ident(var)} :="
+                    bind = f"{_lean_ident(var)} :=" if var in defined else f"let mut {_lean_ident(var)} :="
                     out.append(f"{pad}  {bind} {elem}")
                 else:
-                    out.append(f"{pad}for {_ident(var)} in {print_expr(items)} do")
+                    out.append(f"{pad}for {_lean_ident(var)} in {print_expr(items)} do")
                 out.extend(_print_stmts(body, indent + 2, set(defined) | {var}) or [f"{pad}  pure ()"])
             case LSMatch(subject, arms):
                 out.append(f"{pad}match {print_expr(subject)} with")
@@ -449,7 +500,7 @@ def _print_stmts(stmts: list[LeanStmt], indent: int, defined: set[str]) -> list[
                     out.append(f"{pad}| {_print_pattern(pattern, rename)} =>")
                     arm_lines: list[str] = []
                     for name in sorted(rebind):
-                        bind = f"{_ident(name)} :=" if name in defined else f"let mut {_ident(name)} :="
+                        bind = f"{_lean_ident(name)} :=" if name in defined else f"let mut {_lean_ident(name)} :="
                         arm_lines.append(f"{pad}  {bind} {rename[name]}")
                     arm_lines.extend(_print_stmts(body, indent + 2, set(defined) | captures))
                     out.extend(arm_lines or [f"{pad}  pure ()"])
@@ -495,15 +546,20 @@ def _mutated_vars(stmts: list[LeanStmt]) -> set[str]:
 
 
 def print_func(f: LeanFunc) -> str:
-    params = " ".join(f"({_ident(p.name)} : {print_type(p.ty)})" for p in f.params)
+    params = " ".join(f"({_lean_ident(p.name)} : {print_type(p.ty)})" for p in f.params)
     ret = print_type(f.ret_ty)
     head = "do" if f.is_fallible else "Id.run do"
     defined = {p.name for p in f.params}
     mutated = _mutated_vars(f.body)
-    lines = [f"def {_ident(f.name + '_spec')} {params} : {ret} := {head}"]
+    name = _lean_ident(f.emitted_name or f"{f.name}_spec")
+    lines = _doc(f.doc)
+    if not f.is_fallible and not f.variants and len(f.body) == 1 and isinstance(f.body[0], LSReturn):
+        lines.extend([f"def {name} {params} : {ret} :=", f"  {print_expr(f.body[0].val)}"])
+        return "\n".join(lines)
+    lines.append(f"def {name} {params} : {ret} := {head}")
     for p in f.params:
         if p.name in mutated:
-            lines.append(f"  let mut {_ident(p.name)} := {_ident(p.name)}")
+            lines.append(f"  let mut {_lean_ident(p.name)} := {_lean_ident(p.name)}")
     lines.extend(_print_stmts(f.body, 2, defined))
     if f.variants:
         ((binds, measure),) = f.variants
@@ -521,19 +577,158 @@ def print_func(f: LeanFunc) -> str:
 
 
 def _print_data(data: LeanDataDecl) -> str:
-    name = _ident(data.name)
+    name = _lean_ident(data.name)
     if data.is_sum:
         lines = [f"inductive {name} where"]
         for ctor in data.constructors:
-            fields = "".join(f" ({_ident(f.name)} : {print_type(f.ty)})" for f in ctor.fields)
-            lines.append(f"  | {_ident(ctor.name)}{fields}")
+            fields = "".join(f" ({_lean_ident(f.name)} : {print_type(f.ty)})" for f in ctor.fields)
+            lines.append(f"  | {_lean_ident(ctor.name)}{fields}")
     else:
         lines = [f"structure {name} where"]
         lines.extend(
-            f"  {_ident(f.name)} : {print_type(f.ty)}"
+            f"  {_lean_ident(f.name)} : {print_type(f.ty)}"
             for f in data.constructors[0].fields
         )
     lines.append("  deriving Repr, DecidableEq" if data.derives_decidable_eq else "  deriving Repr, BEq")
+    return "\n".join([*_doc(data.doc), *lines])
+
+
+_LOGIC_INFIX = {
+    "and": "∧", "or": "∨", "implies": "→", "iff": "↔",
+    "eq": "=", "ne": "≠", "lt": "<", "le": "≤", "gt": ">", "ge": "≥",
+    "add": "+", "sub": "-", "mul": "*", "concat": "++", "mem": "∈", "not_mem": "∉",
+}
+
+
+def _doc(doc: str) -> list[str]:
+    if not doc:
+        return []
+    cleaned = doc.replace("/-", "/ -").replace("-/", "- /")
+    if "\n" not in cleaned:
+        return [f"/-- {cleaned} -/"]
+    return ["/--", *cleaned.splitlines(), "-/"]
+
+
+def _print_logic(expr: LogicExpr, indent: int = 2) -> str:
+    match expr:
+        case LogicName(name):
+            return _qualified(name)
+        case LogicInt(value):
+            return print_expr(LEInt(value))
+        case LogicStr(value):
+            return print_expr(LEStr(value))
+        case LogicBool(value, prop):
+            if prop:
+                return "True" if value else "False"
+            return "true" if value else "false"
+        case LogicCall(name, args):
+            return _application(_qualified(name), [_print_logic(arg, indent) for arg in args])
+        case LogicOp(kind, terms):
+            args = [_print_logic(arg, indent) for arg in terms]
+            if kind in _LOGIC_INFIX:
+                if len(args) == 1:
+                    return args[0]
+                return "(" + f" {_LOGIC_INFIX[kind]} ".join(f"({a})" for a in args) + ")"
+            match kind:
+                case "none":
+                    return "none"
+                case "field":
+                    return f"({args[0]}).{args[1]}"
+                case "array":
+                    return "#[" + ", ".join(args) + "]"
+                case "tuple":
+                    return _print_primitive(PrimTuple(), args)
+                case "not":
+                    return f"(¬ ({args[0]}))"
+                case "bool_not":
+                    return f"(!({args[0]}))"
+                case "neg":
+                    return f"(-({args[0]}))"
+                case "len":
+                    return f"(({args[0]}).size : Int)"
+                case "int_cast":
+                    return f"(({args[0]}) : Int)"
+                case "option_int":
+                    return _print_primitive(PrimOptionToInt(), args)
+                case "index":
+                    return f"(({args[0]})[Int.toNat ({args[1]})]!)"
+                case "index_from_end":
+                    return f"(({args[0]})[({args[0]}).size - {args[1]}]!)"
+                case "slice":
+                    return _application("pySlice", args)
+                case "if":
+                    return f"(if {args[0]} then {args[1]} else {args[2]})"
+            raise ValueError(f"Unknown logical operation {kind!r}")
+        case LogicBind(kind, params, typed, body):
+            if typed:
+                binder = " ".join(f"({_lean_ident(p.name)} : {print_type(lower_type(p.ty))})" for p in params)
+            else:
+                binder = " ".join(_lean_ident(p.name) for p in params)
+            term = _print_logic(body, indent)
+            if kind == "lambda":
+                return f"(fun {binder} => {term})"
+            quantifier = "∀" if kind == "forall" else "∃"
+            return f"({quantifier} {binder}, {term})"
+        case LogicMatch(subject, arms):
+            pad = " " * indent
+            cases = [f"(match {_print_logic(subject, indent)} with"]
+            for arm in arms:
+                if not isinstance(arm, LogicArm):
+                    raise ValueError("A logical match requires structured arms")
+                body = _print_logic(arm.body, indent + 2)
+                cases.append(f"{pad}| {_print_pattern(arm.pattern, {})} =>\n{pad}  {body}")
+            cases[-1] += ")"
+            return "\n".join(cases)
+        case LogicArm():
+            raise ValueError("A logical arm must appear in a match")
+
+
+def _logical_names(expr: LogicExpr) -> set[str]:
+    match expr:
+        case LogicName(name):
+            return {name}
+        case LogicCall(name, args):
+            return {name}.union(*(_logical_names(arg) for arg in args))
+        case LogicOp(_, args):
+            return set().union(*(_logical_names(arg) for arg in args))
+        case LogicBind(_, params, _, body):
+            return _logical_names(body) - {p.name for p in params}
+        case LogicMatch(subject, arms):
+            return _logical_names(subject) | set().union(*(_logical_names(a) for a in arms))
+        case LogicArm(pattern, body):
+            return _logical_names(body) - _pattern_names(pattern)
+        case _:
+            return set()
+
+
+def _logical_params(params: list[LeanParam], used: set[str]) -> str:
+    names = {param.name for param in params}
+    binders: list[str] = []
+    for i, p in enumerate(params):
+        unused = f"_{p.name}" if f"_{p.name}" not in names else f"__pyspec_unused_{i}"
+        name = p.name if p.name in used else unused
+        binders.append(f" ({_lean_ident(name)} : {print_type(p.ty)})")
+    return "".join(binders)
+
+
+def _print_logical(decl: LeanLogicDecl) -> str:
+    lines = _doc(decl.doc)
+    name = _lean_ident(decl.name)
+    if decl.kind == "inductive":
+        signature = " → ".join([*(print_type(p.ty) for p in decl.params), "Prop"])
+        lines.append(f"inductive {name} : {signature} where")
+        for rule in decl.rules:
+            terms = [*rule.premises, rule.conclusion]
+            names = set().union(*(_logical_names(t) for t in terms))
+            params = _logical_params(rule.params, names)
+            formula = " → ".join(f"({_print_logic(t)})" for t in terms)
+            lines.append(f"  | {_lean_ident(rule.name)}{params} : {formula}")
+    else:
+        if decl.kind not in {"def", "abbrev"}:
+            raise ValueError(f"Unknown logical declaration kind {decl.kind!r}")
+        params = _logical_params(decl.params, _logical_names(decl.body))
+        lines.append(f"{decl.kind} {name}{params} : {print_type(decl.ret_ty)} :=")
+        lines.append(f"  {_print_logic(decl.body)}")
     return "\n".join(lines)
 
 
@@ -560,6 +755,9 @@ def print_module(m: LeanModule) -> str:
     if m.imports_pycompat:
         parts.append("import PyCompat")
     parts.append("")
+    if m.doc:
+        docs = m.doc.replace("/-", "/ -").replace("-/", "- /")
+        parts.extend(["/-!", docs, "-/", ""])
     if intrinsic:
         parts.extend(["set_option experimental.intrinsic true", ""])
     if m.name:
@@ -569,12 +767,18 @@ def print_module(m: LeanModule) -> str:
     parts.append(f"open {opens}")
     for data in m.data:
         parts.extend(["", _print_data(data)])
-    for f in m.funcs:
+    logical: dict[int, list[LeanLogicDecl]] = {}
+    for decl in m.logic:
+        logical.setdefault(decl.before_func, []).append(decl)
+    for i, f in enumerate(m.funcs):
+        for decl in logical.get(i, []):
+            parts.extend(["", _print_logical(decl)])
         parts.extend(["", print_func(f)])
-        if m.name == "GeneratedSpecs.TranspilerCore" and f.name in {
-            "stmt_is_fallible", "stmt_uses_pycompat", "lower_stmt",
-        }:
-            parts.extend(_nested_array_termination("s"))
+        if f.name in {"stmt_is_fallible", "stmt_uses_pycompat", "lower_stmt"} and f.params:
+            if f.params[0].ty == LTNamed("PyStmt"):
+                parts.extend(_nested_array_termination(f.params[0].name))
+    for decl in logical.get(len(m.funcs), []):
+        parts.extend(["", _print_logical(decl)])
     if m.name:
         parts.append("")
         parts.append(f"end {_qualified(m.name)}")

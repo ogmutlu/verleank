@@ -36,22 +36,23 @@ inductive SatResult where
 
 /-- All variable indices in `cnf` lie in `[0, cnf.num_vars)`. -/
 def valid_cnf (cnf : CNF) : Bool := Id.run do
-  if ((decide ((cnf.num_vars) < (0)))) then
+  if (decide (((cnf).num_vars) < (0))) then
     return false
-  for clause in cnf.clauses do
+  for clause in (cnf).clauses do
     for lit in clause do
-      if ((((decide ((lit.var) < (0))))) || (((decide ((lit.var) ≥ (cnf.num_vars)))))) then
+      if ((decide (((lit).var) < (0))) || (decide (((lit).var) ≥ ((cnf).num_vars)))) then
         return false
   return true
 
 /-- Evaluate a single literal under a total Boolean assignment. -/
 def eval_lit (lit : Lit) (assign : Array (Bool)) : Bool := Id.run do
-  if ((((decide ((lit.var) < (0))))) || (((decide ((lit.var) ≥ (((assign).size : Int))))))) then
+  if «pyverean bounds» : ((decide (((lit).var) < (0))) || (decide (((lit).var) ≥ (((assign).size : Int))))) then
     return false
-  let mut val : Bool := (assign[Int.toNat (lit.var)]!)
-  if lit.neg then
-    return (!(val))
-  return val
+  else
+    let mut val := ((((assign)[Int.toNat ((lit).var)]?).get (by have hi : Int.toNat ((lit).var) < (assign).size := (by simp_all only [Bool.or_eq_true, decide_eq_true_eq, not_or]; omega); simp [hi])) : Bool)
+    if (lit).neg then
+      return (!(val))
+    return val
 
 /-- A clause (disjunction) is satisfied iff at least one literal is True. -/
 def eval_clause (clause : Array (Lit)) (assign : Array (Bool)) : Bool := Id.run do
@@ -62,21 +63,21 @@ def eval_clause (clause : Array (Lit)) (assign : Array (Bool)) : Bool := Id.run 
 
 /-- A CNF formula (conjunction) is satisfied iff every clause is satisfied. -/
 def eval_cnf (cnf : CNF) (assign : Array (Bool)) : Bool := Id.run do
-  for clause in cnf.clauses do
+  for clause in (cnf).clauses do
     if (!((eval_clause (clause) (assign)))) then
       return false
   return true
 
 /-- Top-level SAT contract: sound witness on `Sat`, complete refutation on `Unsat`. -/
 def valid_sat_result (cnf : CNF) (res : SatResult) : Prop :=
-  match res with
-  | SatResult.Sat model =>
-    ((((((model).size : Int)) = (cnf.num_vars))) ∧ ((eval_cnf (cnf) (model)) = true))
+  (match res with
+  | (SatResult.Sat (model)) =>
+    ((((((model).size : Int)) = ((cnf).num_vars))) ∧ ((((eval_cnf (cnf) (model))) = (true))))
   | SatResult.Unsat =>
-    (∀ (a : Array (Bool)), ((((((a).size : Int)) = (cnf.num_vars))) → (¬ ((eval_cnf (cnf) (a)) = true))))
+    (∀ (a : Array (Bool)), ((((((a).size : Int)) = ((cnf).num_vars))) → ((¬ ((((eval_cnf (cnf) (a))) = (true))))))))
 
 def solve_sat_pre (cnf : CNF) : Prop :=
-  ((valid_cnf (cnf)) = true)
+  (((valid_cnf (cnf))) = (true))
 
 /-- Top-level SAT solver entry point: returns `Sat(model)` or `Unsat()`. -/
 def solve_sat_post (cnf : CNF) (res : SatResult) : Prop :=
@@ -84,24 +85,28 @@ def solve_sat_post (cnf : CNF) (res : SatResult) : Prop :=
 
 /-- Exhaustively enumerate all `2^(num_vars - len(assign))` assignments. -/
 def _search_brute_spec (cnf : CNF) (assign : Array (Bool)) : SatResult := Id.run do
-  if ((decide ((((assign).size : Int)) ≥ (cnf.num_vars)))) then
+  if (decide ((((assign).size : Int)) ≥ ((cnf).num_vars))) then
     if (eval_cnf (cnf) (assign)) then
       return (SatResult.Sat (assign))
     return SatResult.Unsat
-  let mut left : Array (Bool) := assign
+  let mut left := (assign : Array (Bool))
   left := left.push (false)
   match (_search_brute_spec (cnf) (left)) with
-  | SatResult.Sat model =>
+  | (SatResult.Sat (model)) =>
     return (SatResult.Sat (model))
   | SatResult.Unsat =>
-    let mut right : Array (Bool) := assign
+    let mut right := (assign : Array (Bool))
     right := right.push (true)
     return (_search_brute_spec (cnf) (right))
-termination_by Int.toNat ((cnf.num_vars - ((assign).size : Int)))
-decreasing_by all_goals (try simp only [decide_eq_true_eq, Array.size_push] at *; omega)
+termination_by Int.toNat (((cnf).num_vars - ((assign).size : Int)))
+decreasing_by
+  all_goals
+    try simp only [decide_eq_true_eq] at *
+    try simp only [Array.size_push] at *
+    omega
 
 def brute_force_sat_pre (cnf : CNF) : Prop :=
-  ((valid_cnf (cnf)) = true)
+  (((valid_cnf (cnf))) = (true))
 
 def brute_force_sat_post (cnf : CNF) (res : SatResult) : Prop :=
   (valid_sat_result (cnf) (res))

@@ -31,6 +31,7 @@ from hypothesis.strategies import SearchStrategy
 
 from pyspec.ast_lower import lower_source_to_pyir
 from pyspec.checker import check_ast
+from pyspec.decorators import get_metadata
 from pyspec.lean_printer import print_module
 from pyspec.transpiler import TranspileError, transpile_source, transpile_verified_source
 from pyspec.transpiler_core import (
@@ -52,6 +53,10 @@ from pyspec.transpiler_core import (
     PatStr,
     PatWildcard,
     PrimConcat,
+    PrimDecide,
+    PrimOptionToInt,
+    PrimProvenIndex,
+    PrimToNat,
     PrimCtor,
     PrimField,
     PrimLiteralIndex,
@@ -284,6 +289,12 @@ def _primitive(op: PurePrimitive, values: list[Any]) -> Any:
             return None
         case PrimLiteralIndex(index):
             return values[0][index]
+        case PrimToNat():
+            return max(values[0], 0)
+        case PrimDecide() | PrimOptionToInt():
+            return values[0]
+        case PrimProvenIndex():
+            return values[0][values[1]]
 
 
 def _match(pat: PyPattern, v: Any) -> dict[str, Any] | None:
@@ -1329,8 +1340,62 @@ def _expected_lean_repr(res: EvalRes, *, fallible: bool) -> str:
     return str(res.val)
 
 
+def test_step0_declarative_contracts_match_python() -> None:
+    src = """
+from pyspec import ensures, iff, requires
+from pyspec.predicates import forall_in_range, sorted_list
+
+@requires(lambda items, bound: sorted_list(items) and 0 <= bound)
+@ensures(lambda items, bound, result:
+    iff(result, forall_in_range(items, 0, len(items), lambda item: item <= bound)))
+def bounded(xs: list[int], limit: int) -> bool:
+    for x in xs:
+        if x > limit:
+            return False
+    return True
+"""
+    if shutil.which("lake") is None:
+        pytest.skip("lake not available in current PATH")
+    compiled = transpile_verified_source(src, namespace="ContractPbt")
+    ns: dict[str, Any] = {}
+    exec(src, ns)
+    metadata = get_metadata(ns["bounded"])
+    rows: list[tuple[list[int], int, bool, bool, bool]] = []
+
+    @settings(max_examples=35, derandomize=True, database=None)
+    @given(
+        xs=st.lists(st.integers(-8, 8), max_size=6),
+        limit=st.integers(-8, 8),
+        answer=st.booleans(),
+    )
+    def gather(xs: list[int], limit: int, answer: bool) -> None:
+        pre = metadata.requires[0].predicate(xs, limit)
+        post = metadata.ensures[0].predicate(xs, limit, answer)
+        assert isinstance(pre, bool) and isinstance(post, bool)
+        rows.append((xs, limit, answer, pre, post))
+
+    gather()
+    examples = []
+    for xs, limit, answer, pre, post in rows:
+        args = f"{_fmt_lean_int_arr(xs)} {_fmt_lean_int(limit)}"
+        p, q = ("" if pre else "¬ "), ("" if post else "¬ ")
+        examples.extend([
+            f"example : {p}(ContractPbt.bounded_pre {args}) := by unfold ContractPbt.bounded_pre; decide",
+            f"example : {q}(ContractPbt.bounded_post {args} {str(answer).lower()}) := "
+            f"by unfold ContractPbt.bounded_post; decide",
+        ])
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".lean", encoding="utf-8") as file:
+        file.write(compiled + "\n".join(examples) + "\n")
+        file.flush()
+        run = subprocess.run(
+            ["lake", "env", "lean", file.name], cwd=LEAN_DIR, check=False,
+            capture_output=True, text=True, timeout=120,
+        )
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
 def test_step2_transpiler_verified_and_auto_backends() -> None:
-    """`transpile_verified_source` & `backend='auto'` route verified `PyIR` cleanly and reject Slice 2."""
+    """`transpile_verified_source` & `backend='auto'` route code and contracts through the same verified IR."""
     pure_src = """
 def sum_range_lo(x: int) -> int:
     total: int = 0
@@ -1348,7 +1413,6 @@ def sum_range_lo(x: int) -> int:
     assert "import PyCompat" not in lean_verified
     assert "let _i_lo : Int :=" in lean_verified
 
-    # Slice 2 construct (`@requires`) MUST be rejected by `backend="verified"` and fall back in `auto`
     contract_src = """
 from pyspec import requires
 
@@ -1356,13 +1420,22 @@ from pyspec import requires
 def id_nonneg(x: int) -> int:
     return x
 """
-    with pytest.raises(TranspileError, match="Verified core backend rejected source"):
-        transpile_verified_source(contract_src, namespace="ContractDemo", run_stage1=True)
+    strict = transpile_verified_source(contract_src, namespace="ContractDemo", run_stage1=True)
+    default = transpile_source(contract_src, namespace="ContractDemo", run_stage1=True)
+    assert strict == default
+    assert "def id_nonneg_pre" in strict
+    assert "def id_nonneg_spec" in strict
 
-    fallback = transpile_source(
-        contract_src, namespace="ContractDemo", run_stage1=True, backend="auto"
-    )
-    assert "def id_nonneg_pre" in fallback
+
+def test_verified_emitter_rejects_mutation_during_element_iteration() -> None:
+    src = '''
+def mutate(xs: list[int]) -> int:
+    for x in xs:
+        xs.append(x)
+    return 0
+'''
+    with pytest.raises(TranspileError, match="during iteration"):
+        transpile_source(src)
 
 
 def test_step2_end_to_end_verified_backend_vs_cpython_in_lean4() -> None:
@@ -1452,6 +1525,34 @@ def pure_indexed_match(x: int) -> int:
             [[12], [-9]],
         ),
         (
+            "guarded_match",
+            """
+from dataclasses import dataclass
+from typing import TypeAlias
+
+@dataclass(frozen=True)
+class A:
+    value: int
+
+@dataclass(frozen=True)
+class B:
+    pass
+
+Choice: TypeAlias = A | B
+
+def guarded_match(n: int, index: int) -> int:
+    xs: list[Choice] = [A(n), B()]
+    if index < 0 or index >= len(xs):
+        return -10
+    match xs[index]:
+        case A(value):
+            return value
+        case B():
+            return 0
+""",
+            [[2, 0], [2, 1], [2, 2], [2, -1]],
+        ),
+        (
             "while_sum",
             """
 from pyspec import variant
@@ -1479,7 +1580,7 @@ def while_sum(n: int, xs: list[int]) -> int:
     )
     @given(data=pyfunc_and_inputs_strategy())
     def _gather(data: tuple[PyFunc, list[Any]]) -> None:
-        if len(cases) >= 15:
+        if len(cases) >= 16:
             return
         fn, args = data
         src = _render_pyfunc_src(fn)
@@ -1510,7 +1611,7 @@ def while_sum(n: int, xs: list[int]) -> int:
 
     for fname, src, arg_sets in cases:
         emitted = transpile_verified_source(src, namespace=f"Mod_{fname}", run_stage1=False)
-        if fname == "pure_indexed_match":
+        if fname in {"pure_indexed_match", "guarded_match"}:
             assert "import PyCompat" not in emitted
         # Strip top-level imports (hoisted once at top of scratch file)
         body_lines = [

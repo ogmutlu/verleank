@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import ast
 import re
+from dataclasses import dataclass
 
 from pyspec.checker import (
     FunctionEffects,
+    _decorator_name,
     _extract_union_variants,
     _is_frozen_dataclass_decorator,
     _is_type_alias_ann,
+    check_ast,
 )
 
 from pyspec.transpiler_core import (
@@ -64,6 +67,7 @@ from pyspec.transpiler_core import (
     PTList,
     PTNamed,
     PTOption,
+    PTProp,
     PTPair,
     PTStr,
     PTUnit,
@@ -76,7 +80,21 @@ from pyspec.transpiler_core import (
     PatOr,
     PatStr,
     PatWildcard,
+    LogicArm,
+    LogicBind,
+    LogicBool,
+    LogicCall,
+    LogicExpr,
+    LogicInt,
+    LogicMatch,
+    LogicName,
+    LogicOp,
+    LogicStr,
     PrimConcat,
+    PrimDecide,
+    PrimOptionToInt,
+    PrimProvenIndex,
+    PrimToNat,
     PrimCtor,
     PrimField,
     PrimLiteralIndex,
@@ -89,6 +107,8 @@ from pyspec.transpiler_core import (
     PyBinOp,
     PyCtorDecl,
     PyDataDecl,
+    PyLogicDecl,
+    PyLogicRule,
     PyPattern,
     PyCmpOp,
     PyErrKind,
@@ -118,6 +138,8 @@ def lower_type_ast(ann: ast.expr | None) -> PyType:
             return PTBool()
         if ann.id == "str":
             return PTStr()
+        if ann.id in {"Prop", "PropLike"}:
+            return PTProp()
         if ann.id == "None":
             return PTUnit()
         return PTNamed(ann.id)
@@ -216,12 +238,78 @@ def _int_literal(expr: ast.expr) -> int | None:
     return None
 
 
+@dataclass(frozen=True)
+class _CoreCall:
+    name: str
+    arity: int
+    naturals: tuple[int, ...] = ()
+    result: PyType = PTBool()
+
+
+_CORE_CALLS = {
+    "sorted_list": _CoreCall("Sorted", 1),
+    "sorted_range": _CoreCall("SortedRange", 3, (1, 2)),
+    "strictly_sorted": _CoreCall("StrictlySorted", 1),
+    "strictly_sorted_range": _CoreCall("StrictlySortedRange", 3, (1, 2)),
+    "partitioned": _CoreCall("Partitioned", 4, (1, 2, 3)),
+    "perm": _CoreCall("Perm", 2),
+    "bag_eq": _CoreCall("BagEq", 2),
+    "all_unique": _CoreCall("AllUnique", 1),
+    "same_elems": _CoreCall("SameElems", 2),
+    "same_size": _CoreCall("SameSize", 2),
+    "eq_outside": _CoreCall("EqOutside", 4, (2, 3)),
+    "sum_range": _CoreCall("SumRange", 3, (1, 2), PTInt()),
+    "max_range": _CoreCall("MaxRange", 3, (1, 2), PTOption(PTInt())),
+    "min_range": _CoreCall("MinRange", 3, (1, 2), PTOption(PTInt())),
+    "count_p": _CoreCall("CountP", 4, (2, 3), PTInt()),
+    "first_index_of": _CoreCall("FirstIndexOf", 2, (), PTOption(PTInt())),
+    "forall_in_range": _CoreCall("ForallInRange", 4, (1, 2)),
+    "exists_in_range": _CoreCall("ExistsInRange", 4, (1, 2)),
+}
+
+_LOGIC_COMPARE: dict[type[ast.cmpop], str] = {
+    ast.Eq: "eq", ast.NotEq: "ne", ast.Is: "eq", ast.IsNot: "ne",
+    ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge",
+    ast.In: "mem", ast.NotIn: "not_mem",
+}
+
+
+def _array_guard(test: ast.expr) -> tuple[ast.expr, ast.expr] | None:
+    match test:
+        case ast.BoolOp(op=ast.Or(), values=[
+            ast.Compare(left=index, ops=[ast.Lt()], comparators=[ast.Constant(value=0)]),
+            ast.Compare(left=index2, ops=[ast.GtE()],
+                        comparators=[ast.Call(func=ast.Name(id="len"), args=[items], keywords=[])]),
+        ]) if ast.dump(index) == ast.dump(index2):
+            return items, index
+    return None
+
+
+def _preserves_index_scope(items: ast.expr, index: ast.expr, body: list[ast.stmt]) -> bool:
+    names = {node.id for expr in (items, index) for node in ast.walk(expr) if isinstance(node, ast.Name)}
+    for stmt in body:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in names:
+                return False
+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+                if any(isinstance(n, ast.Name) and n.id in names for n in ast.walk(node.value)):
+                    return False
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if any(isinstance(n, ast.Name) and n.id in names for n in ast.walk(node.func.value)):
+                    return False
+    return True
+
+
 class _Adapter:
     def __init__(
-        self, tree: ast.Module, effects: dict[str, FunctionEffects], *, strict: bool
+        self, tree: ast.Module, effects: dict[str, FunctionEffects], *,
+        strict: bool, emit_spec_suffix: bool = True,
     ) -> None:
         self.effects = effects
         self.strict = strict
+        self.emit_spec_suffix = emit_spec_suffix
+        self.globals: dict[str, PyType] = {}
+        self.bounds: set[tuple[str, str]] = set()
         self.classes: dict[str, list[tuple[str, PyType, ast.expr | None]]] = {}
         self.sums: dict[str, list[str]] = {}
         self.variant_owner: dict[str, str] = {}
@@ -310,7 +398,7 @@ class _Adapter:
                 if value is None:
                     return PTUnit()
             case ast.Name(id=name):
-                return self.locals.get(name)
+                return self.locals.get(name, self.globals.get(name))
             case ast.List(elts=items):
                 if items:
                     elem = self._type_of(items[0])
@@ -338,7 +426,9 @@ class _Adapter:
             case ast.Call(func=ast.Attribute(value=base, attr="copy")):
                 return self._type_of(base)
             case ast.Call(func=ast.Name(id=name)):
-                if name == "len":
+                if name in _CORE_CALLS:
+                    return _CORE_CALLS[name].result
+                if name in {"len", "min", "max", "abs"}:
                     return PTInt()
                 if name == "str":
                     return PTStr()
@@ -347,6 +437,27 @@ class _Adapter:
                 if name in self.functions:
                     return lower_type_ast(self.functions[name].returns)
         return None
+
+    def _target_name(self, name: str) -> str:
+        effect = self.effects.get(name)
+        if effect is not None and (effect.is_ghost or effect.is_contract_only):
+            return name
+        return f"{name}_spec" if self.emit_spec_suffix else name
+
+    def _core_exec_call(self, name: str, args: list[ast.expr], core: _CoreCall) -> PyExpr:
+        if len(args) != core.arity:
+            raise LowerError(f"Incorrect argument count for {name!r}.")
+        values = [self.expr(arg) for arg in args]
+        for i in core.naturals:
+            values[i] = PEApply(PrimToNat(), [values[i]])
+        term: PyExpr = PECall(f"SpecCore.{core.name}", values)
+        if isinstance(core.result, PTBool):
+            return PEApply(PrimDecide(), [term])
+        if name == "first_index_of":
+            return PEApply(PrimOptionToInt(), [term])
+        if name == "count_p":
+            return PEAscribe(term, PTInt())
+        return term
 
     def _constructor(
         self, name: str, args: list[ast.expr], keywords: list[ast.keyword]
@@ -457,6 +568,8 @@ class _Adapter:
                     lo = self.expr(index.lower) if index.lower is not None else PEInt(0)
                     hi = self.expr(index.upper) if index.upper is not None else PEInt(0)
                     return PESlice(arr, index.lower is not None, lo, index.upper is not None, hi)
+                if (ast.dump(base), ast.dump(index)) in self.bounds:
+                    return PEApply(PrimProvenIndex(), [arr, self.expr(index)])
                 const = _int_literal(index)
                 if isinstance(base, ast.List) and const is not None and -len(base.elts) <= const < len(base.elts):
                     norm = const if const >= 0 else const + len(base.elts)
@@ -471,6 +584,12 @@ class _Adapter:
                     raise LowerError(f"Keyword arguments to {name!r} are outside the verified backend.")
                 if name == "len" and len(args) == 1:
                     return PELen(self.expr(args[0]))
+                if name in _CORE_CALLS:
+                    return self._core_exec_call(name, args, _CORE_CALLS[name])
+                if name in {"min", "max"} and len(args) == 2:
+                    return PECall(name, [self.expr(arg) for arg in args])
+                if name == "abs" and len(args) == 1:
+                    return PEAscribe(PECall("Int.natAbs", [self.expr(args[0])]), PTInt())
                 if name == "str" and len(args) == 1:
                     ty = self._type_of(args[0])
                     value = self.expr(args[0])
@@ -490,7 +609,7 @@ class _Adapter:
                     params = fn.args.posonlyargs + fn.args.args
                     if len(args) != len(params):
                         raise LowerError(f"Mismatched argument count for {name!r}.")
-                    return PECall(f"{name}_spec", [
+                    return PECall(self._target_name(name), [
                         self.expr(arg, lower_type_ast(param.annotation))
                         for arg, param in zip(args, params, strict=True)
                     ])
@@ -615,8 +734,24 @@ class _Adapter:
                                              args=[value], keywords=[])):
                     out.append(PSLet(name, PEApply(PrimConcat(), [PEVar(name), self.expr(value, self.locals.get(name))])))
                 case ast.If(test=test, body=body, orelse=otherwise):
-                    out.append(PSIf(self.expr(test), self._block(body, self.locals.copy()),
-                                    self._block(otherwise, self.locals.copy())))
+                    cond = self.expr(test)
+                    yes = self._block(body, self.locals.copy())
+                    guard = _array_guard(test)
+                    continuation = stmts[i + 1:]
+                    ends = bool(body) and isinstance(body[-1], (ast.Return, ast.Raise))
+                    if guard is not None and (otherwise or ends):
+                        no_suite = otherwise or continuation
+                        items, index = guard
+                        if _preserves_index_scope(items, index, no_suite):
+                            saved_bounds = self.bounds
+                            self.bounds = self.bounds | {(ast.dump(items), ast.dump(index))}
+                            no = self._block(no_suite, self.locals.copy())
+                            self.bounds = saved_bounds
+                            out.append(PSIf(cond, yes, no))
+                            if not otherwise:
+                                return out
+                            continue
+                    out.append(PSIf(cond, yes, self._block(otherwise, self.locals.copy())))
                 case ast.For(target=ast.Name(id=name), iter=ast.Call(func=ast.Name(id="range"), args=args,
                                                                     keywords=[]), body=body, orelse=[]):
                     if len(args) == 1:
@@ -680,9 +815,287 @@ class _Adapter:
                     raise LowerError(f"Unsupported statement in PyIR: {ast.dump(stmt)}")
         return out
 
+    def _logic_params(
+        self, args: list[ast.arg], types: list[PyType], rename: dict[str, str]
+    ) -> tuple[list[PyParam], dict[str, str]]:
+        inner = rename.copy()
+        params: list[PyParam] = []
+        for arg, ty in zip(args, types, strict=True):
+            name = arg.arg
+            if name in inner.values():
+                name = f"__pyspec_logic_{self.temp}"
+                self.temp += 1
+            inner[arg.arg] = name
+            params.append(PyParam(name, self._resolved(ty)))
+        return params, inner
+
+    def _logic_generator(
+        self, kind: str, gen: ast.GeneratorExp, rename: dict[str, str]
+    ) -> LogicExpr:
+        if len(gen.generators) != 1:
+            raise LowerError("A logical comprehension requires one loop.")
+        loop = gen.generators[0]
+        if loop.is_async or not isinstance(loop.target, ast.Name):
+            raise LowerError("A logical comprehension requires a plain variable binder.")
+        params, inner = self._logic_params([ast.arg(arg=loop.target.id)], [PTInt()], rename)
+        var = LogicName(params[0].name)
+        body = self._logic(gen.elt, inner, prop=True)
+        for condition in reversed(loop.ifs):
+            guard = self._logic(condition, inner, prop=True)
+            body = LogicOp("implies" if kind == "all" else "and", [guard, body])
+        if isinstance(loop.iter, ast.Call) and isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == "range":
+            if loop.iter.keywords or len(loop.iter.args) not in {1, 2}:
+                raise LowerError("A logical range requires one or two integer bounds.")
+            lo = self._logic(loop.iter.args[0], rename) if len(loop.iter.args) == 2 else LogicInt(0)
+            hi = self._logic(loop.iter.args[-1], rename)
+            bounds = [LogicOp("le", [lo, var]), LogicOp("lt", [var, hi])]
+            if kind == "all":
+                return LogicBind("forall", params, True, LogicOp("implies", bounds + [body]))
+            return LogicBind("exists", params, True, LogicOp("and", bounds + [body]))
+        region = LogicOp("mem", [var, self._logic(loop.iter, rename)])
+        bind = "forall" if kind == "all" else "exists"
+        connect = "implies" if kind == "all" else "and"
+        return LogicBind(bind, params, False, LogicOp(connect, [region, body]))
+
+    def _logic_call(
+        self, name: str, args: list[ast.expr], keywords: list[ast.keyword],
+        rename: dict[str, str], *, prop: bool,
+    ) -> LogicExpr:
+        if name in self.classes:
+            fields = self._fields(name)
+            by_name = {kw.arg: kw.value for kw in keywords}
+            if len(args) > len(fields) or set(by_name) - {n for n, _, _ in fields[len(args):]}:
+                raise LowerError(f"Invalid record construction in a formula for {name!r}.")
+            values = [self._logic(arg, rename) for arg in args]
+            for field, _, default in fields[len(args):]:
+                arg = by_name.get(field, default)
+                if arg is None:
+                    raise LowerError(f"Missing field {field!r} in a formula.")
+                values.append(self._logic(arg, rename))
+            return LogicCall(self._ctor_name(name), values)
+        if keywords:
+            raise LowerError(f"Keyword arguments to {name!r} are unsupported inside a formula.")
+        if name in {"forall", "exists"} and len(args) >= 2 and isinstance(args[-1], ast.Lambda):
+            fn = args[-1]
+            params, inner = self._logic_params(fn.args.args, [lower_type_ast(t) for t in args[:-1]], rename)
+            return LogicBind(name, params, True, self._logic(fn.body, inner, prop=True))
+        if name in {"all", "any"} and len(args) == 1 and isinstance(args[0], ast.GeneratorExp):
+            return self._logic_generator(name, args[0], rename)
+        if name in {"implies", "iff"} and len(args) == 2:
+            return LogicOp(name, [self._logic(arg, rename, prop=True) for arg in args])
+        if name == "len" and len(args) == 1:
+            return LogicOp("len", [self._logic(args[0], rename)])
+        if name == "abs" and len(args) == 1:
+            return LogicOp("int_cast", [LogicCall("Int.natAbs", [self._logic(args[0], rename)])])
+        if name in {"min", "max"} and len(args) == 2:
+            return LogicCall(name, [self._logic(arg, rename) for arg in args])
+        if name == "str" and len(args) == 1:
+            term = self._logic(args[0], rename)
+            if isinstance(self._type_of(args[0]), PTBool):
+                return LogicOp("if", [term, LogicStr("True"), LogicStr("False")])
+            return LogicCall("toString", [term])
+        if name in _CORE_CALLS:
+            core = _CORE_CALLS[name]
+            if len(args) != core.arity:
+                raise LowerError(f"Incorrect argument count for {name!r}.")
+            values = [self._logic(arg, rename, prop=name.endswith("_in_range") and i == 3)
+                      for i, arg in enumerate(args)]
+            for i in core.naturals:
+                values[i] = LogicCall("Int.toNat", [values[i]])
+            result: LogicExpr = LogicCall(f"SpecCore.{core.name}", values)
+            if name == "first_index_of":
+                return LogicOp("option_int", [result])
+            if name == "count_p":
+                return LogicOp("int_cast", [result])
+            if isinstance(core.result, PTBool) and not prop:
+                return LogicCall("decide", [result])
+            return result
+        target = self._target_name(name) if name in self.functions else rename.get(name, name)
+        term: LogicExpr = LogicCall(target, [self._logic(arg, rename) for arg in args])
+        if prop and name in self.functions and isinstance(lower_type_ast(self.functions[name].returns), PTBool):
+            return LogicOp("eq", [term, LogicBool(True, False)])
+        return term
+
+    def _logic(
+        self, expr: ast.expr, rename: dict[str, str], *, prop: bool = False,
+    ) -> LogicExpr:
+        match expr:
+            case ast.Constant(value=value):
+                if isinstance(value, bool):
+                    return LogicBool(value, prop)
+                if isinstance(value, int):
+                    return LogicInt(value)
+                if isinstance(value, str):
+                    return LogicStr(value)
+                if value is None:
+                    return LogicOp("none", [])
+            case ast.Name(id=name):
+                return LogicName(rename.get(name, name))
+            case ast.Attribute(value=base, attr=attr):
+                return LogicOp("field", [self._logic(base, rename), LogicName(attr)])
+            case ast.List(elts=items) | ast.Tuple(elts=items):
+                kind = "array" if isinstance(expr, ast.List) else "tuple"
+                return LogicOp(kind, [self._logic(item, rename) for item in items])
+            case ast.Compare(left=left, ops=ops, comparators=rights):
+                terms: list[LogicExpr] = []
+                lhs = self._logic(left, rename)
+                for op, right in zip(ops, rights, strict=True):
+                    rhs = self._logic(right, rename)
+                    terms.append(LogicOp(_LOGIC_COMPARE[type(op)], [lhs, rhs]))
+                    lhs = rhs
+                return terms[0] if len(terms) == 1 else LogicOp("and", terms)
+            case ast.BoolOp(op=op, values=values):
+                return LogicOp("and" if isinstance(op, ast.And) else "or",
+                               [self._logic(v, rename, prop=True) for v in values])
+            case ast.BinOp(op=ast.BitAnd() | ast.BitOr(), left=left, right=right):
+                return LogicOp("and" if isinstance(expr.op, ast.BitAnd) else "or",
+                               [self._logic(left, rename, prop=True), self._logic(right, rename, prop=True)])
+            case ast.BinOp(op=op, left=left, right=right):
+                terms = [self._logic(left, rename), self._logic(right, rename)]
+                if isinstance(op, (ast.FloorDiv, ast.Mod)):
+                    return LogicCall("Int.fdiv" if isinstance(op, ast.FloorDiv) else "Int.fmod", terms)
+                if isinstance(op, ast.Add):
+                    cat = any(isinstance(self._type_of(a), (PTStr, PTList)) for a in (left, right))
+                    return LogicOp("concat" if cat else "add", terms)
+                if isinstance(op, (ast.Sub, ast.Mult)):
+                    return LogicOp("sub" if isinstance(op, ast.Sub) else "mul", terms)
+            case ast.UnaryOp(op=ast.Not() | ast.Invert(), operand=value):
+                return LogicOp("not" if prop else "bool_not", [self._logic(value, rename, prop=prop)])
+            case ast.UnaryOp(op=ast.USub(), operand=value):
+                return LogicOp("neg", [self._logic(value, rename)])
+            case ast.UnaryOp(op=ast.UAdd(), operand=value):
+                return self._logic(value, rename, prop=prop)
+            case ast.IfExp(test=test, body=yes, orelse=no):
+                return LogicOp("if", [self._logic(test, rename, prop=True),
+                                      self._logic(yes, rename, prop=prop), self._logic(no, rename, prop=prop)])
+            case ast.Subscript(value=items, slice=index):
+                base = self._logic(items, rename)
+                if isinstance(index, ast.Slice):
+                    if index.step is not None:
+                        raise LowerError("Slice steps are unsupported inside a formula.")
+                    bounds = [
+                        LogicCall("some", [self._logic(x, rename)]) if x is not None else LogicOp("none", [])
+                        for x in (index.lower, index.upper)
+                    ]
+                    return LogicOp("slice", [base, *bounds])
+                i = _int_literal(index)
+                if i is not None and i < 0:
+                    return LogicOp("index_from_end", [base, LogicInt(-i)])
+                return LogicOp("index", [base, self._logic(index, rename)])
+            case ast.Lambda(args=args, body=body):
+                params, inner = self._logic_params(args.args, [PTUnit() for _ in args.args], rename)
+                return LogicBind("lambda", params, False, self._logic(body, inner, prop=prop))
+            case ast.Call(func=ast.Name(id=name), args=args, keywords=keywords):
+                return self._logic_call(name, args, keywords, rename, prop=prop)
+        raise LowerError(f"Unsupported syntax inside a formula: {ast.dump(expr)}")
+
+    def _logic_body(self, body: list[ast.stmt]) -> LogicExpr:
+        suite = [s for s in body if not isinstance(s, ast.Expr)
+                 or not isinstance(s.value, ast.Constant) or not isinstance(s.value.value, str)]
+        if suite and isinstance(suite[0], ast.If):
+            stmt = suite[0]
+            other = stmt.orelse or suite[1:]
+            return LogicOp("if", [self._logic(stmt.test, {}, prop=True),
+                                  self._logic_body(stmt.body), self._logic_body(other)])
+        if len(suite) == 1 and isinstance(suite[0], ast.Return) and suite[0].value is not None:
+            return self._logic(suite[0].value, {}, prop=True)
+        if len(suite) == 1 and isinstance(suite[0], ast.Match):
+            stmt = suite[0]
+            arms: list[LogicExpr] = []
+            saved = self.locals
+            for case in stmt.cases:
+                if case.guard is not None:
+                    raise LowerError("Case guards are unsupported inside a formula.")
+                self.locals = saved.copy()
+                pat = self._pattern(case.pattern, self._type_of(stmt.subject))
+                arms.append(LogicArm(pat, self._logic_body(case.body)))
+            self.locals = saved
+            return LogicMatch(self._logic(stmt.subject, {}), arms)
+        raise LowerError("A Prop definition requires a total return, if, or exhaustive match.")
+
+    def _contract_clause(self, expr: ast.expr, names: list[str]) -> LogicExpr:
+        if isinstance(expr, ast.Lambda):
+            args = expr.args.args
+            if len(args) != len(names):
+                raise LowerError("A contract lambda must bind the function arguments and result.")
+            return self._logic(expr.body, {a.arg: n for a, n in zip(args, names, strict=True)}, prop=True)
+        if isinstance(expr, ast.Name):
+            return self._logic_call(expr.id, [ast.Name(id=n) for n in names], [], {}, prop=True)
+        return self._logic(expr, {}, prop=True)
+
+    def _premises(self, expr: LogicExpr) -> list[LogicExpr]:
+        if isinstance(expr, LogicOp) and expr.kind == "and":
+            return [premise for arg in expr.args for premise in self._premises(arg)]
+        return [expr]
+
+    def _horn(self, expr: LogicExpr) -> tuple[list[LogicExpr], LogicExpr]:
+        if isinstance(expr, LogicOp) and expr.kind == "implies":
+            antecedent, conclusion = expr.args
+            tail, end = self._horn(conclusion)
+            return self._premises(antecedent) + tail, end
+        return [], expr
+
+    def _logic_rules(self, fn: ast.FunctionDef) -> list[PyLogicRule]:
+        rules: list[PyLogicRule] = []
+        for rule in fn.body:
+            if not isinstance(rule, ast.FunctionDef) or not any(_decorator_name(d) == "rule" for d in rule.decorator_list):
+                continue
+            saved = self.locals
+            self.locals = {a.arg: lower_type_ast(a.annotation) for a in rule.args.args}
+            params = [PyParam(name, self._resolved(ty)) for name, ty in self.locals.items()]
+            premises, result = self._horn(self._logic_body(rule.body))
+            self.locals = saved
+            rules.append(PyLogicRule(rule.name, params, premises, result))
+        return rules
+
+    def _logic_declarations(
+        self, fn: ast.FunctionDef, params: list[PyParam], position: int,
+    ) -> tuple[list[PyLogicDecl], bool]:
+        effect = self.effects.get(fn.name)
+        doc = ast.get_docstring(fn) or ""
+        yes = LogicBool(True, True)
+        if effect is not None and effect.is_inductive:
+            rule = PyLogicDecl(fn.name, position, "inductive", params, PTProp(), yes,
+                              self._logic_rules(fn), doc)
+            return [rule], False
+        if effect is not None and effect.lean_target is not None:
+            target = effect.lean_target
+            if not all(name.isidentifier() for name in target.split(".")):
+                raise LowerError(f"Invalid Lean declaration name {target!r}.")
+            body = LogicCall(target, [LogicName(p.name) for p in params])
+            return [PyLogicDecl(fn.name, position, "abbrev", params, self._resolved(self.ret_ty),
+                                body, [], doc)], False
+        abstract = effect is not None and (effect.is_contract_only or effect.calls_contract_only)
+        names = [p.name for p in params]
+        res_name = "res" if "res" not in names else "__pyspec_result"
+        pre: list[LogicExpr] = []
+        post: list[LogicExpr] = []
+        for dec in fn.decorator_list:
+            if not isinstance(dec, ast.Call) or not dec.args:
+                continue
+            kind = _decorator_name(dec)
+            if kind == "requires":
+                pre.append(self._contract_clause(dec.args[0], names))
+            if kind == "ensures":
+                post.append(self._contract_clause(dec.args[0], [*names, res_name]))
+        decls: list[PyLogicDecl] = []
+        if pre or abstract:
+            body = LogicOp("and", pre) if pre else yes
+            decls.append(PyLogicDecl(f"{fn.name}_pre", position, "def", params, PTProp(), body, [], ""))
+        if post:
+            out = [*params, PyParam(res_name, self._resolved(self.ret_ty))]
+            decls.append(PyLogicDecl(f"{fn.name}_post", position, "def", out, PTProp(),
+                                     LogicOp("and", post), [], doc if abstract else ""))
+        if not abstract and effect is not None and effect.is_ghost and isinstance(self.ret_ty, PTProp):
+            decls.append(PyLogicDecl(fn.name, position, "def", params, PTProp(),
+                                     self._logic_body(fn.body), [], doc))
+            return decls, False
+        return decls, not abstract
+
     def lower(self, tree: ast.Module, name: str) -> PyModule:
         functions: list[PyFunc] = []
         data: list[PyDataDecl] = []
+        logic: list[PyLogicDecl] = []
         for node in tree.body:
             match node:
                 case ast.Import() | ast.ImportFrom() | ast.Expr(value=ast.Constant(value=str())):
@@ -690,7 +1103,7 @@ class _Adapter:
                 case ast.ClassDef(name=cls) if cls not in self.variant_owner:
                     fields = [PyParam(field, self._resolved(ty)) for field, ty, _ in self._fields(cls)]
                     data.append(PyDataDecl(cls, False, not self._needs_beq(PTNamed(cls)),
-                                           [PyCtorDecl("mk", fields)]))
+                                           [PyCtorDecl("mk", fields)], ast.get_docstring(node) or ""))
                 case ast.ClassDef():
                     continue
                 case ast.AnnAssign(target=ast.Name(id=alias)) if alias in self.sums and _is_type_alias_ann(node.annotation):
@@ -698,27 +1111,46 @@ class _Adapter:
                         PyParam(field, self._resolved(ty)) for field, ty, _ in self._fields(cls)
                     ]) for cls in self.sums[alias]]
                     data.append(PyDataDecl(alias, True, False, ctors))
+                case ast.AnnAssign(target=ast.Name(id=constant), annotation=ann, value=value) if value is not None:
+                    ty = lower_type_ast(ann)
+                    self.globals[constant] = ty
+                    logic.append(PyLogicDecl(constant, len(functions), "def", [], self._resolved(ty),
+                                             self._logic(value, {}), [], ""))
+                case ast.Assign(targets=[ast.Name(id=constant)], value=value):
+                    const_ty = self._type_of(value)
+                    if const_ty is None:
+                        raise LowerError(f"Expected a type annotation for global {constant!r}.")
+                    self.globals[constant] = const_ty
+                    logic.append(PyLogicDecl(constant, len(functions), "def", [], self._resolved(const_ty),
+                                             self._logic(value, {}), [], ""))
                 case ast.FunctionDef() as fn:
-                    if fn.decorator_list or fn.args.vararg or fn.args.kwarg or fn.args.kwonlyargs or fn.args.defaults:
+                    if fn.args.vararg or fn.args.kwarg or fn.args.kwonlyargs or fn.args.defaults:
                         raise LowerError(f"Unsupported declaration for verified executable function {fn.name!r}.")
                     parameters = fn.args.posonlyargs + fn.args.args
                     self.locals = {arg.arg: lower_type_ast(arg.annotation) for arg in parameters}
                     params = [PyParam(arg.arg, self._resolved(self.locals[arg.arg])) for arg in parameters]
                     self.ret_ty = lower_type_ast(fn.returns)
                     self.temp = 0
+                    self.bounds.clear()
+                    decls, executable = self._logic_declarations(fn, params, len(functions))
+                    logic.extend(decls)
+                    if not executable:
+                        continue
                     measure, suite = self._variant(fn.body)
                     body = self.stmts(suite)
                     if isinstance(self.ret_ty, PTUnit):
                         body.append(PSReturn(PEApply(PrimUnit(), [])))
                     variants = [measure] if measure is not None else []
-                    functions.append(PyFunc(fn.name, params, self._resolved(self.ret_ty), body, variants))
+                    functions.append(PyFunc(fn.name, params, self._resolved(self.ret_ty), body, variants,
+                                            self._target_name(fn.name), ast.get_docstring(fn) or ""))
                 case _:
                     raise LowerError(f"Top-level {type(node).__name__} is outside the verified backend.")
-        return PyModule(name, functions, data)
+        return PyModule(name, functions, data, logic, ast.get_docstring(tree) or "")
 
 
 def lower_module_strict(
-    tree: ast.Module, module_name: str = "Main", *, effects: dict[str, FunctionEffects] | None = None
+    tree: ast.Module, module_name: str = "Main", *, effects: dict[str, FunctionEffects] | None = None,
+    emit_spec_suffix: bool = True,
 ) -> PyModule:
     """Resolve a checked module into executable PyIR."""
     for node in ast.walk(tree):
@@ -729,10 +1161,11 @@ def lower_module_strict(
         if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name is not None:
             if re.fullmatch(r"_t[0-9]+", node.name) or node.name.startswith("__pyspec_"):
                 raise LowerError(f"Pattern name {node.name!r} is reserved for compiler temporaries.")
-    return _Adapter(tree, effects or {}, strict=True).lower(tree, module_name)
+    return _Adapter(tree, effects or {}, strict=True, emit_spec_suffix=emit_spec_suffix).lower(tree, module_name)
 
 
 def lower_source_to_pyir(source: str, module_name: str = "Main") -> PyModule:
     """Parse an IR test module, allowing calls supplied by the interpreter's function environment."""
     tree = ast.parse(source)
-    return _Adapter(tree, {}, strict=False).lower(tree, module_name)
+    _, effects = check_ast(source)
+    return _Adapter(tree, effects, strict=False).lower(tree, module_name)

@@ -1,5 +1,16 @@
 import SpecCore
 
+/-!
+Self-hosted verified transpiler core (`PyIR -> LeanIR`) written inside the strict `pyspec` subset.
+
+This module is simultaneously:
+1. Executable Python used by the `py2lean` pipeline (`ast_lower -> transpiler_core -> lean_printer`),
+2. Accepted by `pyspec.checker` (Stage 1 `ty` + Stage 2 AST single-ownership/soundness checker), and
+3. Self-transpiled by `py2lean` into `lean/GeneratedSpecs/TranspilerCore.lean`, where Lean 4
+   mechanically proves import-boundary soundness, floored-division soundness, and big-step
+   semantic preservation directly on the generated Lean definitions.
+-/
+
 namespace GeneratedSpecs.TranspilerCore
 
 open SpecCore
@@ -13,6 +24,7 @@ inductive PyType where
   | PTOption (elem : PyType)
   | PTNamed (name : String)
   | PTPair (left : PyType) (right : PyType)
+  | PTProp
   deriving Repr, BEq
 
 inductive PyBinOp where
@@ -57,6 +69,10 @@ inductive PurePrimitive where
   | PrimSome
   | PrimUnit
   | PrimLiteralIndex (index : Int)
+  | PrimToNat
+  | PrimOptionToInt
+  | PrimDecide
+  | PrimProvenIndex
   deriving Repr, BEq
 
 inductive PyExpr where
@@ -102,17 +118,33 @@ inductive PyStmt where
   | PSRaise (err : PyErrKind)
   deriving Repr, BEq
 
+/-- Typed function parameter. -/
 structure PyParam where
   name : String
   ty : PyType
   deriving Repr, BEq
 
+inductive LogicExpr where
+  | LogicName (name : String)
+  | LogicInt (value : Int)
+  | LogicBool (value : Bool) (proposition : Bool)
+  | LogicStr (value : String)
+  | LogicCall (name : String) (args : Array (LogicExpr))
+  | LogicOp (kind : String) (args : Array (LogicExpr))
+  | LogicBind (kind : String) (params : Array (PyParam)) (typed : Bool) (body : LogicExpr)
+  | LogicMatch (subject : LogicExpr) (arms : Array (LogicExpr))
+  | LogicArm (pattern : PyPattern) (body : LogicExpr)
+  deriving Repr, BEq
+
+/-- Single function in `PyIR`. -/
 structure PyFunc where
   name : String
   params : Array (PyParam)
   ret_ty : PyType
   body : Array (PyStmt)
   variants : Array (PyExpr)
+  emitted_name : String
+  doc : String
   deriving Repr, BEq
 
 structure PyCtorDecl where
@@ -125,12 +157,34 @@ structure PyDataDecl where
   is_sum : Bool
   derives_decidable_eq : Bool
   constructors : Array (PyCtorDecl)
+  doc : String
   deriving Repr, BEq
 
+structure PyLogicRule where
+  name : String
+  params : Array (PyParam)
+  premises : Array (LogicExpr)
+  conclusion : LogicExpr
+  deriving Repr, BEq
+
+structure PyLogicDecl where
+  name : String
+  before_func : Int
+  kind : String
+  params : Array (PyParam)
+  ret_ty : PyType
+  body : LogicExpr
+  rules : Array (PyLogicRule)
+  doc : String
+  deriving Repr, BEq
+
+/-- Top-level `PyIR` module. -/
 structure PyModule where
   name : String
   funcs : Array (PyFunc)
   data : Array (PyDataDecl)
+  logic : Array (PyLogicDecl)
+  doc : String
   deriving Repr, BEq
 
 inductive LeanType where
@@ -143,6 +197,7 @@ inductive LeanType where
   | LTExcept (elem : LeanType)
   | LTNamed (name : String)
   | LTPair (left : LeanType) (right : LeanType)
+  | LTProp
   deriving Repr, BEq
 
 inductive LeanExpr where
@@ -183,11 +238,13 @@ inductive LeanStmt where
   | LSThrow (err : PyErrKind)
   deriving Repr, BEq
 
+/-- Typed Lean function parameter. -/
 structure LeanParam where
   name : String
   ty : LeanType
   deriving Repr, BEq
 
+/-- Lowered Lean function definition. -/
 structure LeanFunc where
   name : String
   params : Array (LeanParam)
@@ -195,6 +252,8 @@ structure LeanFunc where
   is_fallible : Bool
   body : Array (LeanStmt)
   variants : Array ((Array (LeanStmt) × LeanExpr))
+  emitted_name : String
+  doc : String
   deriving Repr, BEq
 
 structure LeanCtorDecl where
@@ -207,15 +266,38 @@ structure LeanDataDecl where
   is_sum : Bool
   derives_decidable_eq : Bool
   constructors : Array (LeanCtorDecl)
+  doc : String
   deriving Repr, BEq
 
+structure LeanLogicRule where
+  name : String
+  params : Array (LeanParam)
+  premises : Array (LogicExpr)
+  conclusion : LogicExpr
+  deriving Repr, BEq
+
+structure LeanLogicDecl where
+  name : String
+  before_func : Int
+  kind : String
+  params : Array (LeanParam)
+  ret_ty : LeanType
+  body : LogicExpr
+  rules : Array (LeanLogicRule)
+  doc : String
+  deriving Repr, BEq
+
+/-- Lowered Lean 4 module. -/
 structure LeanModule where
   name : String
   imports_pycompat : Bool
   funcs : Array (LeanFunc)
   data : Array (LeanDataDecl)
+  logic : Array (LeanLogicDecl)
+  doc : String
   deriving Repr, BEq
 
+/-- True iff `op` can raise a Python exception (`//` or `%`). -/
 def binop_is_fallible_spec (op : PyBinOp) : Bool := Id.run do
   match op with
   | PyBinOp.OpFloorDiv | PyBinOp.OpMod =>
@@ -223,6 +305,7 @@ def binop_is_fallible_spec (op : PyBinOp) : Bool := Id.run do
   | _ =>
     return false
 
+/-- True iff evaluating `e` can raise `PyError` (requires `Except PyError`). -/
 def expr_is_fallible_spec (e : PyExpr) : Bool := Id.run do
   match e with
   | (PyExpr.PEInt (_)) | (PyExpr.PEBool (_)) | (PyExpr.PEStr (_)) | PyExpr.PENone | (PyExpr.PEVar (_)) =>
@@ -253,6 +336,7 @@ def expr_is_fallible_spec (e : PyExpr) : Bool := Id.run do
         found := true
     return found
 
+/-- True iff lowering `e` references any `PyCompat` helper (`pyDiv`/`pyMod`/`pyGet`/`pySlice`). -/
 def expr_uses_pycompat_spec (e : PyExpr) : Bool := Id.run do
   match e with
   | (PyExpr.PEInt (_)) | (PyExpr.PEBool (_)) | (PyExpr.PEStr (_)) | PyExpr.PENone | (PyExpr.PEVar (_)) =>
@@ -278,6 +362,7 @@ def expr_uses_pycompat_spec (e : PyExpr) : Bool := Id.run do
         found := true
     return found
 
+/-- True iff executing `s` can raise `PyError`. -/
 def stmt_is_fallible_spec (s : PyStmt) : Bool := Id.run do
   match s with
   | (PyStmt.PSLet (_) (val)) =>
@@ -340,6 +425,7 @@ decreasing_by
        simp +zetaDelta at *
        grind only [→ Array.sizeOf_lt_of_mem])
 
+/-- True iff lowering `s` requires `import PyCompat`. -/
 def stmt_uses_pycompat_spec (s : PyStmt) : Bool := Id.run do
   match s with
   | (PyStmt.PSLet (_) (val)) =>
@@ -402,6 +488,7 @@ decreasing_by
        simp +zetaDelta at *
        grind only [→ Array.sizeOf_lt_of_mem])
 
+/-- True iff any statement in `f` can raise `PyError`. -/
 def func_is_fallible_spec (f : PyFunc) : Bool := Id.run do
   let mut res := (false : Bool)
   for measure in (f).variants do
@@ -412,6 +499,7 @@ def func_is_fallible_spec (f : PyFunc) : Bool := Id.run do
       res := true
   return res
 
+/-- True iff lowering `f` requires `PyCompat`. -/
 def func_uses_pycompat_spec (f : PyFunc) : Bool := Id.run do
   let mut res := (false : Bool)
   for measure in (f).variants do
@@ -422,15 +510,57 @@ def func_uses_pycompat_spec (f : PyFunc) : Bool := Id.run do
       res := true
   return res
 
+def logic_uses_pycompat_spec (expr : LogicExpr) : Bool := Id.run do
+  match expr with
+  | (LogicExpr.LogicName (_)) | (LogicExpr.LogicInt (_)) | (LogicExpr.LogicBool (_) (_)) | (LogicExpr.LogicStr (_)) =>
+    return false
+  | (LogicExpr.LogicBind (_) (_) (_) (body)) | (LogicExpr.LogicArm (_) (body)) =>
+    return (logic_uses_pycompat_spec (body))
+  | (LogicExpr.LogicCall (_) (args)) =>
+    for arg in args do
+      if (logic_uses_pycompat_spec (arg)) then
+        return true
+    return false
+  | (LogicExpr.LogicOp (kind) (args)) =>
+    if ((kind) == ("slice")) then
+      return true
+    for arg in args do
+      if (logic_uses_pycompat_spec (arg)) then
+        return true
+    return false
+  | (LogicExpr.LogicMatch (subj) (arms)) =>
+    if (logic_uses_pycompat_spec (subj)) then
+      return true
+    for arm in arms do
+      if (logic_uses_pycompat_spec (arm)) then
+        return true
+    return false
+
+def logic_decl_uses_pycompat_spec (decl : PyLogicDecl) : Bool := Id.run do
+  let mut res := ((logic_uses_pycompat_spec ((decl).body)) : Bool)
+  for rule in (decl).rules do
+    res := (res || (logic_uses_pycompat_spec ((rule).conclusion)))
+    for premise in (rule).premises do
+      if (logic_uses_pycompat_spec (premise)) then
+        res := true
+  return res
+
+/-- True iff any function in `m` requires `PyCompat`. -/
 def module_uses_pycompat_spec (m : PyModule) : Bool := Id.run do
   let mut res := (false : Bool)
+  for decl in (m).logic do
+    if (logic_decl_uses_pycompat_spec (decl)) then
+      res := true
   for f in (m).funcs do
     if (func_uses_pycompat_spec (f)) then
       res := true
   return res
 
+/-- Translate a `PyType` into its `LeanType` representation. -/
 def lower_type_spec (t : PyType) : LeanType := Id.run do
   match t with
+  | PyType.PTProp =>
+    return LeanType.LTProp
   | PyType.PTInt =>
     return LeanType.LTInt
   | PyType.PTBool =>
@@ -448,9 +578,11 @@ def lower_type_spec (t : PyType) : LeanType := Id.run do
   | (PyType.PTPair (left) (right)) =>
     return (LeanType.LTPair ((lower_type_spec (left))) ((lower_type_spec (right))))
 
-def tmp_name_spec (idx : Int) : String := Id.run do
-  return (("_t") ++ ((toString (idx))))
+/-- Deterministic temporary variable name `_t<idx>` for lifted monadic binds. -/
+def tmp_name_spec (idx : Int) : String :=
+  (("_t") ++ ((toString (idx))))
 
+/-- Evaluate the right operand's binds only if the left operand requires it. -/
 def lower_bool_binop_spec (op : PyBinOp) (skip_value : Bool) (next_tmp : Int) (left_stmts : Array (LeanStmt)) (left : LeanExpr) (right_stmts : Array (LeanStmt)) (right : LeanExpr) : (Int × (Array (LeanStmt) × LeanExpr)) := Id.run do
   if ((((right_stmts).size : Int)) == (0)) then
     return (next_tmp, left_stmts, (LeanExpr.LEBinOp (op) (left) (right)))
@@ -460,6 +592,12 @@ def lower_bool_binop_spec (op : PyBinOp) (skip_value : Bool) (next_tmp : Int) (l
   out := out.push ((LeanStmt.LSBool (target) (skip_value) (left) (right_stmts) (right)))
   return ((next_tmp + 1), out, (LeanExpr.LEVar (target)))
 
+/--
+Lower `PyExpr` left-to-right into `(next_tmp', lifted_stmts, pure_lean_expr)`.
+
+Every `OpFloorDiv`, `OpMod`, and `PEGet` is lifted into an `LSBind` executing
+`pyDiv`, `pyMod`, or `pyGet` in strict left-to-right Python evaluation order.
+-/
 def lower_expr_spec (e : PyExpr) (next_tmp : Int) : (Int × (Array (LeanStmt) × LeanExpr)) := Id.run do
   match e with
   | (PyExpr.PEInt (v)) =>
@@ -619,6 +757,7 @@ def lower_expr_spec (e : PyExpr) (next_tmp : Int) : (Int × (Array (LeanStmt) ×
       out_args_p := out_args_p.push (a_l)
     return (cur_nt_p, stmts_p, (LeanExpr.LEApply (op) (out_args_p)))
 
+/-- Lower a single `PyStmt` into a sequence of `LeanStmt`s. -/
 def lower_stmt_spec (s : PyStmt) (next_tmp : Int) : (Int × Array (LeanStmt)) := Id.run do
   match s with
   | (PyStmt.PSLet (name) (val)) =>
@@ -781,6 +920,7 @@ decreasing_by
        simp +zetaDelta at *
        grind only [→ Array.sizeOf_lt_of_mem])
 
+/-- Lower a statement block sequentially. -/
 def lower_stmts_spec (stmts : Array (PyStmt)) (next_tmp : Int) : (Int × Array (LeanStmt)) := Id.run do
   let mut cur_nt := (next_tmp : Int)
   let mut out := (#[] : Array (LeanStmt))
@@ -792,6 +932,7 @@ def lower_stmts_spec (stmts : Array (PyStmt)) (next_tmp : Int) : (Int × Array (
     out := ((out) ++ (st1))
   return (cur_nt, out)
 
+/-- Lower a `PyFunc` into a `LeanFunc`, wrapping return type in `Except PyError` iff fallible. -/
 def transpile_func_spec (f : PyFunc) : LeanFunc := Id.run do
   let mut fallible := ((func_is_fallible_spec (f)) : Bool)
   let mut l_params := (#[] : Array (LeanParam))
@@ -811,7 +952,7 @@ def transpile_func_spec (f : PyFunc) : LeanFunc := Id.run do
     let mut measure_stmts := (__pyspec_unpack_1).2.1
     let mut measure_l := (__pyspec_unpack_1).2.2
     variants_l := variants_l.push ((measure_stmts, measure_l))
-  return (LeanFunc.mk ((f).name) (l_params) (ret_ty) (fallible) (body_l) (variants_l))
+  return (LeanFunc.mk ((f).name) (l_params) (ret_ty) (fallible) (body_l) (variants_l) ((f).emitted_name) ((f).doc))
 
 def lower_data_decl_spec (data : PyDataDecl) : LeanDataDecl := Id.run do
   let mut constructors := (#[] : Array (LeanCtorDecl))
@@ -820,8 +961,24 @@ def lower_data_decl_spec (data : PyDataDecl) : LeanDataDecl := Id.run do
     for p in (c).fields do
       fields := fields.push ((LeanParam.mk ((p).name) ((lower_type_spec ((p).ty)))))
     constructors := constructors.push ((LeanCtorDecl.mk ((c).name) (fields)))
-  return (LeanDataDecl.mk ((data).name) ((data).is_sum) ((data).derives_decidable_eq) (constructors))
+  return (LeanDataDecl.mk ((data).name) ((data).is_sum) ((data).derives_decidable_eq) (constructors) ((data).doc))
 
+def lower_logic_rule_spec (rule : PyLogicRule) : LeanLogicRule := Id.run do
+  let mut params := (#[] : Array (LeanParam))
+  for p in (rule).params do
+    params := params.push ((LeanParam.mk ((p).name) ((lower_type_spec ((p).ty)))))
+  return (LeanLogicRule.mk ((rule).name) (params) ((rule).premises) ((rule).conclusion))
+
+def lower_logic_decl_spec (decl : PyLogicDecl) : LeanLogicDecl := Id.run do
+  let mut params := (#[] : Array (LeanParam))
+  for p in (decl).params do
+    params := params.push ((LeanParam.mk ((p).name) ((lower_type_spec ((p).ty)))))
+  let mut rules := (#[] : Array (LeanLogicRule))
+  for rule in (decl).rules do
+    rules := rules.push ((lower_logic_rule_spec (rule)))
+  return (LeanLogicDecl.mk ((decl).name) ((decl).before_func) ((decl).kind) (params) ((lower_type_spec ((decl).ret_ty))) ((decl).body) (rules) ((decl).doc))
+
+/-- Lower an entire `PyModule` into a `LeanModule` with exact `PyCompat` import tracking. -/
 def transpile_module_spec (m : PyModule) : LeanModule := Id.run do
   let mut uses_pc := ((module_uses_pycompat_spec (m)) : Bool)
   let mut l_funcs := (#[] : Array (LeanFunc))
@@ -830,6 +987,9 @@ def transpile_module_spec (m : PyModule) : LeanModule := Id.run do
   let mut l_data := (#[] : Array (LeanDataDecl))
   for decl in (m).data do
     l_data := l_data.push ((lower_data_decl_spec (decl)))
-  return (LeanModule.mk ((m).name) (uses_pc) (l_funcs) (l_data))
+  let mut l_logic := (#[] : Array (LeanLogicDecl))
+  for ld in (m).logic do
+    l_logic := l_logic.push ((lower_logic_decl_spec (ld)))
+  return (LeanModule.mk ((m).name) (uses_pc) (l_funcs) (l_data) (l_logic) ((m).doc))
 
 end GeneratedSpecs.TranspilerCore

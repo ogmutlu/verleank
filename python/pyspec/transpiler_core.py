@@ -65,7 +65,12 @@ class PTPair:
     right: PyType
 
 
-PyType: TypeAlias = PTInt | PTBool | PTStr | PTUnit | PTList | PTOption | PTNamed | PTPair
+@dataclass(frozen=True)
+class PTProp:
+    pass
+
+
+PyType: TypeAlias = PTInt | PTBool | PTStr | PTUnit | PTList | PTOption | PTNamed | PTPair | PTProp
 
 
 @dataclass(frozen=True)
@@ -229,9 +234,30 @@ class PrimLiteralIndex:
     index: int
 
 
+@dataclass(frozen=True)
+class PrimToNat:
+    pass
+
+
+@dataclass(frozen=True)
+class PrimOptionToInt:
+    pass
+
+
+@dataclass(frozen=True)
+class PrimDecide:
+    pass
+
+
+@dataclass(frozen=True)
+class PrimProvenIndex:
+    pass
+
+
 PurePrimitive: TypeAlias = (
     PrimTuple | PrimTupleGet | PrimCtor | PrimField | PrimConcat | PrimStrInt
     | PrimStrBool | PrimSome | PrimUnit | PrimLiteralIndex
+    | PrimToNat | PrimOptionToInt | PrimDecide | PrimProvenIndex
 )
 
 
@@ -507,6 +533,67 @@ class PyParam:
     ty: PyType
 
 
+# Definitional logic in pyverean is shared across the executable IR boundary.
+# The same term tree describes the contract before and after parameter-type lowering.
+@dataclass(frozen=True)
+class LogicName:
+    name: str
+
+
+@dataclass(frozen=True)
+class LogicInt:
+    value: int
+
+
+@dataclass(frozen=True)
+class LogicBool:
+    value: bool
+    proposition: bool
+
+
+@dataclass(frozen=True)
+class LogicStr:
+    value: str
+
+
+@dataclass(frozen=True)
+class LogicCall:
+    name: str
+    args: list[LogicExpr]
+
+
+@dataclass(frozen=True)
+class LogicOp:
+    kind: str
+    args: list[LogicExpr]
+
+
+@dataclass(frozen=True)
+class LogicBind:
+    kind: str
+    params: list[PyParam]
+    typed: bool
+    body: LogicExpr
+
+
+@dataclass(frozen=True)
+class LogicMatch:
+    subject: LogicExpr
+    arms: list[LogicExpr]
+
+
+@dataclass(frozen=True)
+class LogicArm:
+    pattern: PyPattern
+    body: LogicExpr
+
+
+LogicExpr: TypeAlias = (
+    LogicName | LogicInt | LogicBool | LogicStr | LogicCall | LogicOp
+    | LogicBind | LogicMatch | LogicArm
+)
+
+
 @dataclass(frozen=True)
 class PyFunc:
     """Single function in `PyIR`."""
@@ -516,6 +603,8 @@ class PyFunc:
     ret_ty: PyType
     body: list[PyStmt]
     variants: list[PyExpr] = field(default_factory=list)
+    emitted_name: str = ""
+    doc: str = ""
 
 
 @dataclass(frozen=True)
@@ -530,6 +619,27 @@ class PyDataDecl:
     is_sum: bool
     derives_decidable_eq: bool
     constructors: list[PyCtorDecl]
+    doc: str = ""
+
+
+@dataclass(frozen=True)
+class PyLogicRule:
+    name: str
+    params: list[PyParam]
+    premises: list[LogicExpr]
+    conclusion: LogicExpr
+
+
+@dataclass(frozen=True)
+class PyLogicDecl:
+    name: str
+    before_func: int
+    kind: str
+    params: list[PyParam]
+    ret_ty: PyType
+    body: LogicExpr
+    rules: list[PyLogicRule]
+    doc: str
 
 
 @dataclass(frozen=True)
@@ -539,6 +649,8 @@ class PyModule:
     name: str
     funcs: list[PyFunc]
     data: list[PyDataDecl] = field(default_factory=list)
+    logic: list[PyLogicDecl] = field(default_factory=list)
+    doc: str = ""
 
 
 # ============================================================================
@@ -600,7 +712,12 @@ class LTPair:
     right: LeanType
 
 
-LeanType: TypeAlias = LTInt | LTBool | LTStr | LTUnit | LTArray | LTOption | LTExcept | LTNamed | LTPair
+@dataclass(frozen=True)
+class LTProp:
+    pass
+
+
+LeanType: TypeAlias = LTInt | LTBool | LTStr | LTUnit | LTArray | LTOption | LTExcept | LTNamed | LTPair | LTProp
 
 
 @dataclass(frozen=True)
@@ -872,6 +989,8 @@ class LeanFunc:
     is_fallible: bool
     body: list[LeanStmt]
     variants: list[tuple[list[LeanStmt], LeanExpr]] = field(default_factory=list)
+    emitted_name: str = ""
+    doc: str = ""
 
 
 @dataclass(frozen=True)
@@ -886,6 +1005,27 @@ class LeanDataDecl:
     is_sum: bool
     derives_decidable_eq: bool
     constructors: list[LeanCtorDecl]
+    doc: str = ""
+
+
+@dataclass(frozen=True)
+class LeanLogicRule:
+    name: str
+    params: list[LeanParam]
+    premises: list[LogicExpr]
+    conclusion: LogicExpr
+
+
+@dataclass(frozen=True)
+class LeanLogicDecl:
+    name: str
+    before_func: int
+    kind: str
+    params: list[LeanParam]
+    ret_ty: LeanType
+    body: LogicExpr
+    rules: list[LeanLogicRule]
+    doc: str
 
 
 @dataclass(frozen=True)
@@ -896,6 +1036,8 @@ class LeanModule:
     imports_pycompat: bool
     funcs: list[LeanFunc]
     data: list[LeanDataDecl] = field(default_factory=list)
+    logic: list[LeanLogicDecl] = field(default_factory=list)
+    doc: str = ""
 
 
 # ============================================================================
@@ -1095,9 +1237,49 @@ def func_uses_pycompat(f: PyFunc) -> bool:
     return res
 
 
+def logic_uses_pycompat(expr: LogicExpr) -> bool:
+    match expr:
+        case LogicName(_) | LogicInt(_) | LogicBool(_, _) | LogicStr(_):
+            return False
+        case LogicBind(_, _, _, body) | LogicArm(_, body):
+            return logic_uses_pycompat(body)
+        case LogicCall(_, args):
+            for arg in args:
+                if logic_uses_pycompat(arg):
+                    return True
+            return False
+        case LogicOp(kind, args):
+            if kind == "slice":
+                return True
+            for arg in args:
+                if logic_uses_pycompat(arg):
+                    return True
+            return False
+        case LogicMatch(subj, arms):
+            if logic_uses_pycompat(subj):
+                return True
+            for arm in arms:
+                if logic_uses_pycompat(arm):
+                    return True
+            return False
+
+
+def logic_decl_uses_pycompat(decl: PyLogicDecl) -> bool:
+    res: bool = logic_uses_pycompat(decl.body)
+    for rule in decl.rules:
+        res = res or logic_uses_pycompat(rule.conclusion)
+        for premise in rule.premises:
+            if logic_uses_pycompat(premise):
+                res = True
+    return res
+
+
 def module_uses_pycompat(m: PyModule) -> bool:
     """True iff any function in `m` requires `PyCompat`."""
     res: bool = False
+    for decl in m.logic:
+        if logic_decl_uses_pycompat(decl):
+            res = True
     for f in m.funcs:
         if func_uses_pycompat(f):
             res = True
@@ -1112,6 +1294,8 @@ def module_uses_pycompat(m: PyModule) -> bool:
 def lower_type(t: PyType) -> LeanType:
     """Translate a `PyType` into its `LeanType` representation."""
     match t:
+        case PTProp():
+            return LTProp()
         case PTInt():
             return LTInt()
         case PTBool():
@@ -1405,7 +1589,7 @@ def transpile_func(f: PyFunc) -> LeanFunc:
     for measure in f.variants:
         _measure_tmp, measure_stmts, measure_l = lower_expr(measure, 0)
         variants_l.append((measure_stmts, measure_l))
-    return LeanFunc(f.name, l_params, ret_ty, fallible, body_l, variants_l)
+    return LeanFunc(f.name, l_params, ret_ty, fallible, body_l, variants_l, f.emitted_name, f.doc)
 
 
 def lower_data_decl(data: PyDataDecl) -> LeanDataDecl:
@@ -1415,7 +1599,25 @@ def lower_data_decl(data: PyDataDecl) -> LeanDataDecl:
         for p in c.fields:
             fields.append(LeanParam(p.name, lower_type(p.ty)))
         constructors.append(LeanCtorDecl(c.name, fields))
-    return LeanDataDecl(data.name, data.is_sum, data.derives_decidable_eq, constructors)
+    return LeanDataDecl(data.name, data.is_sum, data.derives_decidable_eq, constructors, data.doc)
+
+
+def lower_logic_rule(rule: PyLogicRule) -> LeanLogicRule:
+    params: list[LeanParam] = []
+    for p in rule.params:
+        params.append(LeanParam(p.name, lower_type(p.ty)))
+    return LeanLogicRule(rule.name, params, rule.premises, rule.conclusion)
+
+
+def lower_logic_decl(decl: PyLogicDecl) -> LeanLogicDecl:
+    params: list[LeanParam] = []
+    for p in decl.params:
+        params.append(LeanParam(p.name, lower_type(p.ty)))
+    rules: list[LeanLogicRule] = []
+    for rule in decl.rules:
+        rules.append(lower_logic_rule(rule))
+    return LeanLogicDecl(decl.name, decl.before_func, decl.kind, params,
+                         lower_type(decl.ret_ty), decl.body, rules, decl.doc)
 
 
 def transpile_module(m: PyModule) -> LeanModule:
@@ -1427,4 +1629,7 @@ def transpile_module(m: PyModule) -> LeanModule:
     l_data: list[LeanDataDecl] = []
     for decl in m.data:
         l_data.append(lower_data_decl(decl))
-    return LeanModule(m.name, uses_pc, l_funcs, l_data)
+    l_logic: list[LeanLogicDecl] = []
+    for ld in m.logic:
+        l_logic.append(lower_logic_decl(ld))
+    return LeanModule(m.name, uses_pc, l_funcs, l_data, l_logic, m.doc)

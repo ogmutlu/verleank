@@ -82,7 +82,6 @@ private theorem sizeOf_mem_arm {α : Type} [SizeOf α]
 private theorem tmp_name_spec_inj {a b : Int} (ha : 0 ≤ a) (hb : 0 ≤ b)
     (h : tmp_name_spec a = tmp_name_spec b) : a = b := by
   unfold tmp_name_spec at h
-  simp only [Id.run, id_pure_eq] at h
   have h1 : toString a = toString b := by
     have hchars := congrArg String.toList h
     simp only [String.toList_append, List.append_cancel_left_eq] at hchars
@@ -652,6 +651,78 @@ theorem transpile_module_no_raw_divmod (m : PyModule) :
     · exact hacc lf hlf
     · exact transpile_func_no_raw_divmod f
 
+private theorem transpile_module_logic (m : PyModule) :
+    (transpile_module_spec m).logic.toList = m.logic.toList.map lower_logic_decl_spec := by
+  unfold transpile_module_spec
+  simp only [Id.run, id_pure_eq, id_bind_eq, forIn_id_foldl]
+  simp
+
+/-- Type lowering keeps the shared formula tree and each ordered Horn clause. -/
+theorem lower_logic_decl_preserves_formulas (decl : PyLogicDecl) :
+    (lower_logic_decl_spec decl).body = decl.body ∧
+    (lower_logic_decl_spec decl).rules.toList.map (fun r => (r.premises, r.conclusion)) =
+      decl.rules.toList.map (fun r => (r.premises, r.conclusion)) := by
+  constructor
+  · unfold lower_logic_decl_spec
+    simp only [Id.run, id_pure_eq, id_bind_eq]
+  · unfold lower_logic_decl_spec
+    simp only [Id.run, id_pure_eq, id_bind_eq, forIn_id_foldl]
+    simp [lower_logic_rule_spec, Id.run, id_pure_eq, id_bind_eq]
+
+private theorem logic_decl_uses_pycompat_eq (decl : PyLogicDecl) :
+    logic_decl_uses_pycompat_spec decl = false ↔
+      logic_uses_pycompat_spec decl.body = false ∧
+      ∀ r ∈ decl.rules.toList, logic_uses_pycompat_spec r.conclusion = false ∧
+        ∀ p ∈ r.premises.toList, logic_uses_pycompat_spec p = false := by
+  unfold logic_decl_uses_pycompat_spec
+  simp only [Id.run, id_pure_eq, id_bind_eq]
+  rw [forIn_id_foldl]
+  simp only [forIn_bool_or]
+  let combine (init : Bool) (rule : PyLogicRule) : Bool :=
+    rule.premises.toList.foldl (fun c e => c || logic_uses_pycompat_spec e)
+      (init || logic_uses_pycompat_spec rule.conclusion)
+  change decl.rules.toList.foldl combine (logic_uses_pycompat_spec decl.body) = false ↔ _
+  suffices ∀ (rules : List PyLogicRule) (b : Bool),
+      rules.foldl combine b = false ↔ b = false ∧
+        ∀ r ∈ rules, logic_uses_pycompat_spec r.conclusion = false ∧
+          ∀ p ∈ r.premises.toList, logic_uses_pycompat_spec p = false by
+    exact this _ _
+  intro rules
+  induction rules with
+  | nil => simp
+  | cons r rs ih =>
+    intro b
+    simp only [List.foldl_cons, ih, combine, foldl_or_eq_false, List.mem_cons,
+      forall_eq_or_imp]
+    simp [Bool.or_eq_false_iff, and_assoc]
+
+/-- Every formula and rule in the lowered module retains the pure import boundary. -/
+theorem transpile_module_logic_boundary_sound (m : PyModule)
+    (hpure : module_uses_pycompat_spec m = false) :
+    ∀ d ∈ (transpile_module_spec m).logic.toList,
+      logic_uses_pycompat_spec d.body = false ∧
+      ∀ r ∈ d.rules.toList, logic_uses_pycompat_spec r.conclusion = false ∧
+        ∀ p ∈ r.premises.toList, logic_uses_pycompat_spec p = false := by
+  conv at hpure => lhs; unfold module_uses_pycompat_spec
+  simp only [Id.run, id_pure_eq, id_bind_eq, forIn_bool_or, foldl_or_eq_false] at hpure
+  intro d hd
+  rw [transpile_module_logic] at hd
+  obtain ⟨decl, hdecl, rfl⟩ := List.mem_map.mp hd
+  have h := logic_decl_uses_pycompat_eq decl |>.mp (hpure.1.2 decl hdecl)
+  obtain ⟨hBody, hRules⟩ := lower_logic_decl_preserves_formulas decl
+  refine ⟨hBody ▸ h.1, ?_⟩
+  intro rule hr
+  have hmem : (rule.premises, rule.conclusion) ∈
+      (lower_logic_decl_spec decl).rules.toList.map (fun r => (r.premises, r.conclusion)) :=
+    List.mem_map.mpr ⟨rule, hr, rfl⟩
+  rw [hRules] at hmem
+  obtain ⟨source, hsource, heq⟩ := List.mem_map.mp hmem
+  have hp := congrArg Prod.fst heq
+  have hc := congrArg Prod.snd heq
+  dsimp only at hp hc
+  rw [← hc, ← hp]
+  exact h.2 source hsource
+
 /-! ## Theorem 2: Pure No-Lifting & `SpecCore`/`PyCompat` Import-Boundary Soundness -/
 
 theorem expr_is_fallible_of_no_pycompat (e : PyExpr) (h : expr_uses_pycompat_spec e = false) :
@@ -782,7 +853,7 @@ decreasing_by
 
 theorem lower_type_no_except (t : PyType) : LeanTypeNoExcept (lower_type_spec t) := by
   induction t with
-  | PTInt | PTBool | PTStr | PTUnit | PTNamed _ =>
+  | PTInt | PTBool | PTStr | PTUnit | PTProp | PTNamed _ =>
     unfold lower_type_spec; simp [Id.run, id_pure_eq, LeanTypeNoExcept]
   | PTList elem ih | PTOption elem ih =>
     unfold lower_type_spec; simpa [Id.run, id_pure_eq, id_bind_eq, LeanTypeNoExcept] using ih
@@ -1196,9 +1267,7 @@ theorem transpile_module_boundary_sound (m : PyModule)
     ∀ f ∈ (transpile_module_spec m).funcs.toList, LeanFuncNoPyCompat f := by
   have hfuncs : ∀ f ∈ m.funcs.toList, func_uses_pycompat_spec f = false := by
     conv at hpure => lhs; unfold module_uses_pycompat_spec
-    simp only [Id.run, id_pure_eq, id_bind_eq] at hpure
-    have hb := forIn_bool_or m.funcs func_uses_pycompat_spec false
-    rw [hb, foldl_or_eq_false] at hpure
+    simp only [Id.run, id_pure_eq, id_bind_eq, forIn_bool_or, foldl_or_eq_false] at hpure
     exact hpure.2
   unfold transpile_module_spec
   simp only [Id.run, id_pure_eq, id_bind_eq]
@@ -1249,6 +1318,10 @@ def evalPrimitive (op : PurePrimitive) (args : Array Val) : Val :=
   | .PrimStrBool, [.vBool b] => .vStr (if b then "True" else "False")
   | .PrimSome, [v] => .vSome v
   | .PrimLiteralIndex i, [.vArray xs] => (xs[i.toNat]?).getD .vNone
+  | .PrimToNat, [.vInt n] => .vInt (n.toNat : Int)
+  | .PrimOptionToInt, [v] => v
+  | .PrimDecide, [.vBool b] => .vBool b
+  | .PrimProvenIndex, [.vArray xs, .vInt idx] => (xs[idx.toNat]?).getD .vNone
   | .PrimUnit, [] => .vUnit
   | _, _ => .vNone
 

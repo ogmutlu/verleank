@@ -21,6 +21,8 @@ from pathlib import Path
 
 import pytest
 
+from benchmarks import sat_solver
+
 from pyspec.ast_lower import lower_source_to_pyir
 from pyspec.checker import check_file, check_source
 from pyspec.lean_printer import print_module
@@ -56,6 +58,26 @@ from pyspec.transpiler_core import (
     PurePrimitive,
     PyPattern,
     LeanDataDecl,
+    LeanLogicDecl,
+    LeanLogicRule,
+    LogicArm,
+    LogicBind,
+    LogicBool,
+    LogicCall,
+    LogicExpr,
+    LogicInt,
+    LogicMatch,
+    LogicName,
+    LogicOp,
+    LogicStr,
+    LTProp,
+    PTProp,
+    PyLogicDecl,
+    PyLogicRule,
+    PrimDecide,
+    PrimOptionToInt,
+    PrimProvenIndex,
+    PrimToNat,
     LTPair,
     PTPair,
     PyDataDecl,
@@ -549,6 +571,8 @@ def _lean_int(n: int) -> str:
 
 def _ser_py_type(t: PyType) -> str:
     match t:
+        case PTProp():
+            return "PyType.PTProp"
         case PTPair(left, right):
             return f"(PyType.PTPair {_ser_py_type(left)} {_ser_py_type(right)})"
         case PTInt():
@@ -633,7 +657,7 @@ def _ser_primitive(op: PurePrimitive) -> str:
             return f"({name} {_lean_str(field)} {_lean_int(index)})"
         case PrimLiteralIndex(index):
             return f"({name} {_lean_int(index)})"
-        case PrimTuple() | PrimConcat() | PrimStrInt() | PrimStrBool() | PrimSome() | PrimUnit():
+        case PrimTuple() | PrimConcat() | PrimStrInt() | PrimStrBool() | PrimSome() | PrimUnit() | PrimDecide() | PrimOptionToInt() | PrimProvenIndex() | PrimToNat():
             return name
 
 
@@ -738,7 +762,7 @@ def _ser_py_func(f: PyFunc) -> str:
     ps = "#[" + ", ".join(_ser_py_param(p) for p in f.params) + "]"
     bs = "#[" + ", ".join(_ser_py_stmt(s) for s in f.body) + "]"
     variants = ", ".join(_ser_py_expr(v) for v in f.variants)
-    return f"(PyFunc.mk {_lean_str(f.name)} {ps} {_ser_py_type(f.ret_ty)} {bs} #[{variants}])"
+    return f"(PyFunc.mk {_lean_str(f.name)} {ps} {_ser_py_type(f.ret_ty)} {bs} #[{variants}] {_lean_str(f.emitted_name)} {_lean_str(f.doc)})"
 
 
 def _ser_py_data(data: PyDataDecl) -> str:
@@ -748,18 +772,56 @@ def _ser_py_data(data: PyDataDecl) -> str:
         ctors.append(f"(PyCtorDecl.mk {_lean_str(ctor.name)} #[{fields}])")
     return (
         f"(PyDataDecl.mk {_lean_str(data.name)} {_lean_bool(data.is_sum)} "
-        f"{_lean_bool(data.derives_decidable_eq)} #[" + ", ".join(ctors) + "])"
+        f"{_lean_bool(data.derives_decidable_eq)} #[" + ", ".join(ctors) + f"] {_lean_str(data.doc)})"
+    )
+
+
+def _ser_logic(expr: LogicExpr) -> str:
+    name = f"LogicExpr.{type(expr).__name__}"
+    match expr:
+        case LogicName(text) | LogicStr(text):
+            return f"({name} {_lean_str(text)})"
+        case LogicInt(val):
+            return f"({name} {_lean_int(val)})"
+        case LogicBool(val, prop):
+            return f"({name} {_lean_bool(val)} {_lean_bool(prop)})"
+        case LogicCall(key, args) | LogicOp(key, args):
+            return f"({name} {_lean_str(key)} #[" + ", ".join(_ser_logic(a) for a in args) + "])"
+        case LogicBind(kind, args, typed, body):
+            params = ", ".join(_ser_py_param(p) for p in args)
+            return f"({name} {_lean_str(kind)} #[{params}] {_lean_bool(typed)} {_ser_logic(body)})"
+        case LogicMatch(subj, arms):
+            return f"({name} {_ser_logic(subj)} #[" + ", ".join(_ser_logic(a) for a in arms) + "])"
+        case LogicArm(pat, body):
+            return f"({name} {_ser_pattern(pat)} {_ser_logic(body)})"
+
+
+def _ser_py_rule(r: PyLogicRule) -> str:
+    params = ", ".join(_ser_py_param(p) for p in r.params)
+    premises = ", ".join(_ser_logic(p) for p in r.premises)
+    return f"(PyLogicRule.mk {_lean_str(r.name)} #[{params}] #[{premises}] {_ser_logic(r.conclusion)})"
+
+
+def _ser_py_logic(d: PyLogicDecl) -> str:
+    params = ", ".join(_ser_py_param(p) for p in d.params)
+    rules = ", ".join(_ser_py_rule(r) for r in d.rules)
+    return (
+        f"(PyLogicDecl.mk {_lean_str(d.name)} {_lean_int(d.before_func)} {_lean_str(d.kind)} "
+        f"#[{params}] {_ser_py_type(d.ret_ty)} {_ser_logic(d.body)} #[{rules}] {_lean_str(d.doc)})"
     )
 
 
 def _ser_py_module(m: PyModule) -> str:
     funcs = ", ".join(_ser_py_func(f) for f in m.funcs)
     decls = ", ".join(_ser_py_data(d) for d in m.data)
-    return f"(PyModule.mk {_lean_str(m.name)} #[{funcs}] #[{decls}])"
+    logic = ", ".join(_ser_py_logic(d) for d in m.logic)
+    return f"(PyModule.mk {_lean_str(m.name)} #[{funcs}] #[{decls}] #[{logic}] {_lean_str(m.doc)})"
 
 
 def _ser_lean_type(t: LeanType) -> str:
     match t:
+        case LTProp():
+            return "LeanType.LTProp"
         case LTPair(left, right):
             return f"(LeanType.LTPair {_ser_lean_type(left)} {_ser_lean_type(right)})"
         case LTInt():
@@ -885,7 +947,7 @@ def _ser_lean_func(f: LeanFunc) -> str:
     )
     return (
         f"(LeanFunc.mk {_lean_str(f.name)} {ps} {_ser_lean_type(f.ret_ty)} "
-        f"{_lean_bool(f.is_fallible)} {bs} #[{variants}])"
+        f"{_lean_bool(f.is_fallible)} {bs} #[{variants}] {_lean_str(f.emitted_name)} {_lean_str(f.doc)})"
     )
 
 
@@ -896,14 +958,30 @@ def _ser_lean_data(data: LeanDataDecl) -> str:
         ctors.append(f"(LeanCtorDecl.mk {_lean_str(ctor.name)} #[{fields}])")
     return (
         f"(LeanDataDecl.mk {_lean_str(data.name)} {_lean_bool(data.is_sum)} "
-        f"{_lean_bool(data.derives_decidable_eq)} #[" + ", ".join(ctors) + "])"
+        f"{_lean_bool(data.derives_decidable_eq)} #[" + ", ".join(ctors) + f"] {_lean_str(data.doc)})"
+    )
+
+
+def _ser_lean_rule(r: LeanLogicRule) -> str:
+    params = ", ".join(_ser_lean_param(p) for p in r.params)
+    premises = ", ".join(_ser_logic(p) for p in r.premises)
+    return f"(LeanLogicRule.mk {_lean_str(r.name)} #[{params}] #[{premises}] {_ser_logic(r.conclusion)})"
+
+
+def _ser_lean_logic(d: LeanLogicDecl) -> str:
+    params = ", ".join(_ser_lean_param(p) for p in d.params)
+    rules = ", ".join(_ser_lean_rule(r) for r in d.rules)
+    return (
+        f"(LeanLogicDecl.mk {_lean_str(d.name)} {_lean_int(d.before_func)} {_lean_str(d.kind)} "
+        f"#[{params}] {_ser_lean_type(d.ret_ty)} {_ser_logic(d.body)} #[{rules}] {_lean_str(d.doc)})"
     )
 
 
 def _ser_lean_module(m: LeanModule) -> str:
     funcs = ", ".join(_ser_lean_func(f) for f in m.funcs)
     decls = ", ".join(_ser_lean_data(d) for d in m.data)
-    return f"(LeanModule.mk {_lean_str(m.name)} {_lean_bool(m.imports_pycompat)} #[{funcs}] #[{decls}])"
+    logic = ", ".join(_ser_lean_logic(d) for d in m.logic)
+    return f"(LeanModule.mk {_lean_str(m.name)} {_lean_bool(m.imports_pycompat)} #[{funcs}] #[{decls}] #[{logic}] {_lean_str(m.doc)})"
 
 
 def test_bootstrap_differential_cpython_vs_lean_transpiler_core() -> None:
@@ -979,7 +1057,9 @@ def nested_ops(xs: list[int], d: int) -> list[int]:
     )
 
     compiler_module = lower_source_to_pyir(TRANSPILER_CORE_PY.read_text(encoding="utf-8"), "Compiler")
-    modules = [pure_mod, slice_only_mod, fallible_mod, rich_ir_mod, compiler_module]
+    sat_source = REPO_ROOT / "python" / "benchmarks" / "sat_solver.py"
+    sat_mod = lower_source_to_pyir(sat_source.read_text(encoding="utf-8"), "SatContracts")
+    modules = [pure_mod, slice_only_mod, fallible_mod, rich_ir_mod, compiler_module, sat_mod]
     lean_decls: list[str] = [
         "import GeneratedSpecs.TranspilerCore",
         "open GeneratedSpecs.TranspilerCore",
@@ -1004,6 +1084,7 @@ def nested_ops(xs: list[int], d: int) -> list[int]:
         "FallibleMod:true:true",
         "RichIR:true:true",
         "Compiler:true:false",
+        "SatContracts:true:false",
     ]
 
 
@@ -1022,3 +1103,80 @@ def triangular(n: int) -> int:
     assert "partial" not in lean
     got = _run_lean_eval_lines(lean + "#eval Recursive.triangular_spec 8\n")
     assert got == [str(sum(range(1, 9)))]
+
+
+def test_verified_logic_forms_and_lean_reference() -> None:
+    src = """
+from pyspec import Prop, PropLike, exists, forall, implies, inductive, lean_spec, rule, spec
+
+@lean_spec("Int.add")
+def add(x: int, y: int) -> int:
+    ...
+
+@inductive
+def allowed(n: int) -> Prop:
+    @rule
+    def witness(n: int) -> Prop:
+        return allowed(n)
+
+@spec
+def quantified(flag: bool, bound: int) -> PropLike:
+    match flag:
+        case True:
+            return forall(int, lambda value: implies(
+                value <= bound, exists(int, lambda copy: copy == value)))
+        case False:
+            if bound < 0:
+                return False
+            return True
+
+def call_wrapper(x: int) -> int:
+    return add(x, 3)
+"""
+    lean = transpile_source(src, namespace="LogicForms", emit_spec_suffix=False)
+    got = _run_lean_eval_lines(lean + """
+example (n : Int) : LogicForms.allowed n := LogicForms.allowed.witness n
+example : LogicForms.quantified true 5 := by
+  intro value _
+  exact ⟨value, rfl⟩
+example : LogicForms.quantified false 0 := by simp [LogicForms.quantified]
+#eval LogicForms.call_wrapper 4
+""")
+    assert got == ["7"]
+
+
+def test_verified_sat_oracle_matches_cpython() -> None:
+    lit = sat_solver.Lit
+    formulas = [
+        sat_solver.CNF(0, []),
+        sat_solver.CNF(0, [[]]),
+        sat_solver.CNF(1, [[lit(0, True)]]),
+        sat_solver.CNF(1, [[lit(0, True)], [lit(0, False)]]),
+        sat_solver.CNF(2, [[lit(0, False), lit(1, False)], [lit(0, True)]]),
+    ]
+    text = [
+        "import GeneratedSpecs.SatSolver",
+        "open GeneratedSpecs.SatSolver",
+        "def describe (result : SatResult) : String :=",
+        "  match result with",
+        '  | .Unsat => "Unsat"',
+        '  | .Sat model => s!"Sat:{repr model}"',
+        "#eval show IO Unit from do",
+    ]
+    expected: list[str] = []
+    for formula in formulas:
+        clauses = ", ".join(
+            "#[" + ", ".join(
+                f"Lit.mk {_lean_int(literal.var)} {_lean_bool(literal.neg)}"
+                for literal in clause
+            ) + "]"
+            for clause in formula.clauses
+        )
+        cnf = f"CNF.mk {_lean_int(formula.num_vars)} #[{clauses}]"
+        text.append(f"  IO.println (describe (brute_force_sat_spec ({cnf})))")
+        result = sat_solver.brute_force_sat(formula)
+        if isinstance(result, sat_solver.Sat):
+            expected.append("Sat:#[" + ", ".join(_lean_bool(b) for b in result.model) + "]")
+        else:
+            expected.append("Unsat")
+    assert _run_lean_eval_lines("\n".join(text) + "\n") == expected

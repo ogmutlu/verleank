@@ -115,6 +115,13 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
 * **Decision** Carry constructor argument permutations in the IR so evaluation follows source order and construction follows field order. Normalize tuple unpacking to one RHS binding and ordered projections. Share typed patterns across the IRs and carry each match arm as a pattern and a statement block. Emit a branch-local bind for a fallible Boolean RHS. Keep signed dynamic indices checked through PyCompat and prove the Option lookup when a literal array and constant index establish bounds. Reject direct in-place mutation of the named iterated list during element iteration.
 * **Consequence** The strict three-layer route now generates the compiler artifact and the bootstrap test compares CPython and Lean on the compiler's own input IR. Lean 4.36.0 needs an explicit `sizeOf` descent proof for recursive traversal through arrays of pattern/body pairs. Function variants and measured while loops emit native termination obligations. The ranked evaluator agrees with ordinary finite while derivations when the measure decreases at every continuation.
 
+
+## ADR-015 — Logical declarations and one transpiler backend
+
+* **Context** The final pyverean benchmarks combine executable bodies with preconditions, postconditions, ghost definitions, and inductive rules. The SAT specification also needs a pure lookup whose bounds follow from a preceding guard.
+* **Decision** Resolve Python syntax into typed declarations with a shared logical expression tree. The verified core lowers signature types and preserves the exact formula tree and rule order. It also tracks PyCompat use inside formulas. Recognized array guards supply a proof for Lean's Option lookup, and other dynamic indexing uses checked operations. Both public transpilation entry points use the verified pipeline.
+* **Consequence** All eight artifacts use the same generator, and the handwritten benchmark specs remain the reference for their separate Lean implementations. Hypothesis compares executable contract clauses with actual Lean decisions and compares the SAT oracle with CPython. Lean 4.36.0 needs the generated Prop definitions unfolded before instance search can decide those closed test cases. The AST adapter and Lean printer are checked by differential tests, and the preservation theorems apply at the IR boundary.
+
 ---
 
 <!-- Template for new entries:

@@ -194,14 +194,22 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 - `./scripts/verify_lean.sh` exited 0. Lake built 92 jobs, the independent kernel accepted the export using `Classical.choice`, `propext`, and `Quot.sound`, and Plausible reported 35 passed and 0 failed.
 - The full offline `ty` check passed. The Python and agent suite reported 106 passed in 80.85s.
 
+## Transpiler Sub-slice 2B — Contracts and Backend Retirement
+
+- The verified pipeline handles ghost definitions, preconditions, postconditions, contract-only stubs, quantified formulas, inductive rules, and references to existing Lean declarations. It regenerates all eight modules under `lean/GeneratedSpecs`. The public entry points use this pipeline, and the legacy emitter has been removed.
+- The Lean compiler proofs preserve exact formulas and Horn clauses across the IR and enforce the logical import boundary. All existing theorems in `Benchmarks.PyRoundtrip` compile against the regenerated specs. The self-bootstrap comparison includes both the compiler and SAT inputs.
+- `./scripts/verify_lean.sh` exited 0. Lake built 92 jobs, the independent kernel accepted the export with only `Classical.choice`, `propext`, and `Quot.sound`, and Plausible reported 37 passed and 0 failed.
+- `lean_verify` audited all seven new or edited 2B theorems with `trust: "standard"`, no nonstandard axioms, and no warnings.
+- The full offline `ty` check passed. The Python and agent suite reported 110 passed in 82.88s. CPython differential tests include decidable contract clauses, guarded ADT lookup, and five SAT oracle cases.
+- The verified subset requires a variant for `while` and rejects case guards, direct mutation of an iterated list, and executable calls to helpers inferred fallible by the checker.
+
 ## SAT Solver Project — Step 0 Checkpoint (READY FOR STEP 1)
 
-- [x] Minimal audit-first ground-truth spec in `python/benchmarks/sat_solver.py` -> `lean/GeneratedSpecs/SatSolver.lean` (113 lines, zero `PyCompat`, zero `partial`: `Lit`, `CNF`, `SatResult`, `valid_cnf`, `eval_lit`, `eval_clause`, `eval_cnf`, `valid_sat_result`, `solve_sat_pre/post`, total `brute_force_sat_spec` with `termination_by`/`decreasing_by`).
+- [x] Minimal audit-first ground-truth spec in `python/benchmarks/sat_solver.py` -> `lean/GeneratedSpecs/SatSolver.lean` (118 lines, zero `PyCompat`, zero `partial`: `Lit`, `CNF`, `SatResult`, `valid_cnf`, `eval_lit`, `eval_clause`, `eval_cnf`, `valid_sat_result`, `solve_sat_pre/post`, total `brute_force_sat_spec` with `termination_by`/`decreasing_by`).
 - [x] Step 0 Hypothesis PBT in `python/tests/test_sat_pbt.py` (200 `pyspec.pbt.check_function` examples + 300 exhaustive soundness & completeness CNFs + edge cases & `PHP(3, 2)` + mutation test) + registered in `python/tests/test_roundtrip.py`.
 
 ---
 
-## Concrete Starting Tasks for Next Session
-Two clean, independent next milestones are ready to start immediately:
-1. **Transpiler Sub-slice 2B (Contracts and backend retirement).** Lower ghost functions, pre/postconditions, contract-only stubs, inductive rules, and Lean declaration wrappers. Regenerate all eight modules through the verified core, verify the round-trip theorems, and retire `_LeanEmitter`.
-2. **SAT Solver Steps 1–3:** Build & verify Stage 1 textbook DPLL (`lean/Benchmarks/SatSolver/{Spec,Impl,Proof}.lean`) + `Plausible` checks against read-only `GeneratedSpecs.SatSolver.solve_sat_post`, refine to an optimized trail-based solver (audited via `lean_verify`, `./scripts/verify_lean.sh`, `lake comparator`), and export via C FFI `.so` with Hypothesis differential PBT & speedup benchmarks.
+## Concrete Starting Task for Next Session
+
+Build and verify textbook DPLL in `lean/Benchmarks/SatSolver/{Spec,Impl,Proof}.lean` against the generated `solve_sat_post`. Use the compiled brute-force oracle for differential testing, then refine DPLL to the trail-based solver.
