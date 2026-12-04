@@ -14,6 +14,7 @@ from verleank.scaffold import (
     AUTOGEN_LEAN_HEADER,
     PLACEHOLDER_MARKER,
     REPO_ROOT,
+    _render_domain_pbt_stub,
     _render_lean_pbt,
     _write_if_missing_or_marker,
     has_scaffold_marker,
@@ -118,9 +119,16 @@ def run_lean_pbt(project_dir: Path, *, timeout_s: float = 240.0) -> PBTSuiteOutc
     impl_ready = impl_file.exists() and not has_scaffold_marker(
         impl_file.read_text(encoding="utf-8"), PLACEHOLDER_MARKER
     )
+    domain_pbt_file = lean_dir / "DomainPBT.lean"
+    if not domain_pbt_file.exists():
+        domain_pbt_file.write_text(_render_domain_pbt_stub(manifest), encoding="utf-8")
+    has_domain_lib = (
+        (lean_dir / "lakefile.toml").exists()
+        and 'name = "DomainPBT"' in (lean_dir / "lakefile.toml").read_text(encoding="utf-8")
+    )
     _write_if_missing_or_marker(
         lean_dir / "PBT.lean",
-        _render_lean_pbt(manifest, impl_ready=impl_ready),
+        _render_lean_pbt(manifest, impl_ready=impl_ready, include_domain=has_domain_lib),
         AUTOGEN_LEAN_HEADER,
     )
 

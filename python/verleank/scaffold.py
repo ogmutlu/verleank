@@ -152,7 +152,7 @@ def _render_lakefile(
         libs.append("Spec")
     if use_idiomatic:
         libs.append("SpecEquiv")
-    libs.extend(["Challenge", "Impl", "Proof", "FFIExports"])
+    libs.extend(["Challenge", "Impl", "Proof", "DomainPBT", "FFIExports"])
 
     verleank_path = _lake_dep_path(repo_lean_dir, project_lean_dir)
     plausible_dir = repo_lean_dir / ".lake" / "packages" / "plausible"
@@ -492,13 +492,49 @@ def _is_plausible_compatible(t: TargetSpec) -> bool:
     return all(ty.strip() in _PLAUSIBLE_SIMPLE_TYPES for _, ty in t.lean_params)
 
 
-def _render_lean_pbt(manifest: ProjectManifest, *, impl_ready: bool) -> str:
+def _render_domain_pbt_stub(manifest: ProjectManifest) -> str:
+    """Create initial agent/user-owned `lean/DomainPBT.lean` (never overwritten once present)."""
+    spec_mod = "GeneratedSpec" if manifest.origin == "python" else "Spec"
+    imports = ["import SpecCore.PBT", f"import {spec_mod}"]
+    if manifest.uses_pycompat:
+        imports.append("import PyCompat")
+    lines: list[str] = [
+        *imports,
+        "-- Add `import Impl` once `Impl.lean` is ready.",
+        "",
+        "/-!",
+        "Domain-specific Lean `Plausible` PBT checks (AGENT / USER-OWNED).",
+        "Never overwritten by `verleank sync`. Add custom ADT generators, `checkPropIO`, and",
+        "`expectFailsIO` mutant checks to `DomainPBT.checks`; `lean/PBT.lean` runs them",
+        "automatically alongside auto-generated checks during `verleank pbt --lean` and `audit`.",
+        "-/",
+        "",
+        "namespace DomainPBT",
+        "",
+        "open SpecCore.PBT",
+        "",
+        "def checks : List (IO Bool) := []",
+        "",
+        "end DomainPBT",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _render_lean_pbt(
+    manifest: ProjectManifest,
+    *,
+    impl_ready: bool,
+    include_domain: bool = True,
+) -> str:
     spec_mod = "GeneratedSpec" if manifest.origin == "python" else "Spec"
     imports = ["import SpecCore.PBT", f"import {spec_mod}"]
     if manifest.uses_pycompat:
         imports.append("import PyCompat")
     if impl_ready:
         imports.append("import Impl")
+    if include_domain:
+        imports.append("import DomainPBT")
 
     lines: list[str] = [
         AUTOGEN_LEAN_HEADER,
@@ -576,14 +612,25 @@ def _render_lean_pbt(manifest: ProjectManifest, *, impl_ready: bool) -> str:
                 )
 
     if checks:
-        lines.append("  runSuite [")
+        lines.append("  let autoChecks : List (IO Bool) := [")
         lines.append(",\n".join(checks))
         lines.append("  ]")
     else:
-        lines.append("  -- No auto-synthesized simple-type Plausible checks (custom ADTs or non-decidable Prop).")
-        lines.append("  -- Remove the autogen header above and add custom `checkPropIO` checks here.")
-        lines.append('  IO.println "PBT Summary: 0 auto-checks (add custom Plausible checks for ADT/Prop specs)."')
-    lines.append("")
+        lines.append("  let autoChecks : List (IO Bool) := []")
+
+    if include_domain:
+        lines.append("  let allChecks := autoChecks ++ DomainPBT.checks")
+    else:
+        lines.append("  let allChecks := autoChecks")
+    lines.extend(
+        [
+            "  if allChecks.isEmpty then",
+            '    IO.println "PBT Summary: 0 checks (add custom Plausible checks in `lean/DomainPBT.lean`)."',
+            "  else",
+            "    runSuite allChecks",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -977,10 +1024,15 @@ def sync_project(
         and not has_scaffold_marker((lean_dir / "Impl.lean").read_text(encoding="utf-8"), PLACEHOLDER_MARKER)
     )
 
-    # Generate PBT scaffolds (non-destructive if user removed autogen header)
+    # Generate PBT scaffolds:
+    # - `lean/DomainPBT.lean`: agent/user-owned domain checks (created once, never overwritten)
+    # - `lean/PBT.lean`: auto-generated runner combining autoChecks ++ DomainPBT.checks
+    domain_pbt_path = lean_dir / "DomainPBT.lean"
+    if not domain_pbt_path.exists():
+        domain_pbt_path.write_text(_render_domain_pbt_stub(manifest), encoding="utf-8")
     _write_if_missing_or_marker(
         lean_dir / "PBT.lean",
-        _render_lean_pbt(manifest, impl_ready=impl_ready),
+        _render_lean_pbt(manifest, impl_ready=impl_ready, include_domain=True),
         AUTOGEN_LEAN_HEADER,
     )
     if manifest.origin == "python":

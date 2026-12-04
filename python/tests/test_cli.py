@@ -147,13 +147,14 @@ def naive_bound(n: int) -> int:
     assert "[PASS] pbt (python):" in pbt_out
     assert "2 passed" in pbt_out
 
-    # Prompt mentions biconditional SpecEquiv, locked files, and separate `pbt/test_domain_pbt.py`
+    # Prompt mentions biconditional SpecEquiv, locked files, and separate domain PBT files
     assert cli_main(["prompt", str(proj), "--print"]) == 0
     prompt_out = capsys.readouterr().out
     assert "SpecEquiv.lean" in prompt_out
     assert "↔" in prompt_out
     assert "find_bound_correct" in prompt_out
     assert "pbt/test_domain_pbt.py" in prompt_out
+    assert "lean/DomainPBT.lean" in prompt_out
 
 
 def test_cli_python_end_to_end_idiomatic_ffi_audit_and_anticheat(
@@ -402,10 +403,31 @@ theorem isqrt_correct (n : Nat) (_h_pre : Spec.isqrt_pre n) :
         encoding="utf-8",
     )
 
-    # `verleank pbt` on Lean-origin runs Lean Plausible only
+    # Agent adds a separate domain-specific Lean `Plausible` check in `lean/DomainPBT.lean`
+    assert (proj / "lean" / "DomainPBT.lean").exists()
+    (proj / "lean" / "DomainPBT.lean").write_text(
+        """import SpecCore.PBT
+import Spec
+import Impl
+
+namespace DomainPBT
+
+open SpecCore.PBT
+
+def checks : List (IO Bool) := [
+  checkPropIO "domain: isqrt 0 = 0" (Impl.isqrt 0 = 0)
+]
+
+end DomainPBT
+""",
+        encoding="utf-8",
+    )
+
+    # `verleank pbt` on Lean-origin runs BOTH auto-generated `PBT.lean` AND `DomainPBT.checks`
     assert cli_main(["pbt", str(proj)]) == 0
     pbt_out = capsys.readouterr().out
     assert "[PASS] pbt (lean):" in pbt_out
+    assert "2 passed, 0 failed" in pbt_out
     assert "pbt (python)" not in pbt_out
 
     # Full audit passes (including `bwrap` `lake comparator` + TCB footprint)

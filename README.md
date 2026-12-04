@@ -254,7 +254,8 @@ projects/<name>/
     ├── SpecEquiv.lean         # [AGENT] Biconditional `Spec ↔ GeneratedSpec` proofs
     ├── Impl.lean              # [AGENT] Fast verified Lean implementation
     ├── Proof.lean             # [AGENT] Correctness proofs importing `SpecEquiv`
-    └── PBT.lean               # Lean `Plausible` tests (remove line 1 to customize)
+    ├── PBT.lean               # Auto-generated Lean `Plausible` runner (runs auto + `DomainPBT.checks`)
+    └── DomainPBT.lean         # [AGENT / USER] Domain-specific Lean `Plausible` PBT & mutant checks
 ```
 
 ---

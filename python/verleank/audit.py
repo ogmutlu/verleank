@@ -300,8 +300,15 @@ def _bwrap_audit_workspace(
         stage_dir = Path(tmpdir) / "lean"
         stage_dir.mkdir(parents=True, exist_ok=True)
 
-        # Copy all project sources/configs except `.lake/`, `lakefile.toml`, `lake-manifest.json`, `PBT.lean`
-        skip_names = {".lake", "lakefile.toml", "lake-manifest.json", "PBT.lean", "_verleankAuditCheck.lean"}
+        # Copy all project sources/configs except `.lake/`, `lakefile.toml`, `lake-manifest.json`, PBT files
+        skip_names = {
+            ".lake",
+            "lakefile.toml",
+            "lake-manifest.json",
+            "PBT.lean",
+            "DomainPBT.lean",
+            "_verleankAuditCheck.lean",
+        }
         for entry in lean_dir.iterdir():
             if entry.name in skip_names:
                 continue
