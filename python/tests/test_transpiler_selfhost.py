@@ -14,8 +14,10 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -25,8 +27,15 @@ from benchmarks import sat_solver
 
 from pyspec.ast_lower import lower_source_to_pyir
 from pyspec.checker import check_file, check_source
+from pyspec.ffi_gen import BENCHMARKS_FFI_SPEC, build_shared_library
 from pyspec.lean_printer import print_module
-from pyspec.transpiler import transpile_source, transpile_verified_file, transpile_verified_source
+from pyspec.transpiler import (
+    TranspileBackend,
+    transpile_file,
+    transpile_source,
+    transpile_verified_file,
+    transpile_verified_source,
+)
 from pyspec.transpiler_core import (
     LEApply,
     LEAscribe,
@@ -179,11 +188,13 @@ from pyspec.transpiler_core import (
     UnNot,
     transpile_module,
 )
+from pyspec.transpiler_native import NativeTranspiler
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 LEAN_DIR = REPO_ROOT / "lean"
 TRANSPILER_CORE_PY = REPO_ROOT / "python" / "pyspec" / "transpiler_core.py"
 TRANSPILER_CORE_LEAN = LEAN_DIR / "GeneratedSpecs" / "TranspilerCore.lean"
+SAT_SOLVER_PY = REPO_ROOT / "python" / "benchmarks" / "sat_solver.py"
 
 
 def _run_lean_eval_lines(lean_code: str) -> list[str]:
@@ -984,9 +995,7 @@ def _ser_lean_module(m: LeanModule) -> str:
     return f"(LeanModule.mk {_lean_str(m.name)} {_lean_bool(m.imports_pycompat)} #[{funcs}] #[{decls}] #[{logic}] {_lean_str(m.doc)})"
 
 
-def test_bootstrap_differential_cpython_vs_lean_transpiler_core() -> None:
-    """CPython `transpile_module` and Lean `GeneratedSpecs.TranspilerCore.transpile_module_spec`
-    must produce structurally identical `LeanModule` outputs across pure and fallible modules."""
+def _bootstrap_modules() -> list[PyModule]:
     pure_mod = lower_source_to_pyir(
         """
 def sum_range_pure(n: int, flag: bool) -> int:
@@ -1057,9 +1066,12 @@ def nested_ops(xs: list[int], d: int) -> list[int]:
     )
 
     compiler_module = lower_source_to_pyir(TRANSPILER_CORE_PY.read_text(encoding="utf-8"), "Compiler")
-    sat_source = REPO_ROOT / "python" / "benchmarks" / "sat_solver.py"
-    sat_mod = lower_source_to_pyir(sat_source.read_text(encoding="utf-8"), "SatContracts")
-    modules = [pure_mod, slice_only_mod, fallible_mod, rich_ir_mod, compiler_module, sat_mod]
+    sat_mod = lower_source_to_pyir(SAT_SOLVER_PY.read_text(encoding="utf-8"), "SatContracts")
+    return [pure_mod, slice_only_mod, fallible_mod, rich_ir_mod, compiler_module, sat_mod]
+
+
+def test_bootstrap_differential_cpython_vs_lean_transpiler_core() -> None:
+    """CPython and Lean `#eval` produce structurally identical IR for the bootstrap modules."""
     lean_decls: list[str] = [
         "import GeneratedSpecs.TranspilerCore",
         "open GeneratedSpecs.TranspilerCore",
@@ -1067,7 +1079,7 @@ def nested_ops(xs: list[int], d: int) -> list[int]:
     ]
     eval_lines: list[str] = ["#eval show IO Unit from do"]
 
-    for idx, py_mod in enumerate(modules):
+    for idx, py_mod in enumerate(_bootstrap_modules()):
         expected_lean = transpile_module(py_mod)
         lean_decls.append(f"def mod_{idx} : PyModule := {_ser_py_module(py_mod)}")
         lean_decls.append(f"def exp_{idx} : LeanModule := {_ser_lean_module(expected_lean)}")
@@ -1086,6 +1098,58 @@ def nested_ops(xs: list[int], d: int) -> list[int]:
         "Compiler:true:false",
         "SatContracts:true:false",
     ]
+
+
+def test_bootstrap_differential_cpython_vs_native_core(native_transpiler: NativeTranspiler) -> None:
+    for py_mod in _bootstrap_modules():
+        assert native_transpiler.transpile_module(py_mod) == transpile_module(py_mod), py_mod.name
+
+
+def test_native_core_preserves_strings_and_large_integers(native_transpiler: NativeTranspiler) -> None:
+    label = 'A\x00\n"雪😊e\u0301'
+    source = f"""
+def label() -> str:
+    return {label!r}
+
+def number() -> int:
+    return -{2**127 + 42}
+"""
+    module = lower_source_to_pyir(source)
+    assert native_transpiler.transpile_module(module) == transpile_module(module)
+
+
+def test_native_core_reports_invalid_input(native_transpiler: NativeTranspiler) -> None:
+    wrapper = native_transpiler.library.load_module()
+    for invalid in ("{", '{"name":"missing fields"}'):
+        response = json.loads(wrapper.transpile_json(invalid))
+        assert response.keys() == {"error"}
+        assert response["error"]
+    empty = PyModule("Empty", [])
+    assert native_transpiler.transpile_module(empty) == transpile_module(empty)
+
+
+def test_native_core_coexists_with_benchmark_ffi(
+    native_transpiler: NativeTranspiler, tmp_path: Path,
+) -> None:
+    benchmarks = build_shared_library(BENCHMARKS_FFI_SPEC, tmp_path)
+    script = """
+import json
+from runpy import run_path
+import sys
+
+wrappers = run_path(sys.argv[1]) | run_path(sys.argv[2])
+assert wrappers['isqrt'](81) == 9
+request = {'name': 'Mixed', 'funcs': [], 'data': [], 'logic': [], 'doc': ''}
+response = json.loads(wrappers['transpile_json'](json.dumps(request)))
+assert response['module']['name'] == 'Mixed'
+"""
+    wrapper_paths = [benchmarks.wrapper_path, native_transpiler.library.wrapper_path]
+    for paths in (wrapper_paths, wrapper_paths[::-1]):
+        run = subprocess.run(
+            [sys.executable, "-c", script, *(str(path) for path in paths)],
+            cwd=tmp_path, check=False, capture_output=True, text=True, timeout=30,
+        )
+        assert run.returncode == 0, run.stderr + run.stdout
 
 
 def test_verified_recursive_variant_compiles_and_evaluates_in_lean() -> None:
@@ -1145,7 +1209,7 @@ example : LogicForms.quantified false 0 := by simp [LogicForms.quantified]
     assert got == ["7"]
 
 
-def test_verified_sat_oracle_matches_cpython() -> None:
+def test_verified_sat_oracle_matches_cpython(transpiler_backend: TranspileBackend) -> None:
     lit = sat_solver.Lit
     formulas = [
         sat_solver.CNF(0, []),
@@ -1155,7 +1219,7 @@ def test_verified_sat_oracle_matches_cpython() -> None:
         sat_solver.CNF(2, [[lit(0, False), lit(1, False)], [lit(0, True)]]),
     ]
     text = [
-        "import GeneratedSpecs.SatSolver",
+        transpile_file(SAT_SOLVER_PY, namespace="GeneratedSpecs.SatSolver", backend=transpiler_backend),
         "open GeneratedSpecs.SatSolver",
         "def describe (result : SatResult) : String :=",
         "  match result with",

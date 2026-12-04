@@ -18,8 +18,10 @@
 extern "C" {
 #endif
 
-/* Lean 4.36.0 runtime entry point (not always declared in lean.h) */
+/* Lean 4.36.0 runtime and module-import entry points. */
 extern void lean_initialize_runtime_module(void);
+extern lean_obj_res initialize_Lean_ImportingFlag(uint8_t builtin);
+extern lean_obj_res lean_set_initializing(uint8_t importing);
 
 /* Error codes matching `PyCompat.PyError` constructor tags + 1 */
 #define AG_OK            0
@@ -48,6 +50,29 @@ static inline int ag_init_lean_module(
     lean_io_mark_end_initialization();
     *initialized_flag = 1;
     return AG_OK;
+}
+
+/* Modules importing the Lean library may register options after another FFI
+ * module has ended startup. Hold Lean's importing flag during initialization. */
+static inline int ag_init_lean_importing_module(
+    int *initialized_flag,
+    lean_object *(*module_init_fn)(uint8_t)
+) {
+    if (*initialized_flag) {
+        return AG_OK;
+    }
+    lean_initialize_runtime_module();
+    lean_obj_res res = initialize_Lean_ImportingFlag(1);
+    if (lean_io_result_is_error(res)) {
+        lean_dec_ref(res);
+        return AG_ERR_INIT;
+    }
+    lean_dec_ref(res);
+
+    lean_dec(lean_set_initializing(1));
+    int status = ag_init_lean_module(initialized_flag, module_init_fn);
+    lean_dec(lean_set_initializing(0));
+    return status;
 }
 
 /* Convert a C `int64_t` slice into a fresh owned Lean `Array Int` (refcount = 1). */

@@ -10,8 +10,9 @@ from pyspec.ast_lower import LowerError, lower_module_strict
 from pyspec.checker import CheckError, FunctionEffects, check_ast, check_file, check_source
 from pyspec.lean_printer import print_module
 from pyspec.transpiler_core import transpile_module
+from pyspec.transpiler_native import NativeTranspiler
 
-TranspileBackend = Literal["verified", "auto"]
+TranspileBackend = Literal["verified", "auto"] | NativeTranspiler
 
 
 class TranspileError(Exception):
@@ -20,13 +21,15 @@ class TranspileError(Exception):
 
 def _emit(
     source: str, effects: dict[str, FunctionEffects], namespace: str | None,
-    emit_spec_suffix: bool,
+    emit_spec_suffix: bool, backend: TranspileBackend = "verified",
 ) -> str:
     try:
         py_module = lower_module_strict(
             ast.parse(source), module_name=namespace or "", effects=effects,
             emit_spec_suffix=emit_spec_suffix,
         )
+        if isinstance(backend, NativeTranspiler):
+            return print_module(backend.transpile_module(py_module))
         return print_module(transpile_module(py_module))
     except (LowerError, ValueError) as error:
         raise TranspileError(f"Verified core backend rejected source: {error}") from error
@@ -40,14 +43,14 @@ def transpile_source(
     run_stage1: bool = True,
     backend: TranspileBackend = "verified",
 ) -> str:
-    """Check Python source and emit Lean through the verified IR pipeline."""
-    if backend not in ("verified", "auto"):
+    """Check Python source and emit Lean, optionally lowering with a loaded native backend."""
+    if backend not in ("verified", "auto") and not isinstance(backend, NativeTranspiler):
         raise TranspileError(f"Unknown transpiler backend {backend!r}.")
     checked = check_source(source, run_stage1=run_stage1)
     if not checked.ok:
         formatted = "\n".join(str(error) for error in checked.all_errors)
         raise TranspileError(f"Checker rejected Python source:\n{formatted}")
-    return _emit(source, checked.effects, namespace, emit_spec_suffix)
+    return _emit(source, checked.effects, namespace, emit_spec_suffix, backend)
 
 
 def transpile_file(
@@ -58,15 +61,17 @@ def transpile_file(
     run_stage1: bool = True,
     backend: TranspileBackend = "verified",
 ) -> str:
-    """Check a Python specification file and emit Lean through the verified IR pipeline."""
-    if backend not in ("verified", "auto"):
+    """Check a Python file and emit Lean, optionally lowering with a loaded native backend."""
+    if backend not in ("verified", "auto") and not isinstance(backend, NativeTranspiler):
         raise TranspileError(f"Unknown transpiler backend {backend!r}.")
     path = Path(file_path)
     checked = check_file(path, run_stage1=run_stage1)
     if not checked.ok:
         formatted = "\n".join(str(error) for error in checked.all_errors)
         raise TranspileError(f"Checker rejected {path}:\n{formatted}")
-    return _emit(path.read_text(encoding="utf-8"), checked.effects, namespace, emit_spec_suffix)
+    return _emit(
+        path.read_text(encoding="utf-8"), checked.effects, namespace, emit_spec_suffix, backend,
+    )
 
 
 def transpile_verified_source(

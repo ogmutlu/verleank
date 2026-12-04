@@ -20,6 +20,7 @@ import copy
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,7 @@ from pyspec.ast_lower import lower_source_to_pyir
 from pyspec.checker import check_ast
 from pyspec.decorators import get_metadata
 from pyspec.lean_printer import print_module
-from pyspec.transpiler import TranspileError, transpile_source, transpile_verified_source
+from pyspec.transpiler import TranspileBackend, TranspileError, transpile_source, transpile_verified_source
 from pyspec.transpiler_core import (
     LEApply,
     LEAscribe,
@@ -102,6 +103,7 @@ from pyspec.transpiler_core import (
     LTExcept,
     LeanExpr,
     LeanFunc,
+    LeanModule,
     LeanMonadicOp,
     LeanStmt,
     MOPyDiv,
@@ -1035,7 +1037,9 @@ def _exec_cpython_func(src: str, args: list[Any]) -> EvalRes:
 # ---------------------------------------------------------------------------
 
 
-def test_pbt_pyir_vs_leanir_bigstep_preservation() -> None:
+def test_pbt_pyir_vs_leanir_bigstep_preservation(
+    lower_transpiler_module: Callable[[PyModule], LeanModule],
+) -> None:
     """250 fuzzed multi-statement `PyFunc`s: exact big-step value + PyError + boundary preservation."""
     ok_seen = 0
     err_seen = 0
@@ -1051,7 +1055,7 @@ def test_pbt_pyir_vs_leanir_bigstep_preservation() -> None:
     def _run(data: tuple[PyFunc, list[Any]]) -> None:
         nonlocal ok_seen, err_seen, pure_seen
         fn, args = data
-        lfn = transpile_func(fn)
+        lfn = lower_transpiler_module(PyModule("FuzzMod", [fn])).funcs[0]
 
         # Structural safety: zero raw OpFloorDiv / OpMod in LeanIR
         assert not _lean_stmts_has_raw_divmod(lfn.body)
@@ -1080,7 +1084,9 @@ def test_pbt_pyir_vs_leanir_bigstep_preservation() -> None:
     assert pure_seen >= 5, f"Expected >= 5 pure functions, saw {pure_seen}"
 
 
-def test_pbt_cpython_vs_ast_lower_and_transpiler_core() -> None:
+def test_pbt_cpython_vs_ast_lower_and_transpiler_core(
+    lower_transpiler_module: Callable[[PyModule], LeanModule],
+) -> None:
     """150 fuzzed strict Python programs: CPython == PyIR == LeanIR + checker effect agreement."""
     checked = 0
 
@@ -1099,7 +1105,8 @@ def test_pbt_cpython_vs_ast_lower_and_transpiler_core() -> None:
         assert not errs, f"Generated Python failed Stage 2 checker: {errs}\n{src}"
 
         py_mod = lower_source_to_pyir(src, module_name="FuzzMod")
-        lean_mod = transpile_module(py_mod)
+        lean_mod = lower_transpiler_module(py_mod)
+        assert lean_mod == transpile_module(py_mod)
 
         # Verify Lean printer succeeds cleanly
         lean_code = print_module(lean_mod)
@@ -1340,7 +1347,7 @@ def _expected_lean_repr(res: EvalRes, *, fallible: bool) -> str:
     return str(res.val)
 
 
-def test_step0_declarative_contracts_match_python() -> None:
+def test_step0_declarative_contracts_match_python(transpiler_backend: TranspileBackend) -> None:
     src = """
 from pyspec import ensures, iff, requires
 from pyspec.predicates import forall_in_range, sorted_list
@@ -1356,7 +1363,7 @@ def bounded(xs: list[int], limit: int) -> bool:
 """
     if shutil.which("lake") is None:
         pytest.skip("lake not available in current PATH")
-    compiled = transpile_verified_source(src, namespace="ContractPbt")
+    compiled = transpile_source(src, namespace="ContractPbt", backend=transpiler_backend)
     ns: dict[str, Any] = {}
     exec(src, ns)
     metadata = get_metadata(ns["bounded"])
@@ -1438,8 +1445,11 @@ def mutate(xs: list[int]) -> int:
         transpile_source(src)
 
 
-def test_step2_end_to_end_verified_backend_vs_cpython_in_lean4() -> None:
-    """Compile `transpile_verified_source` output in real Lean 4.36.0 and verify CPython parity."""
+def test_step2_end_to_end_verified_backend_vs_cpython_in_lean4(
+    transpiler_backend: TranspileBackend,
+    lower_transpiler_module: Callable[[PyModule], LeanModule],
+) -> None:
+    """Compile each backend's output in real Lean 4.36.0 and verify CPython parity."""
     if shutil.which("lake") is None:
         pytest.skip("lake not available in current PATH (run outside sandbox)")
 
@@ -1610,7 +1620,9 @@ def while_sum(n: int, xs: list[int]) -> int:
     eval_lines: list[str] = []
 
     for fname, src, arg_sets in cases:
-        emitted = transpile_verified_source(src, namespace=f"Mod_{fname}", run_stage1=False)
+        emitted = transpile_source(
+            src, namespace=f"Mod_{fname}", run_stage1=False, backend=transpiler_backend,
+        )
         if fname in {"pure_indexed_match", "guarded_match"}:
             assert "import PyCompat" not in emitted
         # Strip top-level imports (hoisted once at top of scratch file)
@@ -1623,7 +1635,7 @@ def while_sum(n: int, xs: list[int]) -> int:
         lean_blocks.append("")
 
         py_mod = lower_source_to_pyir(src, module_name=f"Mod_{fname}")
-        lean_mod = transpile_module(py_mod)
+        lean_mod = lower_transpiler_module(py_mod)
         is_fallible = lean_mod.funcs[0].is_fallible
 
         ns: dict[str, Any] = {}
