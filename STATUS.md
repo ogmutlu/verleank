@@ -1,14 +1,13 @@
 # STATUS.md — Antigravity Progress & Handoff State
 
-* **Active Phase:** Phase 2.5 (Self-Hosted & Verified `TranspilerCore`) **COMPLETE** — Ready for Phase 3 (AI Optimization & Proof Loop in `agent/`)
+* **Active Phase:** Phase 3 (AI Optimization & Proof Loop in `agent/`) **COMPLETE** — Ready for Phase 4 (Native C FFI Export, Python Drop-In & Binary PBT in `ffi_gen`)
 * **Pinned Toolchain:** `leanprover/lean4:v4.36.0` (commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Lake `5.0.0-src+611c117`)
 * **Pinned `Plausible`:** `leanprover-community/plausible` @ `v4.36.0` (`054b228ce0ac61d767c6e71ba73a24728f191b72`)
-* **Python Environment:** `python/.venv` (Python 3.13.5, `ty 1.1.0`, `hypothesis 6.170.27`, `pytest 9.2.0`, optional `mypy 2.4.1`)
+* **Python Environment:** `uv 0.12.21` (`python/pyproject.toml` + `python/uv.lock` -> `python/.venv`, Python 3.13.5, `ty 1.1.0`, `hypothesis 6.170.28`, `pytest 9.2.0`; no `mypy`/`pyright`)
 * **Last Verification Gate Runs:**
   * `./scripts/verify_lean.sh` — **PASS** (exit code `0`, 85 jobs, kernel accepted with `{Classical.choice, propext, Quot.sound}`, 25/25 `Plausible` PBT passed)
-  * `python/.venv/bin/ty check --project python --error-on-warning python/pyspec python/scripts python/tests` — **PASS** (`All checks passed!`)
-  * `python/.venv/bin/mypy --config-file python/pyproject.toml --follow-imports=silent python/pyspec python/scripts python/tests` — **PASS** (`Success: no issues found in 16 source files`)
-  * `python/.venv/bin/pytest -v python/tests` — **PASS** (`69 passed, 0 failed, 0 skipped`: 55 unit/checker/PBT/round-trip + 4 CPython-vs-Lean `#eval` differential + 10 ADT/`match`/self-hosting/bootstrap differential tests)
+  * `uv run --project python --offline ty check --project python --error-on-warning python/pyspec python/scripts python/tests agent` — **PASS** (`All checks passed!`)
+  * `uv run --project python --offline pytest -c python/pyproject.toml -v python/tests agent/tests` — **PASS** (`79 passed, 0 failed, 0 skipped`: 54 unit/checker/PBT/round-trip + 4 CPython-vs-Lean `#eval` differential + 10 ADT/`match`/self-hosting/bootstrap differential + 11 Phase 3 agent security-gate & dual-path end-to-end loop tests)
 
 ---
 
@@ -125,32 +124,39 @@ Uses axioms: Classical.choice, propext, Quot.sound
 PBT Summary: 25 passed, 0 failed.
 ```
 
-### Python Static & Test Suite Outputs
+### Python Static & Test Suite Outputs (`uv` + `ty`)
 ```text
-$ python/.venv/bin/ty check --project python --error-on-warning python/pyspec python/scripts python/tests
+$ uv run --project python --offline ty check --project python --error-on-warning python/pyspec python/scripts python/tests agent
 All checks passed!
 
-$ python/.venv/bin/mypy --config-file python/pyproject.toml --follow-imports=silent python/pyspec python/scripts python/tests
-Success: no issues found in 16 source files
+$ uv run --project python --offline pytest -c python/pyproject.toml -v python/tests/test_checker.py python/tests/test_pbt.py python/tests/test_roundtrip.py
+54 passed in 4.67s
 
-$ python/.venv/bin/pytest -v python/tests/test_checker.py python/tests/test_pbt.py python/tests/test_roundtrip.py
-55 passed in 4.13s
-
-$ python/.venv/bin/pytest -v python/tests/test_differential.py
-4 passed in 10.54s
-
-$ python/.venv/bin/pytest -v python/tests/test_transpiler_selfhost.py
-10 passed in 3.65s
+$ uv run --project python --offline pytest -c python/pyproject.toml -v python/tests/test_differential.py python/tests/test_transpiler_selfhost.py agent/tests/test_agent.py
+25 passed in 54.80s
 ```
 
 ---
 
-## Next Agent Starting Point (Phase 3: AI Optimization & Proof Loop in `agent/`)
-1. Create `agent/` with a clean modular harness that accepts either a native Lean `Spec.lean` or a Python spec (checked & transpiled via `pyspec` into a read-only `Spec.lean`).
-2. Add the Lean 4.36.0 performance & verification style guide consumed by the synthesis agent (single-owner `Array` updates, `UInt64`/`USize`, tail recursion, `decreasing` in `Impl.lean` + `vcgen invariants` in `Proof.lean` per ADR-005, `SpecCore`/`PyCompat` `@[spec]` usage).
-3. Implement the automated verifier gate (`agent/verifier.py`) enforcing:
-   * Read-only SHA-256 integrity check on `Spec.lean` (rejecting any mutation of the spec).
-   * `lake build`, `lake check` (or `lean_verify` / `lake comparator`), and `Plausible` PBT before accepting a proof.
-   * Microbenchmark runner comparing candidate `Impl.lean` runtime against naive `Spec.lean` (or CPython baseline).
-4. Implement the iterative synthesis/proof repair loop feeding structured Lean compiler errors, `vcgen` unsolved goals, and `Plausible` counterexamples back into the optimizer/prover until the verifier gate passes with zero `sorry` and standard axioms only.
-5. Validate the end-to-end `agent/` loop on benchmark tasks sourced from both native Lean (`lean/Benchmarks/`) and Python-generated specs (`lean/GeneratedSpecs/`), and add automated tests for the verifier gate (including tamper detection on `Spec.lean` and rejection of `sorry`/custom axioms).
+## Phase 3 Checklist: AI Optimization & Proof Loop (`agent/`) (COMPLETE)
+
+### Framework-Free Harness, Anti-Cheating Gate & Dual-Path Loop
+- [x] `agent/style_guide.md`: Curated Lean 4.36.0 performance & verification style guide (Perceus single-owner `Array` updates, `UInt64`/`USize`, `while ... decreasing` + external `vcgen invariants`, `Lean.Order.meet_prop_eq_and`, `SpecCore`/`PyCompat` lemmas, strict anti-cheating rules).
+- [x] `agent/task.py`: `OptimizationTask`, `ChallengeSpec`, `PBTSpec`, `BenchmarkSpec`, `make_lean_benchmark_source` (anti-LICM `iterIdx` loop), and dual entry-point loaders `load_lean_task` (Path A native Lean `Spec.lean`) and `load_python_task` (Path B strict Python `spec.py` -> `pyspec.checker` `ty`+AST -> optional `pyspec.pbt` -> `py2lean`).
+- [x] `agent/workspace.py`: Isolated offline Lean 4.36.0 Lake workspace manager (`SpecCore`, `PyCompat`, vendored `vendor/plausible`, read-only `0o444` + SHA-256 locked `TaskSpec.lean` & `TaskChallenge.lean`, `comparator.json`, workspace reuse for cached `.olean` builds).
+- [x] `agent/diagnostics.py`: Structured parser for Lean 4.36.0 diagnostics (both `lake build` prefix & standalone formats), `vcgen` unsolved VC goals, `Plausible` counterexamples, and `#print axioms`.
+- [x] `agent/benchmark.py`: Native compiled `task_bench` executable runner measuring `Impl` vs. naive `Spec` speedup (and optional CPython baseline speedup).
+- [x] `agent/verifier.py`: 6-stage anti-cheating `VerifierGate` (1: SHA-256 spec integrity, 2: comment/string-aware source-escape scan, 3: fast-fail `Plausible` PBT, 4: `lake build` + `sorry` check, 5: `#print axioms` + `bwrap`-sandboxed `lake comparator`, 6: native microbenchmark gate).
+- [x] `agent/prompts.py`, `agent/backends.py`, `agent/loop.py`, `agent/cli.py`: Structured prompt & repair-feedback builder, `SynthesisBackend` protocol (`ScriptedBackend`, stdlib `OpenAICompatibleBackend`, `CommandBackend`), iterative repair loop (`run_optimization_loop`), and `python -m agent` CLI (`prepare`, `verify`, `run`).
+- [x] `agent/tests/test_agent.py`: 11 tests covering unit parsing/scanning/loaders/backends, live Lean 4.36.0 anti-cheating gate rejections (SHA-256 tamper, `sorry`, custom `axiom`, `native_decide`, weakened theorem via `lake comparator`), Path A 4-turn binary search repair loop (`Plausible` counterexample -> `vcgen` goal -> `sorry` blocked -> verified + `lake comparator` + `>= 2x` native speedup), and Path B Python `spec.py` -> `pyspec` -> Lean repair loop (`Plausible` -> verified + `lake comparator` + `>= 2x` vs Lean spec & `> 5x` vs CPython).
+- [x] `uv` + `ty`-only toolchain migration (`python/pyproject.toml` + `python/uv.lock`, removed `mypy`/`pyright` fallback code and config).
+
+---
+
+## Next Agent Starting Point (Phase 4: Native C FFI Export, Python Drop-In & Binary PBT)
+1. Create `lean/FFI/` and `python/pyspec/ffi_gen.py` to auto-generate:
+   * Lean `@[export]` wrapper modules exposing verified `Impl.lean` functions with a clean C ABI (unboxed scalars `Int64`/`UInt64`/`Bool`, arbitrary-precision `Int` / `String` / `Array Int` marshaling, `Except PyError` error-code return channel).
+   * Minimal C runtime-initialization & marshaling shim (`lean_initialize_runtime_module`, refcount-safe `lean_array_*` / `lean_sarray_*` conversion, zero memory leaks).
+   * Typed Python `ctypes`/`cffi` drop-in module matching the original `spec.py` function signatures and Python exception types (`ZeroDivisionError`, `IndexError`, `ValueError`, `KeyError`).
+2. Compile and link verified Lean implementations into native `.so` shared libraries (`lake` + `leanc` / `cc`) and hook `pyspec.pbt` directly onto the compiled shared library to verify executable `@ensures` clauses and run differential Hypothesis fuzzing against the naive Python spec.
+3. Add end-to-end Phase 4 tests verifying drop-in replacement, exception parity, memory safety, and measured native speedup on representative benchmarks (`isqrt`, `binary_search`, `sort`, `prefix_sums`, `py_div_indexing`).

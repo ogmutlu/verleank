@@ -68,6 +68,18 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
   3. Self-transpile `transpiler_core.py` into `lean/GeneratedSpecs/TranspilerCore.lean` and formally prove in `lean/Benchmarks/TranspilerProof.lean`: floored-division/mod lowering soundness (`transpile_module_no_raw_divmod`), `SpecCore`/`PyCompat` import-boundary soundness (`lower_expr_pure_no_lifting` & `transpile_module_boundary_sound`), and exact big-step semantic preservation (`lower_expr_preserves_semantics`, proving identical values and left-to-right `PyError` short-circuiting under ANF monadic lifting and temporary-name hygiene).
 * **Consequence:** `GeneratedSpecs.TranspilerCore` is 100% total (`0` `partial`), pure (`0` `PyCompat` imports), verified under standard axioms only (`{propext, Classical.choice, Quot.sound}`), and cross-checked against CPython via structural `BEq` bootstrap differential tests in `python/tests/test_transpiler_selfhost.py`.
 
+## ADR-010: Phase 3 Framework-Free `agent/` Verification Harness, Isolated `bwrap` Workspaces & `uv` + `ty`-Only Toolchain
+* **Context:** Implementing Phase 3 (`agent/`) raised three architectural questions:
+  1. Whether to pull in an external agent framework (e.g., LangGraph) or keep the synthesis/verification harness in pure stdlib Python.
+  2. How to run `lake comparator` inside its hardened `bwrap` sandbox (which hides `/home/...` outside the project root) and run `Plausible` PBT + native benchmarks without dirtying `lean/` or hitting the network.
+  3. Whether `mypy` and `pyright` were still needed alongside Astral's `uv` and `ty 1.1.0`.
+* **Decision:**
+  1. Keep `agent/` 100% framework-free (zero external runtime deps beyond stdlib + `pyspec`) with a clean `SynthesisBackend` protocol (`ScriptedBackend`, `OpenAICompatibleBackend`, `CommandBackend`), layered anti-cheating `VerifierGate`, and pure Python iterative repair loop (`agent/loop.py`).
+  2. Stage each task in an isolated offline `TaskWorkspace` copying `lean-toolchain`, `SpecCore`, `PyCompat`, and vendored `vendor/plausible` inside the workspace root, locking `TaskSpec.lean` / `TaskChallenge.lean` read-only (`0o444`) with SHA-256 verification, using `lake comparator` with `"definition_names"` + `"theorem_names"` + `"permitted_axioms"`, and passing loop-variant `iterIdx` into `task_bench` calls so Lean's LCNF compiler cannot hoist timed pure calls via LICM.
+  3. Standardize the Python toolchain exclusively on Astral `uv` (`python/pyproject.toml` + `python/uv.lock`) + `ty` (`>=1.0.0`), removing `mypy` and `pyright` fallback branches and config.
+  4. Note Lean 4.36.0 details handled in `agent/diagnostics.py` and `agent/verifier.py`: `lake build` formats diagnostics with leading severity (`warning: File.lean:L:C: ...`), and `native_decide` emits per-theorem axioms named `<decl>._native.native_decide.ax_*` (caught by `#print axioms` and `lake comparator` alongside static scanning).
+* **Consequence:** Every anti-cheating check (SHA-256 spec lock, source escape scan, `Plausible` PBT counterexamples, `lake build` + `vcgen` goal parsing, `#print axioms`, `bwrap` `lake comparator`, and native microbenchmarks) executes cleanly offline in isolated workspaces across both native Lean and Python-generated specs, with a single pinned `uv` + `ty` Python workflow.
+
 ---
 
 <!-- Template for new entries:
