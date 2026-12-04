@@ -14,6 +14,7 @@ Covers:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -22,8 +23,6 @@ import tempfile
 from pathlib import Path
 
 import pytest
-
-from benchmarks import sat_solver
 
 from pyspec.ast_lower import lower_source_to_pyir
 from pyspec.checker import check_file, check_source
@@ -194,7 +193,117 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 LEAN_DIR = REPO_ROOT / "lean"
 TRANSPILER_CORE_PY = REPO_ROOT / "python" / "pyspec" / "transpiler_core.py"
 TRANSPILER_CORE_LEAN = LEAN_DIR / "GeneratedSpecs" / "TranspilerCore.lean"
-SAT_SOLVER_PY = REPO_ROOT / "python" / "benchmarks" / "sat_solver.py"
+
+_SAT_FIXTURE_SRC = '''from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TypeAlias
+
+from pyspec import PropLike, ensures, forall, implies, requires, spec, variant
+
+
+@dataclass(frozen=True)
+class Lit:
+    var: int
+    neg: bool
+
+
+@dataclass(frozen=True)
+class CNF:
+    num_vars: int
+    clauses: list[list[Lit]]
+
+
+@dataclass(frozen=True)
+class Sat:
+    model: list[bool]
+
+
+@dataclass(frozen=True)
+class Unsat:
+    pass
+
+
+SatResult: TypeAlias = Sat | Unsat
+
+
+@spec
+def valid_cnf(cnf: CNF) -> bool:
+    if cnf.num_vars < 0:
+        return False
+    for clause in cnf.clauses:
+        for lit in clause:
+            if lit.var < 0 or lit.var >= cnf.num_vars:
+                return False
+    return True
+
+
+@spec
+def eval_lit(lit: Lit, assign: list[bool]) -> bool:
+    if lit.var < 0 or lit.var >= len(assign):
+        return False
+    val: bool = assign[lit.var]
+    if lit.neg:
+        return not val
+    return val
+
+
+@spec
+def eval_clause(clause: list[Lit], assign: list[bool]) -> bool:
+    for lit in clause:
+        if eval_lit(lit, assign):
+            return True
+    return False
+
+
+@spec
+def eval_cnf(cnf: CNF, assign: list[bool]) -> bool:
+    for clause in cnf.clauses:
+        if not eval_clause(clause, assign):
+            return False
+    return True
+
+
+@spec
+def valid_sat_result(cnf: CNF, res: SatResult) -> PropLike:
+    match res:
+        case Sat(model):
+            return len(model) == cnf.num_vars and eval_cnf(cnf, model)
+        case Unsat():
+            return forall(
+                list[bool],
+                lambda a: implies(len(a) == cnf.num_vars, not eval_cnf(cnf, a)),
+            )
+
+
+@requires(lambda cnf: valid_cnf(cnf), label="valid_cnf")
+@ensures(lambda cnf, res: valid_sat_result(cnf, res), label="sat_sound_and_complete")
+def solve_sat(cnf: CNF) -> SatResult:
+    ...
+
+
+def _search_brute(cnf: CNF, assign: list[bool]) -> SatResult:
+    variant(cnf.num_vars - len(assign))
+    if len(assign) >= cnf.num_vars:
+        if eval_cnf(cnf, assign):
+            return Sat(assign.copy())
+        return Unsat()
+    left: list[bool] = assign.copy()
+    left.append(False)
+    match _search_brute(cnf, left):
+        case Sat(model):
+            return Sat(model)
+        case Unsat():
+            right: list[bool] = assign.copy()
+            right.append(True)
+            return _search_brute(cnf, right)
+
+
+@requires(lambda cnf: valid_cnf(cnf), label="valid_cnf")
+@ensures(lambda cnf, res: valid_sat_result(cnf, res), label="brute_sound_and_complete")
+def brute_force_sat(cnf: CNF) -> SatResult:
+    return _search_brute(cnf, [])
+'''
 
 
 def _run_lean_eval_lines(lean_code: str) -> list[str]:
@@ -1066,7 +1175,7 @@ def nested_ops(xs: list[int], d: int) -> list[int]:
     )
 
     compiler_module = lower_source_to_pyir(TRANSPILER_CORE_PY.read_text(encoding="utf-8"), "Compiler")
-    sat_mod = lower_source_to_pyir(SAT_SOLVER_PY.read_text(encoding="utf-8"), "SatContracts")
+    sat_mod = lower_source_to_pyir(_SAT_FIXTURE_SRC, "SatContracts")
     return [pure_mod, slice_only_mod, fallible_mod, rich_ir_mod, compiler_module, sat_mod]
 
 
@@ -1209,18 +1318,31 @@ example : LogicForms.quantified false 0 := by simp [LogicForms.quantified]
     assert got == ["7"]
 
 
-def test_verified_sat_oracle_matches_cpython(transpiler_backend: TranspileBackend) -> None:
-    lit = sat_solver.Lit
+def test_verified_sat_oracle_matches_cpython(
+    transpiler_backend: TranspileBackend, tmp_path: Path
+) -> None:
+    sat_file = tmp_path / "sat_fixture.py"
+    sat_file.write_text(_SAT_FIXTURE_SRC, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("_verleank_sat_fixture", sat_file)
+    assert spec is not None and spec.loader is not None
+    sat_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = sat_mod
+    try:
+        spec.loader.exec_module(sat_mod)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    lit = sat_mod.Lit
     formulas = [
-        sat_solver.CNF(0, []),
-        sat_solver.CNF(0, [[]]),
-        sat_solver.CNF(1, [[lit(0, True)]]),
-        sat_solver.CNF(1, [[lit(0, True)], [lit(0, False)]]),
-        sat_solver.CNF(2, [[lit(0, False), lit(1, False)], [lit(0, True)]]),
+        sat_mod.CNF(0, []),
+        sat_mod.CNF(0, [[]]),
+        sat_mod.CNF(1, [[lit(0, True)]]),
+        sat_mod.CNF(1, [[lit(0, True)], [lit(0, False)]]),
+        sat_mod.CNF(2, [[lit(0, False), lit(1, False)], [lit(0, True)]]),
     ]
     text = [
-        transpile_file(SAT_SOLVER_PY, namespace="GeneratedSpecs.SatSolver", backend=transpiler_backend),
-        "open GeneratedSpecs.SatSolver",
+        transpile_file(sat_file, namespace="SatFixture", backend=transpiler_backend),
+        "open SatFixture",
         "def describe (result : SatResult) : String :=",
         "  match result with",
         '  | .Unsat => "Unsat"',
@@ -1238,8 +1360,8 @@ def test_verified_sat_oracle_matches_cpython(transpiler_backend: TranspileBacken
         )
         cnf = f"CNF.mk {_lean_int(formula.num_vars)} #[{clauses}]"
         text.append(f"  IO.println (describe (brute_force_sat_spec ({cnf})))")
-        result = sat_solver.brute_force_sat(formula)
-        if isinstance(result, sat_solver.Sat):
+        result = sat_mod.brute_force_sat(formula)
+        if isinstance(result, sat_mod.Sat):
             expected.append("Sat:#[" + ", ".join(_lean_bool(b) for b in result.model) + "]")
         else:
             expected.append("Unsat")

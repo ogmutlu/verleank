@@ -222,22 +222,22 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 - [x] `docs/spec_guide.md`: Concise 1-page Spec Writing Guide covering `@target`/`@spec`/`@oracle`, `bool` vs. `Prop`, strict `pyspec` rules, and idiomatic `Spec.lean` guidelines.
 - [x] `python/tests/test_cli.py`: 4 comprehensive end-to-end tests (`4 passed in 44.06s`, down from 5m27s!) covering legacy project migration, no-copy `[[require]] path` workspace layout, mixed `@target`+`@oracle` Step 0 analysis & PBT, full Python-origin lifecycle with `--transpiler native` `.so` parity + idiomatic `Spec` + biconditional `SpecEquiv` verified inside `bwrap` `lake comparator` + FFI `.so` + full `audit` + 4 anti-cheating rejections (tampered `spec.py`, `native_decide` escape, weakened one-way `SpecEquiv`, stale `.so`), and full Lean-origin lifecycle (`init --from lean -> sync -> pbt -> audit`).
 - [x] `python/tests/test_ffi.py`: `9 passed in 14.55s` (including fresh standalone `PyCompat` FFI `.so` build via `[[require]] name = "verleank" path = ...`).
-- [x] `uv run --project python --offline ty check --project python --error-on-warning python/pyspec python/verleank python/scripts python/tests agent`: `All checks passed!`; pure Python unit suites (`test_checker`, `test_pbt`, `test_roundtrip`, `test_sat_pbt`): `59 passed`.
+- [x] `uv run --project python --offline ty check --project python --error-on-warning python/pyspec python/verleank python/scripts python/tests`: `All checks passed!`.
 
 ## verleank rename
 
 - The installed command and distribution are `verleank`. The Lake package is `verleank`, the runtime header is `lean/FFI/verleank_runtime.h`, and the C ABI uses the `verleank_` prefix.
 - The legacy project regression covers manifest and lock migration, generated scaffold refresh, preservation of a handwritten proof file, and rejection of a missing current lock. The focused CLI run reported 2 passed in 1.57s.
 - The offline `uv` lock update changed only the editable distribution entry. The installed `verleank --help` and the repo-wide `ty` check passed.
-- The rebuilt `libverleank_transpiler.so` reproduced all eight regenerated Lean specs byte for byte. `lean_verify` audited 143 benchmark, round-trip, and transpiler theorems with standard axioms and no issues. It also checked `FFI.Exports.verleankPyTransform_eq_spec` and `GeneratedSpecs.SatSolver.eval_lit` with standard axioms and no warnings.
+- The rebuilt `libverleank_transpiler.so` reproduced all generated Lean specs byte for byte. `lean_verify` audited 143 benchmark, round-trip, and transpiler theorems with standard axioms and no issues.
 
-## SAT Solver Project — Step 0 Checkpoint (READY FOR STEP 1)
+## SAT Solver Project
 
-- [x] Minimal audit-first ground-truth spec in `python/benchmarks/sat_solver.py` -> `lean/GeneratedSpecs/SatSolver.lean` (118 lines, zero `PyCompat`, zero `partial`: `Lit`, `CNF`, `SatResult`, `valid_cnf`, `eval_lit`, `eval_clause`, `eval_cnf`, `valid_sat_result`, `solve_sat_pre/post`, total `brute_force_sat_spec` with `termination_by`/`decreasing_by`).
-- [x] Step 0 Hypothesis PBT in `python/tests/test_sat_pbt.py` (200 `pyspec.pbt.check_function` examples + 300 exhaustive soundness & completeness CNFs + edge cases & `PHP(3, 2)` + mutation test) + registered in `python/tests/test_roundtrip.py`.
+- The old benchmark prototype (`python/benchmarks/sat_solver.py`, `lean/GeneratedSpecs/SatSolver.lean`, `python/tests/test_sat_pbt.py`) was removed so the SAT solver lives cleanly as a standalone `verleank` project under `projects/sat_solver/`.
+- `python/tests/test_transpiler_selfhost.py` keeps an inline SAT contract/oracle fixture so compiler bootstrap and guarded-indexing/recursion differential tests remain 100% self-contained.
 
 ---
 
 ## Concrete Starting Task for Next Session
 
-Build and verify textbook DPLL in `lean/Benchmarks/SatSolver/{Spec,Impl,Proof}.lean` against the generated `solve_sat_post`. Use the compiled brute-force oracle for differential testing, then refine DPLL to the trail-based solver.
+Develop and verify the SAT solver inside the standalone `verleank` project (`projects/sat_solver/`) using `verleank sync`, `verleank pbt`, `verleank prompt`, and `verleank audit`.
