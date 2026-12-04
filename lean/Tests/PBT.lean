@@ -13,6 +13,8 @@ import Benchmarks.PyDivIndexing.Spec
 import Benchmarks.PyDivIndexing.Impl
 import Benchmarks.GraphReachability.Spec
 import Benchmarks.GraphReachability.Impl
+import GeneratedSpecs.TranspilerCore
+import Benchmarks.TranspilerProof
 
 open SpecCore SpecCore.PBT
 open PyCompat
@@ -22,6 +24,57 @@ open Benchmarks.Sort
 open Benchmarks.PrefixSums
 open Benchmarks.PyDivIndexing
 open Benchmarks.GraphReachability
+open GeneratedSpecs.TranspilerCore
+open Benchmarks.TranspilerProof
+
+private def emptyFnEnv : FnEnv := fun _ _ => .vNone
+
+private def exceptValEq : Except PyError Val → Except PyError Val → Bool
+  | .ok v1, .ok v2 => v1 == v2
+  | .error e1, .error e2 => e1 == e2
+  | _, _ => false
+
+private def toValArray (xs : Array Int) : Val :=
+  .vArray (xs.map Val.vInt)
+
+private def mkPureLoopFunc : PyFunc :=
+  ⟨"pure_loop",
+    #[⟨"x", .PTInt⟩, ⟨"y", .PTInt⟩, ⟨"n", .PTInt⟩],
+    .PTInt,
+    #[.PSLet "acc" (.PEInt 0),
+      .PSLet "arr" (.PEList #[]),
+      .PSForRange "i" (.PEInt 0) (.PEVar "n")
+        #[.PSIf (.PECmp .CmpLt (.PEVar "i") (.PEVar "x"))
+            #[.PSLet "acc" (.PEBinOp .OpAdd (.PEVar "acc") (.PEBinOp .OpMul (.PEVar "i") (.PEVar "y")))]
+            #[.PSAppend "arr" (.PEBinOp .OpSub (.PEVar "i") (.PEVar "x"))]],
+      .PSReturn (.PEBinOp .OpAdd (.PEVar "acc") (.PELen (.PEVar "arr")))]⟩
+
+private def mkFallibleFunc : PyFunc :=
+  ⟨"fallible_fn",
+    #[⟨"x", .PTInt⟩, ⟨"d", .PTInt⟩, ⟨"i", .PTInt⟩, ⟨"xs", .PTList .PTInt⟩],
+    .PTInt,
+    #[.PSLet "q" (.PEBinOp .OpFloorDiv (.PEVar "x") (.PEVar "d")),
+      .PSLet "r" (.PEBinOp .OpMod (.PEVar "x") (.PEVar "d")),
+      .PSSet "xs" (.PEVar "i") (.PEBinOp .OpAdd (.PEVar "q") (.PEVar "r")),
+      .PSLet "tail" (.PESlice (.PEVar "xs") true (.PEInt 0) false (.PEInt 0)),
+      .PSReturn (.PEBinOp .OpAdd (.PEGet (.PEVar "tail") (.PEInt (-1))) (.PELen (.PEVar "tail")))]⟩
+
+private def mkRhsFirstSetFunc : PyFunc :=
+  ⟨"rhs_first_set",
+    #[⟨"d", .PTInt⟩, ⟨"i", .PTInt⟩, ⟨"xs", .PTList .PTInt⟩],
+    .PTInt,
+    #[.PSSet "xs" (.PEBinOp .OpFloorDiv (.PEInt 1) (.PEVar "d")) (.PEGet (.PEVar "xs") (.PEVar "i")),
+      .PSReturn (.PELen (.PEVar "xs"))]⟩
+
+private def mkLoopCaptureFunc : PyFunc :=
+  ⟨"loop_capture",
+    #[⟨"x", .PTInt⟩, ⟨"step", .PTInt⟩],
+    .PTInt,
+    #[.PSLet "total" (.PEInt 0),
+      .PSForRange "i" (.PEVar "x") (.PEBinOp .OpAdd (.PEVar "x") (.PEInt 4))
+        #[.PSLet "total" (.PEBinOp .OpAdd (.PEVar "total") (.PEVar "i")),
+          .PSLet "x" (.PEBinOp .OpAdd (.PEVar "x") (.PEVar "step"))],
+      .PSReturn (.PEVar "total")]⟩
 
 def main : IO Unit := do
   runSuite [
@@ -125,5 +178,36 @@ def main : IO Unit := do
       (∀ (n : Nat),
         let k := n % 12 + 2
         let g : Graph := ⟨Array.replicate k #[]⟩
-        reachImpl g 0 (k - 1) = false)
+        reachImpl g 0 (k - 1) = false),
+
+    -- TranspilerCore (Slice 1): Statement & Function Big-Step Semantic Preservation PBT
+    checkPropIO "TranspilerCore: pure loop/if/append PyFunc preserves big-step semantics"
+      (∀ (x y : Int) (n : Nat),
+        let n' : Int := (n % 8 : Nat)
+        let args : List Val := [.vInt x, .vInt y, .vInt n']
+        let lf := transpile_func_spec mkPureLoopFunc
+        exceptValEq (evalLeanFunc emptyFnEnv lf args) (evalPyFunc emptyFnEnv mkPureLoopFunc args) = true),
+    checkPropIO "TranspilerCore: fallible div/mod/set/slice/get PyFunc preserves values & PyErrors"
+      (∀ (x d i : Int) (xs : Array Int),
+        let args : List Val := [.vInt x, .vInt d, .vInt i, toValArray xs]
+        let lf := transpile_func_spec mkFallibleFunc
+        exceptValEq (evalLeanFunc emptyFnEnv lf args) (evalPyFunc emptyFnEnv mkFallibleFunc args) = true),
+    checkPropIO "TranspilerCore: PSSet RHS-first evaluation order preserved on errors"
+      (∀ (d i : Int) (xs : Array Int),
+        let args : List Val := [.vInt d, .vInt i, toValArray xs]
+        let lf := transpile_func_spec mkRhsFirstSetFunc
+        exceptValEq (evalLeanFunc emptyFnEnv lf args) (evalPyFunc emptyFnEnv mkRhsFirstSetFunc args) = true),
+    checkPropIO "TranspilerCore: for-range captures lo once despite body mutation"
+      (∀ (x step : Int),
+        let args : List Val := [.vInt x, .vInt step]
+        let lf := transpile_func_spec mkLoopCaptureFunc
+        exceptValEq (evalLeanFunc emptyFnEnv lf args) (evalPyFunc emptyFnEnv mkLoopCaptureFunc args) = true),
+    expectFailsIO "TranspilerCore: broken OpAdd->OpSub mutant rejected by big-step semantics"
+      (∀ (x y : Int),
+        let pf : PyFunc := ⟨"add", #[⟨"x", .PTInt⟩, ⟨"y", .PTInt⟩], .PTInt,
+          #[.PSReturn (.PEBinOp .OpAdd (.PEVar "x") (.PEVar "y"))]⟩
+        let badLf : LeanFunc := ⟨"add", #[⟨"x", .LTInt⟩, ⟨"y", .LTInt⟩], .LTInt, false,
+          #[.LSReturn (.LEBinOp .OpSub (.LEVar "x") (.LEVar "y"))]⟩
+        let args : List Val := [.vInt x, .vInt y]
+        exceptValEq (evalLeanFunc emptyFnEnv badLf args) (evalPyFunc emptyFnEnv pf args) = true)
   ]

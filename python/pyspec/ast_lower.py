@@ -281,6 +281,50 @@ def lower_stmts_ast(stmts: list[ast.stmt]) -> list[PyStmt]:
     return out
 
 
+def lower_module_strict(tree: ast.Module, module_name: str = "Main") -> PyModule:
+    """Strictly lower a Python `ast.Module` into `PyModule`, rejecting Slice 2 constructs.
+
+    Permits only imports, module docstrings, and undecorated `def` functions whose types and
+    bodies lie inside the formally verified `PyIR` core subset. Raises `LowerError` on any
+    contracts (`@requires`/`@ensures`), `@dataclass`, `TypeAlias`, or unsupported statements.
+    """
+    funcs: list[PyFunc] = []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            continue
+        if (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            continue
+        if isinstance(stmt, ast.FunctionDef):
+            if stmt.decorator_list:
+                raise LowerError(
+                    f"Decorated function '{stmt.name}' requires Slice 2 emitter (outside verified PyIR)."
+                )
+            if not stmt.body or (
+                len(stmt.body) == 1
+                and isinstance(stmt.body[0], ast.Expr)
+                and isinstance(stmt.body[0].value, ast.Constant)
+                and stmt.body[0].value.value is Ellipsis
+            ):
+                raise LowerError(
+                    f"Contract-only stub '{stmt.name}' is outside verified executable PyIR."
+                )
+            params = [PyParam(a.arg, lower_type_ast(a.annotation)) for a in stmt.args.args]
+            ret_ty = lower_type_ast(stmt.returns)
+            body = lower_stmts_ast(stmt.body)
+            funcs.append(PyFunc(stmt.name, params, ret_ty, body))
+            continue
+        raise LowerError(
+            f"Top-level construct {type(stmt).__name__} is outside verified PyIR core."
+        )
+    if not funcs:
+        raise LowerError("Module contains no functions for verified PyIR lowering.")
+    return PyModule(module_name, funcs)
+
+
 def lower_source_to_pyir(source: str, module_name: str = "Main") -> PyModule:
     """Parse Python source into frozen `PyModule` IR."""
     tree = ast.parse(source)

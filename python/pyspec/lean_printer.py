@@ -204,11 +204,13 @@ def _print_stmts(stmts: list[LeanStmt], indent: int, defined: set[str]) -> list[
                         _print_stmts(else_body, indent + 2, set(defined)) or [f"{pad}  pure ()"]
                     )
             case LSForRange(var, lo, hi, body):
+                lo_var = f"_{var}_lo"
                 off = f"_{var}_off"
+                out.append(f"{pad}let {lo_var} : Int := ({print_expr(lo)})")
                 out.append(
-                    f"{pad}for {off} in [0:Int.toNat (({print_expr(hi)}) - ({print_expr(lo)}))] do"
+                    f"{pad}for {off} in [0:Int.toNat (({print_expr(hi)}) - {lo_var})] do"
                 )
-                out.append(f"{pad}  let {var} : Int := ({print_expr(lo)}) + ({off} : Int)")
+                out.append(f"{pad}  let {var} : Int := {lo_var} + ({off} : Int)")
                 out.extend(_print_stmts(body, indent + 2, set(defined) | {var}) or [f"{pad}  pure ()"])
             case LSReturn(val):
                 out.append(f"{pad}return {print_expr(val)}")

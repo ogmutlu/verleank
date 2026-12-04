@@ -19,7 +19,9 @@ import ast
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
+from pyspec.ast_lower import LowerError, lower_module_strict
 from pyspec.checker import (
     CheckError,
     FunctionEffects,
@@ -31,6 +33,10 @@ from pyspec.checker import (
     check_file,
     check_source,
 )
+from pyspec.lean_printer import print_module
+from pyspec.transpiler_core import transpile_module as _transpile_pyir_module
+
+TranspileBackend = Literal["legacy", "verified", "auto"]
 
 
 class TranspileError(Exception):
@@ -47,6 +53,78 @@ PY_ERROR_MAP: dict[str, str] = {
     "ValueError": "PyError.valueError",
     "KeyError": "PyError.keyError",
 }
+
+LEAN_RESERVED_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "abbrev",
+        "axiom",
+        "break",
+        "by",
+        "class",
+        "coinductive",
+        "continue",
+        "decreasing_by",
+        "def",
+        "deriving",
+        "do",
+        "else",
+        "end",
+        "example",
+        "exists",
+        "export",
+        "extends",
+        "for",
+        "forall",
+        "from",
+        "fun",
+        "have",
+        "if",
+        "import",
+        "in",
+        "inductive",
+        "infix",
+        "infixl",
+        "infixr",
+        "instance",
+        "lemma",
+        "let",
+        "macro",
+        "match",
+        "mut",
+        "mutual",
+        "namespace",
+        "noncomputable",
+        "notation",
+        "opaque",
+        "open",
+        "partial",
+        "postfix",
+        "prefix",
+        "private",
+        "protected",
+        "rec",
+        "return",
+        "section",
+        "set_option",
+        "show",
+        "structure",
+        "syntax",
+        "termination_by",
+        "then",
+        "theorem",
+        "universe",
+        "unsafe",
+        "variable",
+        "where",
+        "while",
+        "with",
+    }
+)
+
+
+def _lean_ident(name: str) -> str:
+    """Escape Python identifiers that collide with Lean 4 reserved keywords."""
+    return f"{name}_" if name in LEAN_RESERVED_KEYWORDS else name
 
 
 def _decorator_name(dec: ast.expr) -> str | None:
@@ -186,7 +264,11 @@ class _LeanEmitter:
         self.tree = tree
         self.effects = effects
         self.options = options
-        self.uses_pycompat = any(e.uses_pycompat for e in effects.values())
+        self.uses_pycompat = any(
+            e.uses_pycompat
+            for e in effects.values()
+            if not e.is_contract_only and not e.calls_contract_only
+        )
         self.uses_intrinsic = False
         self.option_funcs: set[str] = set(OPTION_RETURNING_BUILTINS)
         self.func_defs: dict[str, ast.FunctionDef] = {}
@@ -407,7 +489,7 @@ class _LeanEmitter:
             if not fields:
                 lines.append(f"  | {vname}")
             else:
-                f_sig = " ".join(f"({fname} : {ft})" for fname, ft, _ in fields)
+                f_sig = " ".join(f"({_lean_ident(fname)} : {ft})" for fname, ft, _ in fields)
                 lines.append(f"  | {vname} {f_sig}")
         lines.append("  deriving Repr, BEq")
         return "\n".join(lines)
@@ -418,7 +500,7 @@ class _LeanEmitter:
         for item in cls.body:
             if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
                 lean_t = _transpile_type(item.annotation)
-                lines.append(f"  {item.target.id} : {lean_t}")
+                lines.append(f"  {_lean_ident(item.target.id)} : {lean_t}")
         deriving = "Repr, BEq" if cls.name in self.beq_only_types else "Repr, DecidableEq"
         lines.append(f"  deriving {deriving}")
         return "\n".join(lines)
@@ -447,8 +529,10 @@ class _LeanEmitter:
         param_names = [a.arg for a in fn.args.args]
         ret_lean = _transpile_type(fn.returns)
 
+        is_abstract = eff.is_contract_only or eff.calls_contract_only
+
         # Emit `@requires` as `<name>_pre` when present or contract-only
-        if req_lambdas or eff.is_contract_only:
+        if req_lambdas or is_abstract:
             pre_clauses = [self._emit_contract_body(lam, param_names, None) for lam in req_lambdas]
             pre_body = " ∧ ".join(pre_clauses) if pre_clauses else "True"
             pre_params = self._params_sig(fn, used_text=pre_body)
@@ -462,14 +546,14 @@ class _LeanEmitter:
             post_body = " ∧ ".join(ens_clauses)
             post_params = self._params_sig(fn, used_text=post_body)
             res_binder = "res" if re.search(r"\bres\b", post_body) else "_res"
-            post_lines = _format_doc_comment(ast.get_docstring(fn)) if eff.is_contract_only else []
+            post_lines = _format_doc_comment(ast.get_docstring(fn)) if is_abstract else []
             post_lines.append(
                 f"def {fn.name}_post {post_params} ({res_binder} : {ret_lean}) : Prop :=\n  {post_body}"
             )
             sections.append("\n".join(post_lines))
 
-        # Emit executable definition for non-contract-only functions
-        if not eff.is_contract_only:
+        # Emit executable definition for concrete (non-contract-only) functions
+        if not is_abstract:
             if eff.is_ghost:
                 sections.append(self._emit_ghost_def(fn))
             else:
@@ -480,9 +564,9 @@ class _LeanEmitter:
     def _params_sig(self, fn: ast.FunctionDef, *, used_text: str | None = None) -> str:
         parts: list[str] = []
         for a in fn.args.args:
-            pname = a.arg
+            pname = _lean_ident(a.arg)
             if used_text is not None and not re.search(rf"\b{re.escape(pname)}\b", used_text):
-                pname = f"_{pname}"
+                pname = f"_{a.arg}"
             parts.append(f"({pname} : {_transpile_type(a.annotation)})")
         return " ".join(parts)
 
@@ -572,20 +656,54 @@ class _LeanEmitter:
                 and isinstance(s.value.value, str)
             )
         ]
-        if len(stmts) == 1 and isinstance(stmts[0], ast.Return) and stmts[0].value is not None:
-            if _is_prop_annotation(fn.returns):
-                body_str = self._emit_prop_expr(stmts[0].value, {})
-            else:
-                body_str = self._emit_pure_expr(stmts[0].value)
-            lines.append(f"def {fn.name} {params} : {ret_lean} :=\n  {body_str}")
+        if _is_prop_annotation(fn.returns):
+            body_str = self._emit_prop_body(stmts, indent=2)
+            lines.append(f"def {_lean_ident(fn.name)} {params} : {ret_lean} :=\n{body_str}")
             return "\n".join(lines)
-        return self._emit_exec_def(fn, self.effects[fn.name], force_name=fn.name)
+        if len(stmts) == 1 and isinstance(stmts[0], ast.Return) and stmts[0].value is not None:
+            body_str = self._emit_pure_expr(stmts[0].value)
+            lines.append(f"def {_lean_ident(fn.name)} {params} : {ret_lean} :=\n  {body_str}")
+            return "\n".join(lines)
+        return self._emit_exec_def(fn, self.effects[fn.name], force_name=_lean_ident(fn.name))
+
+    def _emit_prop_body(self, stmts: list[ast.stmt], indent: int) -> str:
+        """Emit a structured `Prop`-valued function body (`return`, `match`, `if`)."""
+        pad = " " * indent
+        clean = [
+            s
+            for s in stmts
+            if not (
+                isinstance(s, ast.Expr)
+                and isinstance(s.value, ast.Constant)
+                and isinstance(s.value.value, str)
+            )
+        ]
+        if len(clean) == 1 and isinstance(clean[0], ast.Return) and clean[0].value is not None:
+            return f"{pad}{self._emit_prop_expr(clean[0].value, {})}"
+        if len(clean) == 1 and isinstance(clean[0], ast.Match):
+            m = clean[0]
+            subj = self._emit_prop_term(m.subject, {})
+            out = [f"{pad}match {subj} with"]
+            for case in m.cases:
+                pat_str, _ = self._emit_match_pattern(case.pattern)
+                arm_body = self._emit_prop_body(case.body, indent + 2)
+                out.append(f"{pad}| {pat_str} =>\n{arm_body}")
+            return "\n".join(out)
+        if len(clean) == 1 and isinstance(clean[0], ast.If):
+            s_if = clean[0]
+            cond = self._emit_prop_expr(s_if.test, {})
+            t_body = self._emit_prop_body(s_if.body, indent + 2)
+            e_body = self._emit_prop_body(s_if.orelse, indent + 2) if s_if.orelse else f"{pad}  True"
+            return f"{pad}if {cond} then\n{t_body}\n{pad}else\n{e_body}"
+        raise TranspileError(
+            "Unsupported statement sequence in `Prop`-returning `@spec` function."
+        )
 
     def _emit_exec_def(
         self, fn: ast.FunctionDef, eff: FunctionEffects, *, force_name: str | None = None
     ) -> str:
         lines = _format_doc_comment(ast.get_docstring(fn))
-        lean_name = (
+        lean_name = _lean_ident(
             force_name
             if force_name is not None
             else (f"{fn.name}_spec" if self.options.emit_spec_suffix else fn.name)
@@ -610,11 +728,15 @@ class _LeanEmitter:
             )
         ]
 
+        # Optional top-level `variant(expr)` -> `termination_by Int.toNat (expr)`
+        fn_variant_expr, stmts = _extract_variant_expr(stmts)
+
         self.temp_counter = 0
         self.local_types = {a.arg: (_type_head(a.annotation) or "unknown") for a in fn.args.args}
         # Fast path for single-return pure expression
         if (
             not eff.is_fallible
+            and fn_variant_expr is None
             and len(stmts) == 1
             and isinstance(stmts[0], ast.Return)
             and stmts[0].value is not None
@@ -635,6 +757,12 @@ class _LeanEmitter:
         do_head = "do" if eff.is_fallible else "Id.run do"
         lines.append(f"{prefix} {lean_name} {params} : {ret_sig} := {do_head}")
         lines.extend(do_lines)
+        if fn_variant_expr is not None:
+            meas_str = self._emit_pure_expr(fn_variant_expr)
+            lines.append(f"termination_by Int.toNat ({meas_str})")
+            lines.append(
+                "decreasing_by all_goals (try simp only [decide_eq_true_eq, Array.size_push] at *; omega)"
+            )
         return "\n".join(lines)
 
     def _has_bounded_while(self, stmts: list[ast.stmt]) -> bool:
@@ -697,6 +825,7 @@ class _LeanEmitter:
                 out.append(f"{pad}throw {self._emit_raise_exc(stmt.exc)}")
             elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
                 name = stmt.target.id
+                lean_v = _lean_ident(name)
                 lean_t = _transpile_type(stmt.annotation)
                 assert stmt.value is not None
                 lifted, val_str = self._emit_exec_expr(stmt.value, fallible=fallible)
@@ -704,23 +833,24 @@ class _LeanEmitter:
                     out.append(f"{pad}{l}")
                 self.local_types[name] = _type_head(stmt.annotation) or "unknown"
                 if name in defined_vars:
-                    out.append(f"{pad}{name} := {val_str}")
+                    out.append(f"{pad}{lean_v} := {val_str}")
                 else:
                     defined_vars.add(name)
-                    out.append(f"{pad}let mut {name} : {lean_t} := {val_str}")
+                    out.append(f"{pad}let mut {lean_v} : {lean_t} := {val_str}")
             elif isinstance(stmt, ast.Assign):
                 target = stmt.targets[0]
                 if isinstance(target, ast.Name):
                     name = target.id
+                    lean_v = _lean_ident(name)
                     lifted, val_str = self._emit_exec_expr(stmt.value, fallible=fallible)
                     for l in lifted:
                         out.append(f"{pad}{l}")
                     self.local_types[name] = self._expr_head_type(stmt.value)
                     if name in defined_vars:
-                        out.append(f"{pad}{name} := {val_str}")
+                        out.append(f"{pad}{lean_v} := {val_str}")
                     else:
                         defined_vars.add(name)
-                        out.append(f"{pad}let mut {name} := {val_str}")
+                        out.append(f"{pad}let mut {lean_v} := {val_str}")
                 elif isinstance(target, ast.Tuple) and all(
                     isinstance(e, ast.Name) for e in target.elts
                 ):
@@ -738,16 +868,17 @@ class _LeanEmitter:
                     for idx, elt in enumerate(target.elts):
                         assert isinstance(elt, ast.Name)
                         ename = elt.id
+                        lean_e = _lean_ident(ename)
                         proj = _tuple_proj(tmp, idx, total)
                         if idx < len(elem_types):
                             self.local_types[ename] = elem_types[idx]
                         if ename in defined_vars:
-                            out.append(f"{pad}{ename} := {proj}")
+                            out.append(f"{pad}{lean_e} := {proj}")
                         else:
                             defined_vars.add(ename)
-                            out.append(f"{pad}let mut {ename} := {proj}")
+                            out.append(f"{pad}let mut {lean_e} := {proj}")
                 elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
-                    arr_name = target.value.id
+                    arr_name = _lean_ident(target.value.id)
                     l1, idx_str = self._emit_exec_expr(target.slice, fallible=fallible)
                     l2, val_str = self._emit_exec_expr(stmt.value, fallible=fallible)
                     for l in l1 + l2:
@@ -757,7 +888,7 @@ class _LeanEmitter:
                 else:
                     raise TranspileError(f"Unsupported assignment target: {ast.dump(target)}")
             elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
-                name = stmt.target.id
+                name = _lean_ident(stmt.target.id)
                 lifted, rhs_str = self._emit_exec_expr(stmt.value, fallible=fallible)
                 for l in lifted:
                     out.append(f"{pad}{l}")
@@ -774,7 +905,7 @@ class _LeanEmitter:
                     and isinstance(stmt.value.func, ast.Attribute)
                     and isinstance(stmt.value.func.value, ast.Name)
                 ):
-                    recv = stmt.value.func.value.id
+                    recv = _lean_ident(stmt.value.func.value.id)
                     meth = stmt.value.func.attr
                     if meth == "append" and len(stmt.value.args) == 1:
                         lifted, arg_str = self._emit_exec_expr(
@@ -830,6 +961,7 @@ class _LeanEmitter:
                     out.extend(else_lines or [f"{pad}  pure ()"])
             elif isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
                 var = stmt.target.id
+                lean_var = _lean_ident(var)
                 loop_vars = set(defined_vars) | {var}
                 if (
                     isinstance(stmt.iter, ast.Call)
@@ -843,7 +975,7 @@ class _LeanEmitter:
                             out.append(f"{pad}{l}")
                         nat_var = f"_{var}_nat"
                         out.append(f"{pad}for {nat_var} in [0:Int.toNat ({stop_s})] do")
-                        out.append(f"{pad}  let {var} : Int := ({nat_var} : Int)")
+                        out.append(f"{pad}  let {lean_var} : Int := ({nat_var} : Int)")
                     elif len(rargs) == 2:
                         l1, start_s = self._emit_exec_expr(rargs[0], fallible=fallible)
                         l2, stop_s = self._emit_exec_expr(rargs[1], fallible=fallible)
@@ -853,14 +985,16 @@ class _LeanEmitter:
                         out.append(
                             f"{pad}for {off_var} in [0:Int.toNat (({stop_s}) - ({start_s}))] do"
                         )
-                        out.append(f"{pad}  let {var} : Int := ({start_s}) + ({off_var} : Int)")
+                        out.append(
+                            f"{pad}  let {lean_var} : Int := ({start_s}) + ({off_var} : Int)"
+                        )
                     else:
                         raise TranspileError("range() with step is not supported in py2lean.")
                 else:
                     lifted, iter_s = self._emit_exec_expr(stmt.iter, fallible=fallible)
                     for l in lifted:
                         out.append(f"{pad}{l}")
-                    out.append(f"{pad}for {var} in {iter_s} do")
+                    out.append(f"{pad}for {lean_var} in {iter_s} do")
                 body_lines = self._emit_do_block(
                     stmt.body,
                     indent=indent + 2,
@@ -889,26 +1023,56 @@ class _LeanEmitter:
                 )
                 out.extend(body_lines or [f"{pad}  pure ()"])
             elif isinstance(stmt, ast.Match):
-                lifted, subj_s = self._emit_exec_expr(stmt.subject, fallible=fallible)
-                for l in lifted:
-                    out.append(f"{pad}{l}")
-                out.append(f"{pad}match {subj_s} with")
-                saved_types = dict(self.local_types)
-                for case in stmt.cases:
-                    self.local_types = dict(saved_types)
-                    pat_str, bound_types = self._emit_match_pattern(case.pattern)
-                    self.local_types.update(bound_types)
-                    arm_vars = set(defined_vars) | set(bound_types.keys())
-                    out.append(f"{pad}| {pat_str} =>")
-                    arm_lines = self._emit_do_block(
-                        case.body,
-                        indent=indent + 2,
-                        defined_vars=arm_vars,
-                        fallible=fallible,
-                        ret_is_opt=ret_is_opt,
+                if (
+                    not fallible
+                    and isinstance(stmt.subject, ast.Subscript)
+                    and not isinstance(stmt.subject.slice, ast.Slice)
+                ):
+                    base_s = self._emit_pure_expr(stmt.subject.value)
+                    idx_s = self._emit_pure_expr(stmt.subject.slice)
+                    out.append(f"{pad}match ({base_s})[Int.toNat ({idx_s})]? with")
+                    saved_types = dict(self.local_types)
+                    all_arms_return = all(
+                        bool(c.body) and isinstance(c.body[-1], ast.Return) for c in stmt.cases
                     )
-                    out.extend(arm_lines or [f"{pad}  pure ()"])
-                self.local_types = saved_types
+                    for case in stmt.cases:
+                        self.local_types = dict(saved_types)
+                        pat_str, bound_types = self._emit_match_pattern(case.pattern)
+                        self.local_types.update(bound_types)
+                        arm_vars = set(defined_vars) | set(bound_types.keys())
+                        out.append(f"{pad}| some ({pat_str}) =>")
+                        arm_lines = self._emit_do_block(
+                            case.body,
+                            indent=indent + 2,
+                            defined_vars=arm_vars,
+                            fallible=fallible,
+                            ret_is_opt=ret_is_opt,
+                        )
+                        out.extend(arm_lines or [f"{pad}  pure ()"])
+                    self.local_types = saved_types
+                    out.append(f"{pad}| none =>")
+                    out.append(f"{pad}  return false" if all_arms_return else f"{pad}  pure ()")
+                else:
+                    lifted, subj_s = self._emit_exec_expr(stmt.subject, fallible=fallible)
+                    for l in lifted:
+                        out.append(f"{pad}{l}")
+                    out.append(f"{pad}match {subj_s} with")
+                    saved_types = dict(self.local_types)
+                    for case in stmt.cases:
+                        self.local_types = dict(saved_types)
+                        pat_str, bound_types = self._emit_match_pattern(case.pattern)
+                        self.local_types.update(bound_types)
+                        arm_vars = set(defined_vars) | set(bound_types.keys())
+                        out.append(f"{pad}| {pat_str} =>")
+                        arm_lines = self._emit_do_block(
+                            case.body,
+                            indent=indent + 2,
+                            defined_vars=arm_vars,
+                            fallible=fallible,
+                            ret_is_opt=ret_is_opt,
+                        )
+                        out.extend(arm_lines or [f"{pad}  pure ()"])
+                    self.local_types = saved_types
             elif isinstance(stmt, ast.Break):
                 out.append(f"{pad}break")
             elif isinstance(stmt, ast.Continue):
@@ -922,12 +1086,12 @@ class _LeanEmitter:
             if pat.pattern is None:
                 if pat.name is None:
                     return "_", {}
-                return pat.name, {pat.name: "unknown"}
+                return _lean_ident(pat.name), {pat.name: "unknown"}
             sub_s, sub_types = self._emit_match_pattern(pat.pattern)
             if pat.name is None:
                 return sub_s, sub_types
             sub_types[pat.name] = "unknown"
-            return f"{pat.name}@{sub_s}", sub_types
+            return f"{_lean_ident(pat.name)}@{sub_s}", sub_types
         if isinstance(pat, ast.MatchValue):
             return self._emit_pure_expr(pat.value), {}
         if isinstance(pat, ast.MatchSingleton):
@@ -1121,19 +1285,22 @@ class _LeanEmitter:
         if isinstance(expr, ast.Constant):
             return self._emit_constant(expr)
         if isinstance(expr, ast.Name):
-            return expr.id
+            return _lean_ident(expr.id)
         if isinstance(expr, ast.Attribute):
-            return f"{self._emit_pure_expr(expr.value)}.{expr.attr}"
+            return f"{self._emit_pure_expr(expr.value)}.{_lean_ident(expr.attr)}"
         if isinstance(expr, ast.List):
             return "#[" + ", ".join(self._emit_pure_expr(e) for e in expr.elts) + "]"
         if isinstance(expr, ast.Tuple):
             return "(" + ", ".join(self._emit_pure_expr(e) for e in expr.elts) + ")"
-        if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
-            self.uses_pycompat = True
+        if isinstance(expr, ast.Subscript):
             base = self._emit_pure_expr(expr.value)
-            lo_s = "none" if expr.slice.lower is None else f"(some ({self._emit_pure_expr(expr.slice.lower)}))"
-            hi_s = "none" if expr.slice.upper is None else f"(some ({self._emit_pure_expr(expr.slice.upper)}))"
-            return f"(pySlice {base} {lo_s} {hi_s})"
+            if isinstance(expr.slice, ast.Slice):
+                self.uses_pycompat = True
+                lo_s = "none" if expr.slice.lower is None else f"(some ({self._emit_pure_expr(expr.slice.lower)}))"
+                hi_s = "none" if expr.slice.upper is None else f"(some ({self._emit_pure_expr(expr.slice.upper)}))"
+                return f"(pySlice {base} {lo_s} {hi_s})"
+            idx = self._emit_pure_expr(expr.slice)
+            return f"({base}[Int.toNat ({idx})]!)"
         if isinstance(expr, ast.BinOp):
             left = self._emit_pure_expr(expr.left)
             right = self._emit_pure_expr(expr.right)
@@ -1203,9 +1370,9 @@ class _LeanEmitter:
                 return "False"
             return self._emit_constant(expr)
         if isinstance(expr, ast.Name):
-            return rename.get(expr.id, expr.id)
+            return _lean_ident(rename.get(expr.id, expr.id))
         if isinstance(expr, ast.Attribute):
-            return f"{self._emit_prop_term(expr.value, rename)}.{expr.attr}"
+            return f"{self._emit_prop_term(expr.value, rename)}.{_lean_ident(expr.attr)}"
         if isinstance(expr, ast.BoolOp):
             op = "∧" if isinstance(expr.op, ast.And) else "∨"
             parts = [self._emit_prop_expr(v, rename) for v in expr.values]
@@ -1223,6 +1390,11 @@ class _LeanEmitter:
                 comps.append(self._emit_prop_compare(prev, cmp_op, cur))
                 prev = cur
             return "(" + " ∧ ".join(comps) + ")"
+        if isinstance(expr, ast.IfExp):
+            cond_s = self._emit_prop_expr(expr.test, rename)
+            body_s = self._emit_prop_expr(expr.body, rename)
+            else_s = self._emit_prop_expr(expr.orelse, rename)
+            return f"(if {cond_s} then {body_s} else {else_s})"
         if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
             fname = expr.func.id
             if fname == "implies" and len(expr.args) == 2:
@@ -1258,7 +1430,10 @@ class _LeanEmitter:
                 lean_fn = "SpecCore.ExistsInRange" if fname == "exists_in_range" else "SpecCore.ForallInRange"
                 return f"({lean_fn} ({a_s}) (Int.toNat ({lo_s})) (Int.toNat ({hi_s})) {p_s})"
             args = [self._emit_prop_term(a, rename) for a in expr.args]
-            return self._emit_named_call(fname, args, in_prop=True)
+            rendered = self._emit_named_call(fname, args, in_prop=True)
+            if self.func_returns.get(fname) == "bool":
+                return f"({rendered} = true)"
+            return rendered
         return self._emit_prop_term(expr, rename)
 
     def _emit_bounded_quantifier(
@@ -1301,9 +1476,9 @@ class _LeanEmitter:
         if isinstance(expr, ast.Constant):
             return self._emit_constant(expr)
         if isinstance(expr, ast.Name):
-            return rename.get(expr.id, expr.id)
+            return _lean_ident(rename.get(expr.id, expr.id))
         if isinstance(expr, ast.Attribute):
-            return f"{self._emit_prop_term(expr.value, rename)}.{expr.attr}"
+            return f"{self._emit_prop_term(expr.value, rename)}.{_lean_ident(expr.attr)}"
         if isinstance(expr, ast.List):
             return "#[" + ", ".join(self._emit_prop_term(e, rename) for e in expr.elts) + "]"
         if isinstance(expr, ast.Tuple):
@@ -1428,6 +1603,7 @@ class _LeanEmitter:
             if not eff.is_ghost and not eff.is_inductive and eff.lean_target is None and not eff.is_contract_only:
                 if self.options.emit_spec_suffix:
                     target = f"{fname}_spec"
+        target = _lean_ident(target)
         if not args:
             return target
         return f"({target} " + " ".join(f"({a})" for a in args) + ")"
@@ -1507,19 +1683,77 @@ class _LeanEmitter:
         raise TranspileError(f"Unsupported comparison operator: {type(op).__name__}")
 
 
+def _emit_via_verified_core(tree: ast.Module, *, namespace: str | None) -> str:
+    """Lower `tree` via the Lean-verified 3-layer pipeline (`ast_lower -> transpiler_core -> lean_printer`)."""
+    py_mod = lower_module_strict(tree, module_name=namespace or "")
+    lean_mod = _transpile_pyir_module(py_mod)
+    return print_module(lean_mod)
+
+
+def transpile_verified_source(
+    source: str,
+    *,
+    namespace: str | None = None,
+    run_stage1: bool = True,
+) -> str:
+    """Validate `source` and emit Lean 4 strictly through the Lean-verified `transpiler_core`."""
+    return transpile_source(
+        source,
+        namespace=namespace,
+        run_stage1=run_stage1,
+        backend="verified",
+    )
+
+
+def transpile_verified_file(
+    file_path: str | Path,
+    *,
+    namespace: str | None = None,
+    run_stage1: bool = True,
+) -> str:
+    """Validate and transpile `file_path` strictly through the Lean-verified `transpiler_core`."""
+    return transpile_file(
+        file_path,
+        namespace=namespace,
+        run_stage1=run_stage1,
+        backend="verified",
+    )
+
+
 def transpile_source(
     source: str,
     *,
     namespace: str | None = None,
     emit_spec_suffix: bool = True,
     run_stage1: bool = True,
+    backend: TranspileBackend = "legacy",
 ) -> str:
-    """Validate `source` with the two-stage checker and deterministically emit Lean 4 code."""
+    """Validate `source` with the two-stage checker and deterministically emit Lean 4 code.
+
+    `backend`:
+      - `"verified"`: strictly use `ast_lower -> transpiler_core -> lean_printer` (fails if
+        source uses Slice 2 constructs outside verified `PyIR`).
+      - `"auto"`: route through the verified 3-layer core whenever the module fits in `PyIR`,
+        falling back to `_LeanEmitter` only for Slice 2 features (contracts, ADTs, `while`, etc.).
+      - `"legacy"`: always use `_LeanEmitter` (preserves exact formatting of existing specs).
+    """
     check = check_source(source, run_stage1=run_stage1)
     if not check.ok:
         formatted = "\n".join(str(e) for e in check.all_errors)
         raise TranspileError(f"Checker rejected Python source:\n{formatted}")
     tree = ast.parse(source)
+    if backend == "verified":
+        if not emit_spec_suffix:
+            raise TranspileError("Verified core backend currently requires `emit_spec_suffix=True`.")
+        try:
+            return _emit_via_verified_core(tree, namespace=namespace)
+        except LowerError as exc:
+            raise TranspileError(f"Verified core backend rejected source: {exc}") from exc
+    if backend == "auto" and emit_spec_suffix:
+        try:
+            return _emit_via_verified_core(tree, namespace=namespace)
+        except LowerError:
+            pass
     emitter = _LeanEmitter(
         tree,
         check.effects,
@@ -1534,6 +1768,7 @@ def transpile_file(
     namespace: str | None = None,
     emit_spec_suffix: bool = True,
     run_stage1: bool = True,
+    backend: TranspileBackend = "legacy",
 ) -> str:
     """Validate and transpile a `.py` specification file to Lean 4 source code."""
     path = Path(file_path)
@@ -1543,6 +1778,18 @@ def transpile_file(
         raise TranspileError(f"Checker rejected {path}:\n{formatted}")
     source = path.read_text(encoding="utf-8")
     tree = ast.parse(source)
+    if backend == "verified":
+        if not emit_spec_suffix:
+            raise TranspileError("Verified core backend currently requires `emit_spec_suffix=True`.")
+        try:
+            return _emit_via_verified_core(tree, namespace=namespace)
+        except LowerError as exc:
+            raise TranspileError(f"Verified core backend rejected {path}: {exc}") from exc
+    if backend == "auto" and emit_spec_suffix:
+        try:
+            return _emit_via_verified_core(tree, namespace=namespace)
+        except LowerError:
+            pass
     emitter = _LeanEmitter(
         tree,
         check.effects,

@@ -969,8 +969,9 @@ def lower_stmt(s: PyStmt, next_tmp: int) -> tuple[int, list[LeanStmt]]:
             out.append(LSAssign(name, v_expr))
             return (nt1, out)
         case PSSet(arr, index, val):
-            nt1, stmts1, i_expr = lower_expr(index, next_tmp)
-            nt2, stmts2, v_expr = lower_expr(val, nt1)
+            # CPython evaluates RHS `val` before subscript `index` in `arr[index] = val`.
+            nt1, stmts1, v_expr = lower_expr(val, next_tmp)
+            nt2, stmts2, i_expr = lower_expr(index, nt1)
             out_s: list[LeanStmt] = []
             out_s.extend(stmts1)
             out_s.extend(stmts2)

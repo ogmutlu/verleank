@@ -373,14 +373,14 @@ theorem lower_stmt_no_raw_divmod (st : PyStmt) (nt : Int) :
     · exact hv.1 s hs
     · unfold LeanStmtNoRawDivMod; exact hv.2
   | .PSSet arr idx val =>
-    have hi := lower_expr_no_raw_divmod idx nt
-    have hv := lower_expr_no_raw_divmod val (lower_expr_spec idx nt).1
+    have hv := lower_expr_no_raw_divmod val nt
+    have hi := lower_expr_no_raw_divmod idx (lower_expr_spec val nt).1
     unfold lower_stmt_spec
     intro s hs
     simp only [Id.run, id_pure_eq, Array.empty_append, mem_push_toList, Array.toList_append, List.mem_append] at hs
     rcases hs with (hs | hs) | rfl
-    · exact hi.1 s hs
     · exact hv.1 s hs
+    · exact hi.1 s hs
     · unfold LeanStmtNoRawDivMod; exact ⟨hi.2, hv.2⟩
   | .PSAppend arr val =>
     have hv := lower_expr_no_raw_divmod val nt
@@ -2197,5 +2197,914 @@ theorem lower_expr_preserves_semantics (fnEnv : FnEnv) (e : PyExpr) (env : Env) 
       return evalLeanExpr fnEnv env' (lower_expr_spec e nt).2.2) =
     evalPyExpr fnEnv env e :=
   ((lower_expr_inv fnEnv e nt hnt hno).2.2 env).2
+
+/-! ## Big-Step Statement & Function Semantics (Transpiler Slice 1) -/
+
+/-- Map `PyErrKind` syntax into runtime `PyCompat.PyError`. -/
+def evalErrKind : PyErrKind → PyError
+  | .ErrIndex => PyError.indexError
+  | .ErrZeroDiv => PyError.zeroDivisionError
+  | .ErrValue => PyError.valueError
+  | .ErrKey => PyError.keyError
+
+/-- Big-step array element assignment using `PyCompat.pySet`. -/
+def evalSetVal : Val → Val → Val → Except PyError Val
+  | .vArray xs, .vInt idx, v => do
+    let xs' ← pySet xs idx v
+    return .vArray xs'
+  | _, _, _ => .error PyError.valueError
+
+/-- Big-step array `append` / `push`. -/
+def evalPushVal : Val → Val → Val
+  | .vArray xs, v => .vArray (xs.push v)
+  | _, _ => .vNone
+
+/-- Big-step outcome of executing a statement or statement block: normal continuation or `return`. -/
+inductive StmtOutcome where
+  | cont (env : Env)
+  | ret (v : Val)
+
+/-- Shared finite `for var in range(lo, hi)` big-step iterator (exact, fuel-free). -/
+def execForLoop (step : Env → Except PyError StmtOutcome)
+    (var : String) (cur : Int) : Nat → Env → Except PyError StmtOutcome
+  | 0, env => .ok (.cont env)
+  | n + 1, env => do
+    match ← step (Env.set env var (.vInt cur)) with
+    | .ret v => return .ret v
+    | .cont env' => execForLoop step var (cur + 1) n env'
+
+mutual
+/-- Big-step evaluator for `PyStmt` matching CPython semantics (including RHS-first `arr[i] = v`). -/
+def evalPyStmt (fnEnv : FnEnv) (env : Env) (s : PyStmt) : Except PyError StmtOutcome :=
+  match s with
+  | .PSLet name val => do
+    let v ← evalPyExpr fnEnv env val
+    return .cont (Env.set env name v)
+  | .PSSet arr idx val => do
+    -- CPython evaluates RHS `val` before subscript `idx` in `arr[idx] = val`.
+    let v ← evalPyExpr fnEnv env val
+    let i ← evalPyExpr fnEnv env idx
+    let updated ← evalSetVal ((env arr).getD .vNone) i v
+    return .cont (Env.set env arr updated)
+  | .PSAppend arr val => do
+    let v ← evalPyExpr fnEnv env val
+    let updated := evalPushVal ((env arr).getD .vNone) v
+    return .cont (Env.set env arr updated)
+  | .PSIf cond tb eb => do
+    let vc ← evalPyExpr fnEnv env cond
+    match vc with
+    | .vBool true => evalPyStmts fnEnv env tb.toList
+    | _ => evalPyStmts fnEnv env eb.toList
+  | .PSForRange var lo hi body => do
+    let vlo ← evalPyExpr fnEnv env lo
+    let vhi ← evalPyExpr fnEnv env hi
+    match vlo, vhi with
+    | .vInt l, .vInt h =>
+      execForLoop (fun e => evalPyStmts fnEnv e body.toList) var l (h - l).toNat env
+    | _, _ => return .cont env
+  | .PSReturn val => do
+    let v ← evalPyExpr fnEnv env val
+    return .ret v
+  | .PSRaise err => .error (evalErrKind err)
+termination_by sizeOf s
+decreasing_by
+  all_goals
+    try (have h2 : sizeOf tb.toList < sizeOf tb := by cases tb; simp +arith
+         simp +arith; omega)
+    try (have h2 : sizeOf eb.toList < sizeOf eb := by cases eb; simp +arith
+         simp +arith; omega)
+    try (have h2 : sizeOf body.toList < sizeOf body := by cases body; simp +arith
+         simp +arith; omega)
+
+/-- Sequential big-step evaluator for a `PyStmt` block (short-circuiting on `return` and `PyError`). -/
+def evalPyStmts (fnEnv : FnEnv) (env : Env) (ss : List PyStmt) : Except PyError StmtOutcome :=
+  match ss with
+  | [] => .ok (.cont env)
+  | s :: rest => do
+    match ← evalPyStmt fnEnv env s with
+    | .ret v => return .ret v
+    | .cont env' => evalPyStmts fnEnv env' rest
+termination_by sizeOf ss
+end
+
+/-- Execute any `LeanMonadicOp` inside a `LeanStmt` (`pyDiv`, `pyMod`, `pyGet`, or `pySet`). -/
+def execStmtMonadicOp (fnEnv : FnEnv) (env : Env) : LeanMonadicOp → Except PyError Val
+  | .MOPyDiv l r =>
+    match evalLeanExpr fnEnv env l, evalLeanExpr fnEnv env r with
+    | .vInt a, .vInt b => do let q ← pyDiv a b; return .vInt q
+    | _, _ => .ok .vNone
+  | .MOPyMod l r =>
+    match evalLeanExpr fnEnv env l, evalLeanExpr fnEnv env r with
+    | .vInt a, .vInt b => do let r' ← pyMod a b; return .vInt r'
+    | _, _ => .ok .vNone
+  | .MOPyGet a i => evalGetVal (evalLeanExpr fnEnv env a) (evalLeanExpr fnEnv env i)
+  | .MOPySet arr i v =>
+    evalSetVal ((env arr).getD .vNone) (evalLeanExpr fnEnv env i) (evalLeanExpr fnEnv env v)
+
+mutual
+/-- Big-step evaluator for target `LeanStmt` (all 7 statement constructors). -/
+def evalLeanStmt (fnEnv : FnEnv) (env : Env) (s : LeanStmt) : Except PyError StmtOutcome :=
+  match s with
+  | .LSAssign name val =>
+    .ok (.cont (Env.set env name (evalLeanExpr fnEnv env val)))
+  | .LSBind target op => do
+    let v ← execStmtMonadicOp fnEnv env op
+    return .cont (Env.set env target v)
+  | .LSPush arr val =>
+    let updated := evalPushVal ((env arr).getD .vNone) (evalLeanExpr fnEnv env val)
+    .ok (.cont (Env.set env arr updated))
+  | .LSIf cond tb eb =>
+    match evalLeanExpr fnEnv env cond with
+    | .vBool true => evalLeanStmts fnEnv env tb.toList
+    | _ => evalLeanStmts fnEnv env eb.toList
+  | .LSForRange var lo hi body =>
+    match evalLeanExpr fnEnv env lo, evalLeanExpr fnEnv env hi with
+    | .vInt l, .vInt h =>
+      execForLoop (fun e => evalLeanStmts fnEnv e body.toList) var l (h - l).toNat env
+    | _, _ => .ok (.cont env)
+  | .LSReturn val =>
+    .ok (.ret (evalLeanExpr fnEnv env val))
+  | .LSThrow err => .error (evalErrKind err)
+termination_by sizeOf s
+decreasing_by
+  all_goals
+    try (have h2 : sizeOf tb.toList < sizeOf tb := by cases tb; simp +arith
+         simp +arith; omega)
+    try (have h2 : sizeOf eb.toList < sizeOf eb := by cases eb; simp +arith
+         simp +arith; omega)
+    try (have h2 : sizeOf body.toList < sizeOf body := by cases body; simp +arith
+         simp +arith; omega)
+
+/-- Sequential big-step evaluator for a `LeanStmt` block. -/
+def evalLeanStmts (fnEnv : FnEnv) (env : Env) (ss : List LeanStmt) : Except PyError StmtOutcome :=
+  match ss with
+  | [] => .ok (.cont env)
+  | s :: rest => do
+    match ← evalLeanStmt fnEnv env s with
+    | .ret v => return .ret v
+    | .cont env' => evalLeanStmts fnEnv env' rest
+termination_by sizeOf ss
+end
+
+/-- Bind positional parameters in order onto an initial environment. -/
+def bindParams (params : List String) (args : List Val) (env : Env) : Env :=
+  match params, args with
+  | p :: ps, a :: as => bindParams ps as (Env.set env p a)
+  | _, _ => env
+
+/-- Whole-function big-step semantics for `PyFunc`. -/
+def evalPyFunc (fnEnv : FnEnv) (f : PyFunc) (args : List Val) : Except PyError Val :=
+  let initEnv := bindParams (f.params.toList.map (·.name)) args (fun _ => none)
+  match evalPyStmts fnEnv initEnv f.body.toList with
+  | .error err => .error err
+  | .ok (.ret v) => .ok v
+  | .ok (.cont _) => .ok .vNone
+
+/-- Whole-function big-step semantics for `LeanFunc`. -/
+def evalLeanFunc (fnEnv : FnEnv) (f : LeanFunc) (args : List Val) : Except PyError Val :=
+  let initEnv := bindParams (f.params.toList.map (·.name)) args (fun _ => none)
+  match evalLeanStmts fnEnv initEnv f.body.toList with
+  | .error err => .error err
+  | .ok (.ret v) => .ok v
+  | .ok (.cont _) => .ok .vNone
+
+/-! ## Theorems 4 & 5: Statement and Function Big-Step Semantic Preservation -/
+
+/-- Source statement `s` references or assigns no compiler-reserved temp `_t<k>` (`k ≥ nt`). -/
+def PyStmtNoTmpFrom (nt : Int) : PyStmt → Prop
+  | .PSLet name val =>
+    (∀ k : Int, nt ≤ k → name ≠ tmp_name_spec k) ∧ PyExprNoTmpFrom nt val
+  | .PSSet arr idx val =>
+    (∀ k : Int, nt ≤ k → arr ≠ tmp_name_spec k) ∧ PyExprNoTmpFrom nt idx ∧ PyExprNoTmpFrom nt val
+  | .PSAppend arr val =>
+    (∀ k : Int, nt ≤ k → arr ≠ tmp_name_spec k) ∧ PyExprNoTmpFrom nt val
+  | .PSIf cond tb eb =>
+    PyExprNoTmpFrom nt cond ∧
+    (∀ s ∈ tb.toList, PyStmtNoTmpFrom nt s) ∧
+    (∀ s ∈ eb.toList, PyStmtNoTmpFrom nt s)
+  | .PSForRange var lo hi body =>
+    (∀ k : Int, nt ≤ k → var ≠ tmp_name_spec k) ∧
+    PyExprNoTmpFrom nt lo ∧ PyExprNoTmpFrom nt hi ∧
+    (∀ s ∈ body.toList, PyStmtNoTmpFrom nt s)
+  | .PSReturn val => PyExprNoTmpFrom nt val
+  | .PSRaise _ => True
+termination_by s => sizeOf s
+decreasing_by
+  all_goals
+    try (have := sizeOf_mem_array ‹_›; simp +arith at *; omega)
+    try (simp +arith)
+
+/-- Two statement outcomes match: identical `PyError`, identical `ret v`, or `cont`
+environments agreeing on every non-temp variable (`AgreeOutsideFrom nt`). -/
+def StmtResultAgree (nt : Int) : Except PyError StmtOutcome → Except PyError StmtOutcome → Prop
+  | .error e1, .error e2 => e1 = e2
+  | .ok (.ret v1), .ok (.ret v2) => v1 = v2
+  | .ok (.cont env1), .ok (.cont env2) => AgreeOutsideFrom nt env1 env2
+  | _, _ => False
+
+/-- Predicate characterizing bind statements emitted by `lower_expr_spec` (`pyDiv`/`pyMod`/`pyGet`). -/
+private def IsExprBind : LeanStmt → Prop
+  | .LSBind _ (.MOPyDiv _ _) => True
+  | .LSBind _ (.MOPyMod _ _) => True
+  | .LSBind _ (.MOPyGet _ _) => True
+  | _ => False
+
+private theorem agreeOutsideFrom_mono {a b : Int} (hab : a ≤ b) {e1 e2 : Env}
+    (h : AgreeOutsideFrom b e1 e2) : AgreeOutsideFrom a e1 e2 :=
+  fun x hx => h x (fun k hk => hx k (by omega))
+
+private theorem agreeOutsideFrom_set_both {nt : Int} {e1 e2 : Env}
+    (h : AgreeOutsideFrom nt e1 e2) (x : String) (v : Val) :
+    AgreeOutsideFrom nt (Env.set e1 x v) (Env.set e2 x v) := by
+  intro y hy
+  unfold Env.set
+  split
+  · rfl
+  · exact h y hy
+
+private theorem lower_expr_emits_expr_binds (e : PyExpr) (nt : Int) :
+    ∀ s ∈ (lower_expr_spec e nt).2.1.toList, IsExprBind s := by
+  match e with
+  | .PEInt _ | .PEBool _ | .PEStr _ | .PENone | .PEVar _ =>
+    unfold lower_expr_spec; simp [Id.run, id_pure_eq]
+  | .PEBinOp op l r =>
+    have hl := lower_expr_emits_expr_binds l nt
+    have hr := lower_expr_emits_expr_binds r (lower_expr_spec l nt).1
+    unfold lower_expr_spec
+    cases op <;> simp only [Id.run, id_pure_eq, Array.empty_append, mem_push_toList,
+      Array.toList_append, List.mem_append]
+    all_goals
+      intro s hs
+      first
+      | (rcases hs with (hs | hs) | rfl; exact hl s hs; exact hr s hs; trivial)
+      | (rcases hs with hs | hs; exact hl s hs; exact hr s hs)
+  | .PEUnOp _ o =>
+    have ho := lower_expr_emits_expr_binds o nt
+    unfold lower_expr_spec; simp only [Id.run, id_pure_eq]; exact ho
+  | .PECmp _ l r =>
+    have hl := lower_expr_emits_expr_binds l nt
+    have hr := lower_expr_emits_expr_binds r (lower_expr_spec l nt).1
+    unfold lower_expr_spec
+    simp only [Id.run, id_pure_eq, Array.empty_append, Array.toList_append, List.mem_append]
+    intro s hs; rcases hs with hs | hs; exact hl s hs; exact hr s hs
+  | .PEGet a i =>
+    have ha := lower_expr_emits_expr_binds a nt
+    have hi := lower_expr_emits_expr_binds i (lower_expr_spec a nt).1
+    unfold lower_expr_spec
+    simp only [Id.run, id_pure_eq, Array.empty_append, mem_push_toList, Array.toList_append, List.mem_append]
+    intro s hs; rcases hs with (hs | hs) | rfl
+    · exact ha s hs
+    · exact hi s hs
+    · trivial
+  | .PESlice a has_lo lo has_hi hi =>
+    have ha := lower_expr_emits_expr_binds a nt
+    unfold lower_expr_spec
+    cases has_lo <;> cases has_hi
+    · simp only [Id.run, id_pure_eq, Bool.false_eq_true, ↓reduceIte, Array.empty_append]
+      exact ha
+    · have hh := lower_expr_emits_expr_binds hi (lower_expr_spec a nt).1
+      simp only [Id.run, id_pure_eq, Bool.false_eq_true, ↓reduceIte, Array.empty_append,
+        Array.toList_append, List.mem_append]
+      intro s hs; rcases hs with hs | hs; exact ha s hs; exact hh s hs
+    · have hl := lower_expr_emits_expr_binds lo (lower_expr_spec a nt).1
+      simp only [Id.run, id_pure_eq, Bool.false_eq_true, ↓reduceIte, Array.empty_append,
+        Array.toList_append, List.mem_append]
+      intro s hs; rcases hs with hs | hs; exact ha s hs; exact hl s hs
+    · have hl := lower_expr_emits_expr_binds lo (lower_expr_spec a nt).1
+      have hh := lower_expr_emits_expr_binds hi (lower_expr_spec lo (lower_expr_spec a nt).1).1
+      simp only [Id.run, id_pure_eq, ↓reduceIte, Array.empty_append,
+        Array.toList_append, List.mem_append]
+      intro s hs; rcases hs with (hs | hs) | hs; exact ha s hs; exact hl s hs; exact hh s hs
+  | .PELen a =>
+    have ha := lower_expr_emits_expr_binds a nt
+    unfold lower_expr_spec; simp only [Id.run, id_pure_eq]; exact ha
+  | .PEList elems =>
+    have hxs : ∀ x ∈ elems.toList, ∀ k, ∀ s ∈ (lower_expr_spec x k).2.1.toList, IsExprBind s :=
+      fun x _ k => lower_expr_emits_expr_binds x k
+    unfold lower_expr_spec
+    simp only [Id.run, id_pure_eq, id_bind_eq]
+    rw [forIn_id_foldl elems (nt, (#[] : Array LeanStmt), (#[] : Array LeanExpr))
+      (fun x acc => let p := lower_expr_spec x acc.1; (p.1, acc.2.1 ++ p.2.1, acc.2.2.push p.2.2))]
+    suffices ∀ (xs : List PyExpr) (acc : Int × Array LeanStmt × Array LeanExpr),
+        (∀ x ∈ xs, ∀ k, ∀ s ∈ (lower_expr_spec x k).2.1.toList, IsExprBind s) →
+        (∀ s ∈ acc.2.1.toList, IsExprBind s) →
+        ∀ s ∈ (xs.foldl (fun a x => let p := lower_expr_spec x a.1; (p.1, a.2.1 ++ p.2.1, a.2.2.push p.2.2)) acc).2.1.toList,
+          IsExprBind s by
+      exact this elems.toList (nt, #[], #[]) hxs (by simp)
+    intro xs
+    induction xs with
+    | nil => intro acc _ h; exact h
+    | cons a t ih =>
+      intro acc hall hacc
+      apply ih _ (fun y hy => hall y (List.mem_cons_of_mem _ hy))
+      intro s hs
+      simp only [Array.toList_append, List.mem_append] at hs
+      rcases hs with hs | hs
+      · exact hacc s hs
+      · exact hall a (List.mem_cons_self ..) acc.1 s hs
+  | .PECall fn args =>
+    have hxs : ∀ x ∈ args.toList, ∀ k, ∀ s ∈ (lower_expr_spec x k).2.1.toList, IsExprBind s :=
+      fun x _ k => lower_expr_emits_expr_binds x k
+    unfold lower_expr_spec
+    simp only [Id.run, id_pure_eq, id_bind_eq]
+    rw [forIn_id_foldl args (nt, (#[] : Array LeanStmt), (#[] : Array LeanExpr))
+      (fun x acc => let p := lower_expr_spec x acc.1; (p.1, acc.2.1 ++ p.2.1, acc.2.2.push p.2.2))]
+    suffices ∀ (xs : List PyExpr) (acc : Int × Array LeanStmt × Array LeanExpr),
+        (∀ x ∈ xs, ∀ k, ∀ s ∈ (lower_expr_spec x k).2.1.toList, IsExprBind s) →
+        (∀ s ∈ acc.2.1.toList, IsExprBind s) →
+        ∀ s ∈ (xs.foldl (fun a x => let p := lower_expr_spec x a.1; (p.1, a.2.1 ++ p.2.1, a.2.2.push p.2.2)) acc).2.1.toList,
+          IsExprBind s by
+      exact this args.toList (nt, #[], #[]) hxs (by simp)
+    intro xs
+    induction xs with
+    | nil => intro acc _ h; exact h
+    | cons a t ih =>
+      intro acc hall hacc
+      apply ih _ (fun y hy => hall y (List.mem_cons_of_mem _ hy))
+      intro s hs
+      simp only [Array.toList_append, List.mem_append] at hs
+      rcases hs with hs | hs
+      · exact hacc s hs
+      · exact hall a (List.mem_cons_self ..) acc.1 s hs
+termination_by sizeOf e
+decreasing_by
+  all_goals
+    first
+    | (simp +arith; done)
+    | (have := sizeOf_mem_array ‹_›; simp +arith at this ⊢; omega)
+
+private theorem evalLeanStmts_nil (fnEnv : FnEnv) (env : Env) :
+    evalLeanStmts fnEnv env [] = .ok (.cont env) := by
+  unfold evalLeanStmts; rfl
+
+private theorem evalLeanStmts_cons (fnEnv : FnEnv) (env : Env) (s : LeanStmt) (rest : List LeanStmt) :
+    evalLeanStmts fnEnv env (s :: rest) = (do
+      match ← evalLeanStmt fnEnv env s with
+      | .ret v => return .ret v
+      | .cont env' => evalLeanStmts fnEnv env' rest) := by
+  conv => lhs; unfold evalLeanStmts
+
+private theorem evalPyStmts_nil (fnEnv : FnEnv) (env : Env) :
+    evalPyStmts fnEnv env [] = .ok (.cont env) := by
+  unfold evalPyStmts; rfl
+
+private theorem evalPyStmts_cons (fnEnv : FnEnv) (env : Env) (s : PyStmt) (rest : List PyStmt) :
+    evalPyStmts fnEnv env (s :: rest) = (do
+      match ← evalPyStmt fnEnv env s with
+      | .ret v => return .ret v
+      | .cont env' => evalPyStmts fnEnv env' rest) := by
+  conv => lhs; unfold evalPyStmts
+
+private theorem evalLeanStmts_append (fnEnv : FnEnv) (env : Env) (s1 s2 : List LeanStmt) :
+    evalLeanStmts fnEnv env (s1 ++ s2) = (do
+      match ← evalLeanStmts fnEnv env s1 with
+      | .ret v => return .ret v
+      | .cont env1 => evalLeanStmts fnEnv env1 s2) := by
+  induction s1 generalizing env with
+  | nil => simp [evalLeanStmts_nil, bind, Except.bind]
+  | cons s t ih =>
+    simp only [List.cons_append, evalLeanStmts_cons, bind, Except.bind]
+    cases evalLeanStmt fnEnv env s with
+    | error err => rfl
+    | ok out =>
+      cases out with
+      | ret v => rfl
+      | cont env' => exact ih env'
+
+private theorem evalLeanStmts_of_execBindStmts (fnEnv : FnEnv) (env : Env) (ss : List LeanStmt)
+    (h : ∀ s ∈ ss, IsExprBind s) :
+    evalLeanStmts fnEnv env ss =
+      match execBindStmts fnEnv env ss with
+      | .error err => .error err
+      | .ok env' => .ok (.cont env') := by
+  induction ss generalizing env with
+  | nil => simp [evalLeanStmts_nil, execBindStmts]
+  | cons s t ih =>
+    have hs := h s (List.mem_cons_self ..)
+    have ht : ∀ x ∈ t, IsExprBind x := fun x hx => h x (List.mem_cons_of_mem _ hx)
+    cases s with
+    | LSBind target op =>
+      have hop : execStmtMonadicOp fnEnv env op = execMonadicOp fnEnv env op := by
+        cases op <;> first | rfl | exact False.elim hs
+      rw [evalLeanStmts_cons]
+      unfold evalLeanStmt execBindStmts
+      simp only [hop, bind, Except.bind, pure, Except.pure]
+      cases execMonadicOp fnEnv env op with
+      | error err => rfl
+      | ok v => exact ih (Env.set env target v) ht
+    | LSAssign _ _ | LSPush _ _ | LSIf _ _ _ | LSForRange _ _ _ _ | LSReturn _ | LSThrow _ =>
+      exact False.elim hs
+
+/-- Bridge lemma connecting `lower_expr_inv` (`execBindStmts`) directly to `evalLeanStmts`
+under `AgreeOutsideFrom 0 envP envL`. -/
+private theorem evalLeanStmts_lower_expr (fnEnv : FnEnv) (e : PyExpr) (nt : Int) (hnt : 0 ≤ nt)
+    (hno : PyExprNoTmpFrom 0 e) {envP envL : Env} (hagree : AgreeOutsideFrom 0 envP envL) :
+    let res := lower_expr_spec e nt
+    nt ≤ res.1 ∧
+    LeanExprNoTmpFrom res.1 res.2.2 ∧
+    (match evalPyExpr fnEnv envP e with
+     | .error err => evalLeanStmts fnEnv envL res.2.1.toList = .error err
+     | .ok v =>
+       ∃ env1, evalLeanStmts fnEnv envL res.2.1.toList = .ok (.cont env1) ∧
+         AgreeOutsideFrom nt envL env1 ∧
+         AgreeOutsideFrom 0 envP env1 ∧
+         evalLeanExpr fnEnv env1 res.2.2 = v) := by
+  have hno_nt : PyExprNoTmpFrom nt e := pyExprNoTmpFrom_mono hnt hno
+  have hinv := lower_expr_inv fnEnv e nt hnt hno_nt
+  unfold LowerExprInv at hinv
+  rcases hinv with ⟨hle, hlno, hsem⟩
+  have hbridge := evalLeanStmts_of_execBindStmts fnEnv envL (lower_expr_spec e nt).2.1.toList
+    (lower_expr_emits_expr_binds e nt)
+  have heq_py : evalPyExpr fnEnv envP e = evalPyExpr fnEnv envL e :=
+    evalPyExpr_agree fnEnv hagree e hno
+  refine ⟨hle, hlno, ?_⟩
+  rw [heq_py, hbridge]
+  have hsemL := (hsem envL).2
+  simp only [bind, Except.bind, pure, Except.pure] at hsemL
+  cases hb : execBindStmts fnEnv envL (lower_expr_spec e nt).2.1.toList with
+  | error err =>
+    rw [hb] at hsemL
+    rw [← hsemL]
+  | ok env1 =>
+    rw [hb] at hsemL
+    rw [← hsemL]
+    have hL1 : AgreeOutsideFrom nt envL env1 := (hsem envL).1 env1 hb
+    have hP1 : AgreeOutsideFrom 0 envP env1 := agreeOutsideFrom_trans hnt hagree hL1
+    exact ⟨env1, rfl, hL1, hP1, rfl⟩
+
+private theorem evalLeanStmts_singleton (fnEnv : FnEnv) (env : Env) (s : LeanStmt) :
+    evalLeanStmts fnEnv env [s] = evalLeanStmt fnEnv env s := by
+  rw [evalLeanStmts_cons]
+  cases evalLeanStmt fnEnv env s with
+  | error e => rfl
+  | ok o =>
+    cases o with
+    | ret v => rfl
+    | cont env' => exact evalLeanStmts_nil fnEnv env'
+
+private theorem stmtResultAgree_ok_error_false {nt : Int} {o : StmtOutcome} {e : PyError}
+    (h : StmtResultAgree nt (.ok o) (.error e)) : False := by
+  cases o <;> exact h
+
+private theorem execForLoop_congr {stepP stepL : Env → Except PyError StmtOutcome}
+    (hstep : ∀ eP eL, AgreeOutsideFrom 0 eP eL → StmtResultAgree 0 (stepP eP) (stepL eL))
+    (var : String) (cur : Int) (n : Nat) :
+    ∀ {eP eL : Env}, AgreeOutsideFrom 0 eP eL →
+      StmtResultAgree 0 (execForLoop stepP var cur n eP) (execForLoop stepL var cur n eL) := by
+  induction n generalizing cur with
+  | zero =>
+    intro eP eL hagree
+    exact hagree
+  | succ k ih =>
+    intro eP eL hagree
+    unfold execForLoop
+    simp only [bind, Except.bind]
+    have h1 := hstep (Env.set eP var (.vInt cur)) (Env.set eL var (.vInt cur))
+      (agreeOutsideFrom_set_both hagree var (.vInt cur))
+    cases hp : stepP (Env.set eP var (.vInt cur)) with
+    | error errP =>
+      rw [hp] at h1
+      cases hl : stepL (Env.set eL var (.vInt cur)) with
+      | error errL => rw [hl] at h1; exact h1
+      | ok outL => rw [hl] at h1; exact False.elim h1
+    | ok outP =>
+      rw [hp] at h1
+      cases hl : stepL (Env.set eL var (.vInt cur)) with
+      | error errL => rw [hl] at h1; exact False.elim (stmtResultAgree_ok_error_false h1)
+      | ok outL =>
+        rw [hl] at h1
+        cases outP with
+        | ret vP =>
+          cases outL with
+          | ret vL => exact h1
+          | cont _ => exact False.elim h1
+        | cont envP' =>
+          cases outL with
+          | ret _ => exact False.elim h1
+          | cont envL' => exact ih (cur + 1) h1
+
+/-- Inductive invariant for statement lowering (`lower_stmt_spec`). -/
+private def LowerStmtInv (fnEnv : FnEnv) (s : PyStmt) (nt : Int) : Prop :=
+  let res := lower_stmt_spec s nt
+  nt ≤ res.1 ∧
+  ∀ envP envL : Env, AgreeOutsideFrom 0 envP envL →
+    StmtResultAgree 0 (evalPyStmt fnEnv envP s) (evalLeanStmts fnEnv envL res.2.toList)
+
+/-- Sequential fold lemma for `for s in stmts: nt, st = lower_stmt(s, nt); out.extend(st)`. -/
+private theorem foldl_lower_stmts (fnEnv : FnEnv) (ss : List PyStmt)
+    (hss : ∀ s ∈ ss, ∀ nt, 0 ≤ nt → PyStmtNoTmpFrom 0 s → LowerStmtInv fnEnv s nt)
+    (hno : ∀ s ∈ ss, PyStmtNoTmpFrom 0 s)
+    (nt0 : Int) (hnt0 : 0 ≤ nt0) (acc0 : Array LeanStmt) :
+    let res := ss.foldl (fun (a : Int × Array LeanStmt) s =>
+      let p := lower_stmt_spec s a.1; (p.1, a.2 ++ p.2)) (nt0, acc0)
+    nt0 ≤ res.1 ∧
+    ∀ envP envL envL1 : Env,
+      evalLeanStmts fnEnv envL acc0.toList = .ok (.cont envL1) →
+      AgreeOutsideFrom 0 envP envL1 →
+      StmtResultAgree 0 (evalPyStmts fnEnv envP ss) (evalLeanStmts fnEnv envL res.2.toList) := by
+  induction ss generalizing nt0 acc0 with
+  | nil =>
+    refine ⟨Int.le_refl _, ?_⟩
+    intro envP envL envL1 hacc hagree
+    simp only [List.foldl_nil, evalPyStmts_nil, hacc]
+    exact hagree
+  | cons s rest ih =>
+    simp only [List.foldl_cons]
+    have hs_no : PyStmtNoTmpFrom 0 s := hno s (List.mem_cons_self ..)
+    have hrest_no : ∀ x ∈ rest, PyStmtNoTmpFrom 0 x := fun x hx => hno x (List.mem_cons_of_mem _ hx)
+    have hs := hss s (List.mem_cons_self ..) nt0 hnt0 hs_no
+    unfold LowerStmtInv at hs
+    rcases hps : lower_stmt_spec s nt0 with ⟨nt1, ls⟩
+    rw [hps] at hs
+    rcases hs with ⟨hs_le, hs_sem⟩
+    dsimp only
+    have hnt1 : 0 ≤ nt1 := by omega
+    have hrec := ih (fun x hx => hss x (List.mem_cons_of_mem _ hx)) hrest_no nt1 hnt1 (acc0 ++ ls)
+    refine ⟨Int.le_trans hs_le hrec.1, ?_⟩
+    intro envP envL envL1 hacc hagree
+    have hstep := hs_sem envP envL1 hagree
+    have happ : evalLeanStmts fnEnv envL (acc0 ++ ls).toList = evalLeanStmts fnEnv envL1 ls.toList := by
+      rw [Array.toList_append, evalLeanStmts_append, hacc]; rfl
+    rw [evalPyStmts_cons]
+    simp only [bind, Except.bind]
+    cases hp : evalPyStmt fnEnv envP s with
+    | error errP =>
+      rw [hp] at hstep
+      cases hl : evalLeanStmts fnEnv envL1 ls.toList with
+      | error errL =>
+        rw [hl] at hstep
+        have hfold_err : ∀ (xs : List PyStmt) (ntk : Int) (acck : Array LeanStmt),
+            evalLeanStmts fnEnv envL acck.toList = .error errL →
+            evalLeanStmts fnEnv envL
+              (xs.foldl (fun (a : Int × Array LeanStmt) x =>
+                let p := lower_stmt_spec x a.1; (p.1, a.2 ++ p.2)) (ntk, acck)).2.toList = .error errL := by
+          intro xs
+          induction xs with
+          | nil => intro _ _ he; exact he
+          | cons y ys ihy =>
+            intro ntk acck he
+            simp only [List.foldl_cons]
+            apply ihy
+            rw [Array.toList_append, evalLeanStmts_append, he]; rfl
+        rw [hfold_err rest nt1 (acc0 ++ ls) (by rw [happ, hl])]
+        exact hstep
+      | ok _ => rw [hl] at hstep; exact False.elim hstep
+    | ok outP =>
+      rw [hp] at hstep
+      cases hl : evalLeanStmts fnEnv envL1 ls.toList with
+      | error _ => rw [hl] at hstep; exact False.elim (stmtResultAgree_ok_error_false hstep)
+      | ok outL =>
+        rw [hl] at hstep
+        cases outP with
+        | ret vP =>
+          cases outL with
+          | ret vL =>
+            have hfold_ret : ∀ (xs : List PyStmt) (ntk : Int) (acck : Array LeanStmt),
+                evalLeanStmts fnEnv envL acck.toList = .ok (.ret vL) →
+                evalLeanStmts fnEnv envL
+                  (xs.foldl (fun (a : Int × Array LeanStmt) x =>
+                    let p := lower_stmt_spec x a.1; (p.1, a.2 ++ p.2)) (ntk, acck)).2.toList = .ok (.ret vL) := by
+              intro xs
+              induction xs with
+              | nil => intro _ _ hr; exact hr
+              | cons y ys ihy =>
+                intro ntk acck hr
+                simp only [List.foldl_cons]
+                apply ihy
+                rw [Array.toList_append, evalLeanStmts_append, hr]; rfl
+            rw [hfold_ret rest nt1 (acc0 ++ ls) (by rw [happ, hl])]
+            exact hstep
+          | cont _ => exact False.elim hstep
+        | cont envP' =>
+          cases outL with
+          | ret _ => exact False.elim hstep
+          | cont envL' =>
+            exact hrec.2 envP' envL envL' (by rw [happ, hl]) hstep
+
+/-- Main structural induction establishing big-step preservation for all 7 `PyStmt` constructors. -/
+private theorem lower_stmt_inv (fnEnv : FnEnv) (s : PyStmt) (nt : Int) (hnt : 0 ≤ nt)
+    (hno : PyStmtNoTmpFrom 0 s) : LowerStmtInv fnEnv s nt := by
+  match s with
+  | .PSLet name val =>
+    unfold PyStmtNoTmpFrom at hno
+    unfold LowerStmtInv lower_stmt_spec
+    simp only [Id.run, id_pure_eq, Array.empty_append]
+    have hv0 := evalLeanStmts_lower_expr fnEnv val nt hnt hno.2 (agreeOutsideFrom_refl 0 (fun _ => none))
+    refine ⟨hv0.1, ?_⟩
+    intro envP envL hagree
+    have hv := evalLeanStmts_lower_expr fnEnv val nt hnt hno.2 hagree
+    rw [Array.toList_push, evalLeanStmts_append]
+    unfold evalPyStmt
+    simp only [bind, Except.bind, pure, Except.pure]
+    cases hp : evalPyExpr fnEnv envP val with
+    | error err =>
+      rw [hp] at hv
+      rw [hv.2.2]; rfl
+    | ok v =>
+      rw [hp] at hv
+      rcases hv.2.2 with ⟨env1, hst1, _, hP1, hev1⟩
+      rw [hst1]
+      simp only [evalLeanStmts_singleton, evalLeanStmt, hev1]
+      exact agreeOutsideFrom_set_both hP1 name v
+  | .PSSet arr idx val =>
+    unfold PyStmtNoTmpFrom at hno
+    unfold LowerStmtInv lower_stmt_spec
+    simp only [Id.run, id_pure_eq, Array.empty_append]
+    rcases hpv : lower_expr_spec val nt with ⟨nt1, sv, ev⟩
+    have hv0 := evalLeanStmts_lower_expr fnEnv val nt hnt hno.2.2 (agreeOutsideFrom_refl 0 (fun _ => none))
+    rw [hpv] at hv0
+    have hnt1 : 0 ≤ nt1 := by omega
+    have hi0 := evalLeanStmts_lower_expr fnEnv idx nt1 hnt1 hno.2.1 (agreeOutsideFrom_refl 0 (fun _ => none))
+    rcases hpi : lower_expr_spec idx nt1 with ⟨nt2, si, ei⟩
+    rw [hpi] at hi0
+    refine ⟨by omega, ?_⟩
+    intro envP envL hagree
+    have hv := evalLeanStmts_lower_expr fnEnv val nt hnt hno.2.2 hagree
+    rw [hpv] at hv
+    simp only [Array.toList_push, Array.toList_append, evalLeanStmts_append, bind, Except.bind]
+    unfold evalPyStmt
+    simp only [bind, Except.bind, pure, Except.pure]
+    cases hpyv : evalPyExpr fnEnv envP val with
+    | error err =>
+      rw [hpyv] at hv
+      rw [hv.2.2]; rfl
+    | ok v =>
+      rw [hpyv] at hv
+      rcases hv.2.2 with ⟨env1, hst1, _, hP1, hev1⟩
+      rw [hst1]; dsimp only
+      have hi := evalLeanStmts_lower_expr fnEnv idx nt1 hnt1 hno.2.1 hP1
+      rw [hpi] at hi
+      cases hpyi : evalPyExpr fnEnv envP idx with
+      | error err =>
+        rw [hpyi] at hi
+        rw [hi.2.2]; rfl
+      | ok i =>
+        rw [hpyi] at hi
+        rcases hi.2.2 with ⟨env2, hst2, h12, hP2, hei2⟩
+        rw [hst2]; dsimp only
+        have hev2 : evalLeanExpr fnEnv env2 ev = v := by
+          rw [← evalLeanExpr_agree fnEnv h12 ev hv.2.1, hev1]
+        have harr : env2 arr = envP arr := (hP2 arr hno.1).symm
+        simp only [evalLeanStmts_cons, evalLeanStmts_nil, evalLeanStmt, execStmtMonadicOp,
+          hev2, hei2, harr, bind, Except.bind, pure, Except.pure]
+        cases evalSetVal ((envP arr).getD Val.vNone) i v with
+        | error err => rfl
+        | ok updated => exact agreeOutsideFrom_set_both hP2 arr updated
+  | .PSAppend arr val =>
+    unfold PyStmtNoTmpFrom at hno
+    unfold LowerStmtInv lower_stmt_spec
+    simp only [Id.run, id_pure_eq, Array.empty_append]
+    have hv0 := evalLeanStmts_lower_expr fnEnv val nt hnt hno.2 (agreeOutsideFrom_refl 0 (fun _ => none))
+    refine ⟨hv0.1, ?_⟩
+    intro envP envL hagree
+    have hv := evalLeanStmts_lower_expr fnEnv val nt hnt hno.2 hagree
+    rw [Array.toList_push, evalLeanStmts_append]
+    unfold evalPyStmt
+    simp only [bind, Except.bind, pure, Except.pure]
+    cases hpyv : evalPyExpr fnEnv envP val with
+    | error err =>
+      rw [hpyv] at hv
+      rw [hv.2.2]; rfl
+    | ok v =>
+      rw [hpyv] at hv
+      rcases hv.2.2 with ⟨env1, hst1, _, hP1, hev1⟩
+      rw [hst1]
+      have harr : env1 arr = envP arr := (hP1 arr hno.1).symm
+      simp only [evalLeanStmts_singleton, evalLeanStmt, hev1, harr]
+      exact agreeOutsideFrom_set_both hP1 arr (evalPushVal ((envP arr).getD Val.vNone) v)
+  | .PSIf cond tb eb =>
+    unfold PyStmtNoTmpFrom at hno
+    have htb_ih : ∀ x ∈ tb.toList, ∀ k, 0 ≤ k → PyStmtNoTmpFrom 0 x → LowerStmtInv fnEnv x k :=
+      fun x _ k hk hx => lower_stmt_inv fnEnv x k hk hx
+    have heb_ih : ∀ x ∈ eb.toList, ∀ k, 0 ≤ k → PyStmtNoTmpFrom 0 x → LowerStmtInv fnEnv x k :=
+      fun x _ k hk hx => lower_stmt_inv fnEnv x k hk hx
+    unfold LowerStmtInv lower_stmt_spec
+    simp only [Id.run, id_pure_eq, id_bind_eq, Array.empty_append]
+    rcases hpc : lower_expr_spec cond nt with ⟨nt1, sc, ec⟩
+    have hc0 := evalLeanStmts_lower_expr fnEnv cond nt hnt hno.1 (agreeOutsideFrom_refl 0 (fun _ => none))
+    rw [hpc] at hc0
+    have hnt1 : 0 ≤ nt1 := by omega
+    rw [forIn_id_foldl tb (nt1, (#[] : Array LeanStmt))
+      (fun x acc => let p := lower_stmt_spec x acc.1; (p.1, acc.2 ++ p.2))]
+    have hft := foldl_lower_stmts fnEnv tb.toList htb_ih hno.2.1 nt1 hnt1 #[]
+    rcases htb_res : tb.toList.foldl (fun (a : Int × Array LeanStmt) x =>
+      let p := lower_stmt_spec x a.1; (p.1, a.2 ++ p.2)) (nt1, #[]) with ⟨nt2, ltb⟩
+    rw [htb_res] at hft
+    have hnt2 : 0 ≤ nt2 := by omega
+    rw [forIn_id_foldl eb (nt2, (#[] : Array LeanStmt))
+      (fun x acc => let p := lower_stmt_spec x acc.1; (p.1, acc.2 ++ p.2))]
+    have hfe := foldl_lower_stmts fnEnv eb.toList heb_ih hno.2.2 nt2 hnt2 #[]
+    rcases heb_res : eb.toList.foldl (fun (a : Int × Array LeanStmt) x =>
+      let p := lower_stmt_spec x a.1; (p.1, a.2 ++ p.2)) (nt2, #[]) with ⟨nt3, leb⟩
+    rw [heb_res] at hfe
+    dsimp only
+    refine ⟨by omega, ?_⟩
+    intro envP envL hagree
+    have hc := evalLeanStmts_lower_expr fnEnv cond nt hnt hno.1 hagree
+    rw [hpc] at hc
+    rw [Array.toList_push, evalLeanStmts_append]
+    unfold evalPyStmt
+    simp only [bind, Except.bind]
+    cases hpyc : evalPyExpr fnEnv envP cond with
+    | error err =>
+      rw [hpyc] at hc
+      rw [hc.2.2]; rfl
+    | ok vc =>
+      rw [hpyc] at hc
+      rcases hc.2.2 with ⟨env1, hst1, _, hP1, hec1⟩
+      rw [hst1]; dsimp only
+      rw [evalLeanStmts_singleton]
+      unfold evalLeanStmt
+      rw [hec1]
+      cases vc with
+      | vBool b =>
+        cases b with
+        | true => exact hft.2 envP env1 env1 (evalLeanStmts_nil fnEnv env1) hP1
+        | false => exact hfe.2 envP env1 env1 (evalLeanStmts_nil fnEnv env1) hP1
+      | vInt _ | vStr _ | vNone | vArray _ =>
+        exact hfe.2 envP env1 env1 (evalLeanStmts_nil fnEnv env1) hP1
+  | .PSForRange var lo hi body =>
+    unfold PyStmtNoTmpFrom at hno
+    have hb_ih : ∀ x ∈ body.toList, ∀ k, 0 ≤ k → PyStmtNoTmpFrom 0 x → LowerStmtInv fnEnv x k :=
+      fun x _ k hk hx => lower_stmt_inv fnEnv x k hk hx
+    unfold LowerStmtInv lower_stmt_spec
+    simp only [Id.run, id_pure_eq, id_bind_eq, Array.empty_append]
+    rcases hplo : lower_expr_spec lo nt with ⟨nt1, slo, elo⟩
+    have hlo0 := evalLeanStmts_lower_expr fnEnv lo nt hnt hno.2.1 (agreeOutsideFrom_refl 0 (fun _ => none))
+    rw [hplo] at hlo0
+    have hnt1 : 0 ≤ nt1 := by omega
+    rcases hphi : lower_expr_spec hi nt1 with ⟨nt2, shi, ehi⟩
+    have hhi0 := evalLeanStmts_lower_expr fnEnv hi nt1 hnt1 hno.2.2.1 (agreeOutsideFrom_refl 0 (fun _ => none))
+    rw [hphi] at hhi0
+    have hnt2 : 0 ≤ nt2 := by omega
+    rw [forIn_id_foldl body (nt2, (#[] : Array LeanStmt))
+      (fun x acc => let p := lower_stmt_spec x acc.1; (p.1, acc.2 ++ p.2))]
+    have hfb := foldl_lower_stmts fnEnv body.toList hb_ih hno.2.2.2 nt2 hnt2 #[]
+    rcases hb_res : body.toList.foldl (fun (a : Int × Array LeanStmt) x =>
+      let p := lower_stmt_spec x a.1; (p.1, a.2 ++ p.2)) (nt2, #[]) with ⟨nt3, lbody⟩
+    rw [hb_res] at hfb
+    dsimp only
+    refine ⟨by omega, ?_⟩
+    intro envP envL hagree
+    have hlo := evalLeanStmts_lower_expr fnEnv lo nt hnt hno.2.1 hagree
+    rw [hplo] at hlo
+    simp only [Array.toList_push, Array.toList_append, evalLeanStmts_append, bind, Except.bind]
+    unfold evalPyStmt
+    simp only [bind, Except.bind, pure, Except.pure]
+    cases hpylo : evalPyExpr fnEnv envP lo with
+    | error err =>
+      rw [hpylo] at hlo
+      rw [hlo.2.2]; rfl
+    | ok vlo =>
+      rw [hpylo] at hlo
+      rcases hlo.2.2 with ⟨env1, hst1, _, hP1, helo1⟩
+      rw [hst1]; dsimp only
+      have hhi := evalLeanStmts_lower_expr fnEnv hi nt1 hnt1 hno.2.2.1 hP1
+      rw [hphi] at hhi
+      cases hpyhi : evalPyExpr fnEnv envP hi with
+      | error err =>
+        rw [hpyhi] at hhi
+        rw [hhi.2.2]; rfl
+      | ok vhi =>
+        rw [hpyhi] at hhi
+        rcases hhi.2.2 with ⟨env2, hst2, h12, hP2, hehi2⟩
+        rw [hst2]; dsimp only
+        have helo2 : evalLeanExpr fnEnv env2 elo = vlo := by
+          rw [← evalLeanExpr_agree fnEnv h12 elo hlo.2.1, helo1]
+        rw [evalLeanStmts_singleton]
+        unfold evalLeanStmt
+        rw [helo2, hehi2]
+        cases vlo with
+        | vInt l =>
+          cases vhi with
+          | vInt h =>
+            exact execForLoop_congr
+              (fun eP eL hag => hfb.2 eP eL eL (evalLeanStmts_nil fnEnv eL) hag)
+              var l (h - l).toNat hP2
+          | vBool _ | vStr _ | vNone | vArray _ => exact hP2
+        | vBool _ | vStr _ | vNone | vArray _ => exact hP2
+  | .PSReturn val =>
+    unfold PyStmtNoTmpFrom at hno
+    unfold LowerStmtInv lower_stmt_spec
+    simp only [Id.run, id_pure_eq, Array.empty_append]
+    have hv0 := evalLeanStmts_lower_expr fnEnv val nt hnt hno (agreeOutsideFrom_refl 0 (fun _ => none))
+    refine ⟨hv0.1, ?_⟩
+    intro envP envL hagree
+    have hv := evalLeanStmts_lower_expr fnEnv val nt hnt hno hagree
+    rw [Array.toList_push, evalLeanStmts_append]
+    unfold evalPyStmt
+    simp only [bind, Except.bind, pure, Except.pure]
+    cases hpyv : evalPyExpr fnEnv envP val with
+    | error err =>
+      rw [hpyv] at hv
+      rw [hv.2.2]; rfl
+    | ok v =>
+      rw [hpyv] at hv
+      rcases hv.2.2 with ⟨env1, hst1, _, _, hev1⟩
+      rw [hst1]
+      simp only [evalLeanStmts_singleton, evalLeanStmt, hev1]
+      rfl
+  | .PSRaise err =>
+    unfold LowerStmtInv lower_stmt_spec
+    refine ⟨Int.le_refl _, ?_⟩
+    intro envP envL _
+    have hsing : (#[LeanStmt.LSThrow err]).toList = [LeanStmt.LSThrow err] := rfl
+    simp only [Id.run, id_pure_eq, hsing, evalLeanStmts_singleton, evalLeanStmt, evalPyStmt]
+    rfl
+termination_by sizeOf s
+decreasing_by
+  all_goals
+    first
+    | (simp +arith; done)
+    | (have := sizeOf_mem_array ‹_›; simp +arith at this ⊢; omega)
+
+/-- Theorem 4 (Statement Big-Step Semantic Preservation): Lowering any `PyStmt`
+(`PSLet`, `PSSet`, `PSAppend`, `PSIf`, `PSForRange`, `PSReturn`, `PSRaise`) preserves
+exact `PyError`s, `return` values, and non-temp environment state. -/
+theorem lower_stmt_preserves_semantics (fnEnv : FnEnv) (s : PyStmt) (nt : Int) (hnt : 0 ≤ nt)
+    (hno : PyStmtNoTmpFrom 0 s) {envP envL : Env} (hagree : AgreeOutsideFrom 0 envP envL) :
+    StmtResultAgree 0 (evalPyStmt fnEnv envP s)
+      (evalLeanStmts fnEnv envL (lower_stmt_spec s nt).2.toList) :=
+  (lower_stmt_inv fnEnv s nt hnt hno).2 envP envL hagree
+
+/-- Theorem 4b (Statement Block Big-Step Semantic Preservation). -/
+theorem lower_stmts_preserves_semantics (fnEnv : FnEnv) (ss : Array PyStmt) (nt : Int)
+    (hnt : 0 ≤ nt) (hno : ∀ s ∈ ss.toList, PyStmtNoTmpFrom 0 s)
+    {envP envL : Env} (hagree : AgreeOutsideFrom 0 envP envL) :
+    StmtResultAgree 0 (evalPyStmts fnEnv envP ss.toList)
+      (evalLeanStmts fnEnv envL (lower_stmts_spec ss nt).2.toList) := by
+  unfold lower_stmts_spec
+  simp only [Id.run, id_pure_eq, id_bind_eq]
+  rw [forIn_id_foldl ss (nt, (#[] : Array LeanStmt))
+    (fun s acc => let p := lower_stmt_spec s acc.1; (p.1, acc.2 ++ p.2))]
+  have hfold := foldl_lower_stmts fnEnv ss.toList
+    (fun s _ k hk hx => lower_stmt_inv fnEnv s k hk hx) hno nt hnt #[]
+  exact hfold.2 envP envL envL (evalLeanStmts_nil fnEnv envL) hagree
+
+private theorem transpile_func_param_names (f : PyFunc) :
+    (transpile_func_spec f).params.toList.map (·.name) = f.params.toList.map (·.name) := by
+  unfold transpile_func_spec
+  simp only [Id.run, id_pure_eq, id_bind_eq]
+  rw [forIn_id_foldl f.params (#[] : Array LeanParam)
+    (fun p acc => acc.push (LeanParam.mk p.name (lower_type_spec p.ty)))]
+  suffices ∀ (ps : List PyParam) (acc : Array LeanParam),
+      (ps.foldl (fun a p => a.push (LeanParam.mk p.name (lower_type_spec p.ty))) acc).toList.map (·.name) =
+        acc.toList.map (·.name) ++ ps.map (·.name) by
+    rw [this f.params.toList #[]]
+    simp
+  intro ps
+  induction ps with
+  | nil => intro acc; simp
+  | cons p rest ih =>
+    intro acc
+    simp only [List.foldl_cons, ih, Array.toList_push, List.map_append, List.map_cons,
+      List.map_nil, List.append_assoc, List.cons_append, List.nil_append]
+
+/-- Theorem 5 (Whole-Function Big-Step Semantic Preservation): Executing the lowered `LeanFunc`
+produced by `transpile_func_spec f` returns the EXACT same `Except PyError Val` (identical
+return values AND identical `PyError` short-circuiting) as executing `f` under `PyIR` semantics. -/
+theorem transpile_func_preserves_semantics (fnEnv : FnEnv) (f : PyFunc) (args : List Val)
+    (hno : ∀ s ∈ f.body.toList, PyStmtNoTmpFrom 0 s) :
+    evalLeanFunc fnEnv (transpile_func_spec f) args = evalPyFunc fnEnv f args := by
+  unfold evalLeanFunc evalPyFunc
+  rw [transpile_func_param_names f]
+  have hbody : (transpile_func_spec f).body = (lower_stmts_spec f.body 0).2 := by
+    unfold transpile_func_spec
+    simp only [Id.run, id_pure_eq, id_bind_eq]
+  rw [hbody]
+  dsimp only
+  let initEnv := bindParams (f.params.toList.map (·.name)) args (fun _ => none)
+  change
+    (match evalLeanStmts fnEnv initEnv (lower_stmts_spec f.body 0).2.toList with
+     | Except.error err => Except.error err
+     | Except.ok (StmtOutcome.ret v) => Except.ok v
+     | Except.ok (StmtOutcome.cont _) => Except.ok Val.vNone) =
+    (match evalPyStmts fnEnv initEnv f.body.toList with
+     | Except.error err => Except.error err
+     | Except.ok (StmtOutcome.ret v) => Except.ok v
+     | Except.ok (StmtOutcome.cont _) => Except.ok Val.vNone)
+  have hsem := lower_stmts_preserves_semantics fnEnv f.body 0 (Int.le_refl 0) hno
+    (agreeOutsideFrom_refl 0 initEnv)
+  cases hp : evalPyStmts fnEnv initEnv f.body.toList with
+  | error errP =>
+    rw [hp] at hsem
+    cases hl : evalLeanStmts fnEnv initEnv (lower_stmts_spec f.body 0).2.toList with
+    | error errL => rw [hl] at hsem; exact congrArg Except.error hsem.symm
+    | ok _ => rw [hl] at hsem; exact False.elim hsem
+  | ok outP =>
+    rw [hp] at hsem
+    cases hl : evalLeanStmts fnEnv initEnv (lower_stmts_spec f.body 0).2.toList with
+    | error _ => rw [hl] at hsem; exact False.elim (stmtResultAgree_ok_error_false hsem)
+    | ok outL =>
+      rw [hl] at hsem
+      cases outP with
+      | ret vP =>
+        cases outL with
+        | ret vL => exact congrArg Except.ok hsem.symm
+        | cont _ => exact False.elim hsem
+      | cont _ =>
+        cases outL with
+        | ret _ => exact False.elim hsem
+        | cont _ => rfl
 
 end Benchmarks.TranspilerProof

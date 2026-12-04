@@ -1,13 +1,14 @@
 # STATUS.md — Antigravity Progress & Handoff State
 
-* **Active Phase:** **ALL PHASES COMPLETE** (Phase 1, Phase 2, Phase 2.5, Phase 3, and Phase 4)
+* **Active Phase:** **Phases 1–4 COMPLETE + Transpiler Slice 1 COMPLETE + SAT Solver Step 0 READY**
 * **Pinned Toolchain:** `leanprover/lean4:v4.36.0` (commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Lake `5.0.0-src+611c117`)
 * **Pinned `Plausible`:** `leanprover-community/plausible` @ `v4.36.0` (`054b228ce0ac61d767c6e71ba73a24728f191b72`)
 * **Python Environment:** `uv 0.12.21` (`python/pyproject.toml` + `python/uv.lock` -> `python/.venv`, Python 3.13.5, `ty 1.1.0`, `hypothesis 6.170.28`, `pytest 9.2.0`; no `mypy`/`pyright`)
 * **Last Verification Gate Runs:**
-  * `./scripts/verify_lean.sh` — **PASS** (exit code `0`, 90 jobs including `FFI`, kernel accepted with `{Classical.choice, propext, Quot.sound}`, 25/25 `Plausible` PBT passed)
+  * `./scripts/verify_lean.sh` — **PASS** (exit code `0`, 92 jobs including `GeneratedSpecs.SatSolver`, `Benchmarks.TranspilerProof`, and `FFI`; independent `bwrap` kernel replay accepted with `{Classical.choice, propext, Quot.sound}`; `30/30` `Plausible` PBT passed)
   * `uv run --project python --offline ty check --project python --error-on-warning python/pyspec python/scripts python/tests agent` — **PASS** (`All checks passed!`)
-  * `uv run --project python --offline pytest -c python/pyproject.toml -v python/tests agent/tests` — **PASS** (`88 passed, 0 failed, 0 skipped`: 54 unit/checker/PBT/round-trip + 4 CPython-vs-Lean `#eval` differential + 10 ADT/`match`/self-hosting/bootstrap differential + 11 Phase 3 agent security-gate & dual-path end-to-end loop + 9 Phase 4 native C FFI & binary PBT tests)
+  * `uv run --project python --offline pytest -c python/pyproject.toml -v python/tests/test_checker.py python/tests/test_pbt.py python/tests/test_roundtrip.py python/tests/test_sat_pbt.py` — **PASS** (`59 passed, 0 failed`)
+  * `uv run --project python --offline pytest -c python/pyproject.toml -v python/tests/test_transpiler_pbt.py python/tests/test_transpiler_selfhost.py` — **PASS** (`17 passed, 0 failed`, including real Lean 4.36.0 execution vs. CPython and CPython-vs-Lean bootstrap differential test)
 
 ---
 
@@ -102,6 +103,9 @@
 | `lower_expr_pure_no_lifting` | Pure expressions (`expr_is_fallible_spec e = false`) preserve `next_tmp` and emit `#[]` lifted statements | [x] (`propext`, `Quot.sound`) |
 | `transpile_module_boundary_sound` | Pure modules (`imports_pycompat = false`) emit only non-fallible functions with zero `LTExcept`, `LSBind`, `LSThrow`, `LEPySlice`, `OpFloorDiv`, or `OpMod` | [x] (`propext`, `Quot.sound`) |
 | `lower_expr_preserves_semantics` | Exact big-step semantic preservation (identical `Val` AND identical left-to-right `PyError` short-circuiting) for all 13 `PyExpr` constructors under temporary-name hygiene | [x] (`propext`, `Classical.choice`, `Quot.sound`) |
+| `lower_stmt_preserves_semantics` | Exact big-step semantic preservation for all 7 `PyStmt` constructors (`PSLet`, RHS-first `PSSet`, `PSAppend`, `PSIf`, `PSForRange`, `PSReturn`, `PSRaise`) | [x] (`propext`, `Classical.choice`, `Quot.sound`) |
+| `lower_stmts_preserves_semantics` | Sequential big-step semantic preservation across arbitrary `PyStmt` blocks with `return` & `PyError` short-circuiting | [x] (`propext`, `Classical.choice`, `Quot.sound`) |
+| `transpile_func_preserves_semantics` | Whole-function big-step semantic preservation (`evalLeanFunc fnEnv (transpile_func_spec f) args = evalPyFunc fnEnv f args`) | [x] (`propext`, `Classical.choice`, `Quot.sound`) |
 
 ---
 
@@ -110,19 +114,19 @@
 ### `lean_verify` Audit (All Benchmark, Round-Trip & Transpiler Theorems)
 * **Phase 1 (`Benchmarks.*`):** `isqrt_correct`, `binarySearch_correct`, `binarySearch_refines`, `sort_correct`, `prefixSums_correct`, `maxWindowSum_correct`, `maxWindowSum_refines`, `pyTransform_correct`, `pyTransform_refines`, `reach_correct` — all `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, warnings `[]`.
 * **Phase 2 (`Benchmarks.PyRoundtrip.*`):** `isqrt_py_roundtrip`, `binary_search_py_roundtrip`, `binary_search_py_roundtrip_post`, `sort_py_roundtrip`, `prefix_sums_py_roundtrip`, `prefix_sums_py_roundtrip_post`, `max_window_sum_py_roundtrip`, `py_div_indexing_py_roundtrip`, `graph_reachability_py_roundtrip` — all `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, warnings `[]`.
-* **Phase 2.5 (`Benchmarks.TranspilerProof.*`):** `lower_expr_no_raw_divmod`, `transpile_module_no_raw_divmod`, `lower_expr_pure_no_lifting`, `transpile_module_boundary_sound` (`[propext, Quot.sound]`), and `lower_expr_preserves_semantics` (`[propext, Classical.choice, Quot.sound]`) — all `trust: "standard"`, `non_standard_axioms: []`, `warnings: []`.
+* **Phase 2.5 & Transpiler Slice 1 (`Benchmarks.TranspilerProof.*`):** `lower_expr_no_raw_divmod`, `transpile_module_no_raw_divmod`, `lower_expr_pure_no_lifting`, `transpile_module_boundary_sound` (`[propext, Quot.sound]`), and `lower_expr_preserves_semantics`, `lower_stmt_preserves_semantics`, `lower_stmts_preserves_semantics`, `transpile_func_preserves_semantics` (`[propext, Classical.choice, Quot.sound]`) — all `trust: "standard"`, `non_standard_axioms: []`, `warnings: []`.
 * **Phase 4 (`FFI.Exports.*`):** `agPyTransform_eq_spec` — `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, `warnings: []`.
 
 ### `./scripts/verify_lean.sh` Output (Exit Code `0`)
 ```text
-Build completed successfully (90 jobs).
+Build completed successfully (92 jobs).
 Resolving dependencies
 Building and exporting
 Running Lean default kernel on solution
 Lean default kernel accepts the solution
 Uses axioms: Classical.choice, propext, Quot.sound
 ...
-PBT Summary: 25 passed, 0 failed.
+PBT Summary: 30 passed, 0 failed.
 ```
 
 ### Python Static & Test Suite Outputs (`uv` + `ty`)
@@ -130,14 +134,11 @@ PBT Summary: 25 passed, 0 failed.
 $ uv run --project python --offline ty check --project python --error-on-warning python/pyspec python/scripts python/tests agent
 All checks passed!
 
-$ uv run --project python --offline pytest -c python/pyproject.toml -v python/tests/test_checker.py python/tests/test_pbt.py python/tests/test_roundtrip.py
-54 passed in 3.36s
+$ uv run --project python --offline pytest -c python/pyproject.toml -v python/tests/test_checker.py python/tests/test_pbt.py python/tests/test_roundtrip.py python/tests/test_sat_pbt.py
+59 passed in 5.90s
 
-$ uv run --project python --offline pytest -c python/pyproject.toml -v python/tests/test_differential.py python/tests/test_transpiler_selfhost.py agent/tests/test_agent.py
-25 passed in 54.80s
-
-$ uv run --project python --offline pytest -c python/pyproject.toml -v python/tests/test_ffi.py
-9 passed in 15.64s
+$ uv run --project python --offline pytest -c python/pyproject.toml -v python/tests/test_transpiler_pbt.py python/tests/test_transpiler_selfhost.py
+17 passed in 16.52s
 ```
 
 ---
@@ -168,5 +169,30 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 
 ---
 
-## Project Status Summary
-All planned phases in `PLAN.md` (Phases 1, 2, 2.5, 3, and 4) are complete and 100% green across Lean (`./scripts/verify_lean.sh`) and Python (`uv` + `ty` + `pytest`). Future extensions can build directly on this foundation (e.g., live LLM benchmark runs via `python -m agent run`, extending `TranspilerCore` semantic preservation to full statements, or exporting additional `pyspec` ADT types across C FFI).
+## Transpiler Slice 1: Statement/Function Verification & Verified Backend Wiring (COMPLETE)
+
+- [x] **Step 0 (Python PBT & bug discovery):** `python/tests/test_transpiler_pbt.py` adds Python big-step reference interpreters (`eval_py_*`, `eval_lean_*`) and Hypothesis fuzzing over 250 `PyFunc`s + 150 generated strict Python programs vs. CPython. Caught two real semantic bugs before Lean proving:
+  1. `PSSet` in `python/pyspec/transpiler_core.py` evaluated `index` before RHS `val` (fixed to CPython RHS-first order; regenerated `lean/GeneratedSpecs/TranspilerCore.lean`).
+  2. `LSForRange` in `python/pyspec/lean_printer.py` re-evaluated `lo` inside the loop body when mutated (fixed by binding `let _<var>_lo : Int := (<lo>)` once before the loop).
+- [x] **Step 1 (Lean big-step statement/function semantics, `Plausible` PBT & proofs):**
+  - Added executable big-step semantics (`StmtOutcome`, shared fuel-free `execForLoop`, `evalPyStmt`/`evalPyStmts`/`evalPyFunc`, `execStmtMonadicOp`/`evalLeanStmt`/`evalLeanStmts`/`evalLeanFunc`) to `lean/Benchmarks/TranspilerProof.lean`.
+  - Added 5 `Plausible` PBT checks (including negative `OpAdd->OpSub` mutant check) in `lean/Tests/PBT.lean` (`30/30` passing).
+  - Proved `lower_stmt_preserves_semantics`, `lower_stmts_preserves_semantics`, and `transpile_func_preserves_semantics` in `lean/Benchmarks/TranspilerProof.lean` (0 `sorry`, `lean_verify` standard axioms `{propext, Classical.choice, Quot.sound}`).
+- [x] **Step 2 (Wired verified core back into Python + end-to-end Lean 4 execution PBT):**
+  - Added strict Slice-1 AST guard `lower_module_strict` in `python/pyspec/ast_lower.py`.
+  - Wired `transpile_verified_source`, `transpile_verified_file`, and `backend: Literal["legacy", "verified", "auto"]` into `python/pyspec/transpiler.py`.
+  - Added `test_step2_transpiler_verified_and_auto_backends` and `test_step2_end_to_end_verified_backend_vs_cpython_in_lean4` in `python/tests/test_transpiler_pbt.py`, compiling & executing 12 verified-backend programs (both regressions + 10 fuzzed functions) directly in Lean 4.36.0 and confirming 100% value & `PyError` parity with CPython.
+
+---
+
+## SAT Solver Project — Step 0 Checkpoint (READY FOR STEP 1)
+
+- [x] Minimal audit-first ground-truth spec in `python/benchmarks/sat_solver.py` -> `lean/GeneratedSpecs/SatSolver.lean` (113 lines, zero `PyCompat`, zero `partial`: `Lit`, `CNF`, `SatResult`, `valid_cnf`, `eval_lit`, `eval_clause`, `eval_cnf`, `valid_sat_result`, `solve_sat_pre/post`, total `brute_force_sat_spec` with `termination_by`/`decreasing_by`).
+- [x] Step 0 Hypothesis PBT in `python/tests/test_sat_pbt.py` (200 `pyspec.pbt.check_function` examples + 300 exhaustive soundness & completeness CNFs + edge cases & `PHP(3, 2)` + mutation test) + registered in `python/tests/test_roundtrip.py`.
+
+---
+
+## Concrete Starting Tasks for Next Session
+Two clean, independent next milestones are ready to start immediately:
+1. **Transpiler Slice 2 (Retire legacy `_LeanEmitter`):** Extend `PyIR`/`LeanIR`, `ast_lower.py`, `transpiler_core.py`, `lean_printer.py`, and `TranspilerProof.lean` with frozen ADTs/`match`, `for-in`, `while`/`variant`, and `@requires`/`@ensures`/`@spec` contracts so `sat_solver.py` and all benchmarks compile through the verified core.
+2. **SAT Solver Steps 1–3:** Build & verify Stage 1 textbook DPLL (`lean/Benchmarks/SatSolver/{Spec,Impl,Proof}.lean`) + `Plausible` checks against read-only `GeneratedSpecs.SatSolver.solve_sat_post`, refine to an optimized trail-based solver (audited via `lean_verify`, `./scripts/verify_lean.sh`, `lake comparator`), and export via C FFI `.so` with Hypothesis differential PBT & speedup benchmarks.

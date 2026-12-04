@@ -42,6 +42,7 @@ BENCHMARKS: list[tuple[str, str, str, bool]] = [
     ("prefix_sums.py", "PrefixSums.lean", "GeneratedSpecs.PrefixSums", False),
     ("py_div_indexing.py", "PyDivIndexing.lean", "GeneratedSpecs.PyDivIndexing", True),
     ("graph_reachability.py", "GraphReachability.lean", "GeneratedSpecs.GraphReachability", False),
+    ("sat_solver.py", "SatSolver.lean", "GeneratedSpecs.SatSolver", False),
 ]
 
 

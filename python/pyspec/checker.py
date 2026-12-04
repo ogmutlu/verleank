@@ -124,6 +124,7 @@ class FunctionEffects:
     is_ghost: bool
     is_inductive: bool
     lean_target: str | None = None
+    calls_contract_only: bool = False
 
 
 @dataclass
@@ -1373,7 +1374,7 @@ class _Stage2Analyzer:
             pycompat = False
             called: set[str] = set()
 
-            if not is_contract_only and not (is_ghost and _type_head(fn.returns) in {"Prop", "PropLike"}):
+            if not is_contract_only and not is_ghost:
                 for node in _iter_value_nodes(fn.body):
                     if isinstance(node, ast.Raise):
                         fallible = True
@@ -1394,12 +1395,18 @@ class _Stage2Analyzer:
             direct_pycompat[name] = pycompat
             callees[name] = called
 
-        # Propagate fallibility / PyCompat usage across intra-module calls (fixed point).
+        # Propagate fallibility / PyCompat usage / abstract-contract dependency across calls.
+        calls_abstract: dict[str, bool] = {name: False for name in self.func_defs}
         changed = True
         while changed:
             changed = False
             for name, cs in callees.items():
                 for c in cs:
+                    c_contract, _, c_ind, c_lean = meta_flags[c]
+                    is_abstract_stub = c_contract and not c_ind and c_lean is None
+                    if (is_abstract_stub or calls_abstract[c]) and not calls_abstract[name]:
+                        calls_abstract[name] = True
+                        changed = True
                     if direct_fallible.get(c, False) and not direct_fallible[name]:
                         direct_fallible[name] = True
                         direct_pycompat[name] = True
@@ -1419,6 +1426,7 @@ class _Stage2Analyzer:
                 is_ghost=is_ghost,
                 is_inductive=is_inductive,
                 lean_target=lean_target,
+                calls_contract_only=calls_abstract[name],
             )
         return result
 

@@ -22,6 +22,7 @@ BENCHMARK_MAP: list[tuple[Path, str, str]] = [
     (BENCH_DIR / "prefix_sums.py", "PrefixSums.lean", "GeneratedSpecs.PrefixSums"),
     (BENCH_DIR / "py_div_indexing.py", "PyDivIndexing.lean", "GeneratedSpecs.PyDivIndexing"),
     (BENCH_DIR / "graph_reachability.py", "GraphReachability.lean", "GeneratedSpecs.GraphReachability"),
+    (BENCH_DIR / "sat_solver.py", "SatSolver.lean", "GeneratedSpecs.SatSolver"),
     (
         PYTHON_DIR / "pyspec" / "transpiler_core.py",
         "TranspilerCore.lean",
