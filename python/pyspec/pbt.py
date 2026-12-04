@@ -12,6 +12,7 @@ Supports:
 from __future__ import annotations
 
 import copy
+import functools
 import inspect
 import types
 from collections.abc import Callable, Sequence
@@ -266,3 +267,75 @@ def check_differential(
             examples_tested=examples_tested,
             failure_message=str(exc),
         )
+
+
+def check_compiled_binary(
+    spec_fn: Callable[..., Any],
+    binary_fn: Callable[..., Any],
+    *,
+    max_examples: int = 100,
+    strategies: dict[str, SearchStrategy[Any]] | None = None,
+    compare_against_spec_body: bool = False,
+) -> PBTReport:
+    """Hook `pyspec.pbt` directly onto a compiled `.so`/`.dylib` Python wrapper function.
+
+    1. Binds the exact signature and `@requires`/`@ensures`/`@strategy` contracts from `spec_fn`
+       onto `binary_fn` and runs `check_function` directly on the compiled binary.
+    2. When `compare_against_spec_body=True`, also differentially fuzzes `binary_fn` against
+       the executable naive Python body of `spec_fn` (checking identical outputs & exceptions).
+    """
+
+    @functools.wraps(spec_fn)
+    def _bound(*args: Any, **kwargs: Any) -> Any:
+        return binary_fn(*args, **kwargs)
+
+    # Create fresh metadata copy so mutating `_bound` never mutates `spec_fn`.
+    spec_meta = get_metadata(spec_fn)
+    setattr(_bound, "__pyspec__", copy.deepcopy(spec_meta))
+
+    contract_report = check_function(_bound, max_examples=max_examples, strategies=strategies)
+    if not contract_report.passed or not compare_against_spec_body:
+        return contract_report
+
+    sig = inspect.signature(spec_fn)
+    hints = get_type_hints(spec_fn)
+    arg_strategies: dict[str, SearchStrategy[Any]] = {}
+    for pname in sig.parameters:
+        if strategies is not None and pname in strategies:
+            arg_strategies[pname] = strategies[pname]
+        elif pname in spec_meta.strategies:
+            strat = spec_meta.strategies[pname]
+            if not isinstance(strat, SearchStrategy):
+                raise TypeError(f"@strategy for parameter '{pname}' must be a SearchStrategy.")
+            arg_strategies[pname] = strat
+        else:
+            arg_strategies[pname] = strategy_for_type(hints[pname])
+
+    def _pre(*args: Any) -> bool:
+        for clause in spec_meta.requires:
+            val = clause.predicate(*copy.deepcopy(args))
+            if isinstance(val, Prop):
+                continue
+            if not bool(val):
+                return False
+        return True
+
+    diff_report = check_differential(
+        spec_fn,
+        binary_fn,
+        arg_strategies=arg_strategies,
+        precondition=_pre if spec_meta.requires else None,
+        max_examples=max_examples,
+    )
+    if not diff_report.passed:
+        return diff_report
+
+    return PBTReport(
+        function_name=f"{_fn_name(spec_fn)} [binary]",
+        passed=True,
+        examples_tested=contract_report.examples_tested + diff_report.examples_tested,
+        executed_requires=contract_report.executed_requires,
+        executed_ensures=contract_report.executed_ensures,
+        skipped_prop_requires=contract_report.skipped_prop_requires,
+        skipped_prop_ensures=contract_report.skipped_prop_ensures,
+    )
