@@ -131,19 +131,29 @@ def naive_bound(n: int) -> int:
     assert (proj / "lean" / "GeneratedSpec.lean").exists()
     assert (proj / "lean" / "Challenge.lean").exists()
     assert (proj / "lean" / "SpecEquiv.lean").exists()
-    assert (proj / "pbt" / "test_spec_pbt.py").exists()
+    pbt_src = (proj / "pbt" / "test_spec_pbt.py").read_text(encoding="utf-8")
+    assert "@given(" in pbt_src
+    assert "_status_tag" in pbt_src
 
-    # Step 0 Python PBT runs Hypothesis on `@oracle` (`naive_bound`)
+    # Separate agent/user-owned `pbt/test_domain_pbt.py` must be discovered by `verleank pbt --python`
+    (proj / "pbt" / "test_domain_pbt.py").write_text(
+        "def test_domain_edge_zero() -> None:\n    assert 0 <= 0\n",
+        encoding="utf-8",
+    )
+
+    # Step 0 Python PBT runs Hypothesis on `@oracle` (`naive_bound`) + `test_domain_pbt.py`
     assert cli_main(["pbt", str(proj), "--python"]) == 0
     pbt_out = capsys.readouterr().out
     assert "[PASS] pbt (python):" in pbt_out
+    assert "2 passed" in pbt_out
 
-    # Prompt mentions biconditional SpecEquiv and locked files
+    # Prompt mentions biconditional SpecEquiv, locked files, and separate `pbt/test_domain_pbt.py`
     assert cli_main(["prompt", str(proj), "--print"]) == 0
     prompt_out = capsys.readouterr().out
     assert "SpecEquiv.lean" in prompt_out
     assert "↔" in prompt_out
     assert "find_bound_correct" in prompt_out
+    assert "pbt/test_domain_pbt.py" in prompt_out
 
 
 def test_cli_python_end_to_end_idiomatic_ffi_audit_and_anticheat(

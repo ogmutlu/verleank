@@ -588,27 +588,45 @@ def _render_lean_pbt(manifest: ProjectManifest, *, impl_ready: bool) -> str:
 
 
 def _render_python_pbt(manifest: ProjectManifest) -> str:
-    """Generate `pbt/test_spec_pbt.py` covering Step 0 spec/oracle PBT and optional FFI binary PBT."""
+    """Generate idiomatic `@given(...)` Hypothesis PBT suite in `pbt/test_spec_pbt.py`."""
+    pkg = manifest.safe_pkg_name
     lines: list[str] = [
         AUTOGEN_PY_HEADER,
-        '"""Auto-generated Hypothesis PBT suite for `spec/spec.py` and compiled FFI `.so`."""',
+        '"""Auto-generated idiomatic Hypothesis PBT suite for `spec/spec.py` and compiled FFI `.so`.',
+        "",
+        "Managed by `verleank sync`. Put domain-specific PBT, edge cases, and mutant checks in a",
+        "separate file `pbt/test_domain_pbt.py` (automatically discovered by `verleank pbt` / `audit`).",
+        '"""',
         "",
         "from __future__ import annotations",
         "",
+        "import copy",
         "import importlib.util",
         "import os",
         "import sys",
+        "from collections.abc import Callable",
         "from pathlib import Path",
         "from types import ModuleType",
+        "from typing import Any",
         "",
         "import pytest",
+        "from hypothesis import HealthCheck, assume, given, settings",
         "",
         "from pyspec.decorators import get_metadata",
-        "from pyspec.pbt import check_compiled_binary, check_function",
+        "from pyspec.logic import Prop",
+        "from pyspec.pbt import strategies_for_function",
         "",
         "PROJECT_DIR = Path(__file__).resolve().parent.parent",
         "SPEC_PATH = PROJECT_DIR / 'spec' / 'spec.py'",
-        f"NATIVE_WRAPPER = PROJECT_DIR / 'dist' / '{manifest.safe_pkg_name}_ffi.py'",
+        f"NATIVE_WRAPPER = PROJECT_DIR / 'dist' / '{pkg}_ffi.py'",
+        "_PY_ERRORS = (IndexError, ZeroDivisionError, ValueError, KeyError)",
+        "_SETTINGS = settings(",
+        "    max_examples=80,",
+        "    derandomize=True,",
+        "    database=None,",
+        "    deadline=None,",
+        "    suppress_health_check=[HealthCheck.filter_too_much, HealthCheck.too_slow],",
+        ")",
         "",
         "",
         "def _load_module(path: Path, mod_name: str) -> ModuleType:",
@@ -620,88 +638,159 @@ def _render_python_pbt(manifest: ProjectManifest) -> str:
         "    return mod",
         "",
         "",
-        "def _bind_contract(target_fn: object, candidate_fn: object) -> None:",
-        "    t_meta = get_metadata(target_fn)",
-        "    c_meta = get_metadata(candidate_fn)",
-        "    if not c_meta.requires:",
-        "        c_meta.requires.extend(t_meta.requires)",
-        "    if not c_meta.ensures:",
-        "        c_meta.ensures.extend(t_meta.ensures)",
-        "    for k, v in t_meta.strategies.items():",
-        "        c_meta.strategies.setdefault(k, v)",
+        f"SPEC_MOD = _load_module(SPEC_PATH, '_verleank_spec_{pkg}')",
+        "_NATIVE_MOD: ModuleType | None = None",
+        "",
+        "",
+        "def _native_fn(name: str) -> Callable[..., Any]:",
+        "    global _NATIVE_MOD",
+        "    if _NATIVE_MOD is None:",
+        f"        _NATIVE_MOD = _load_module(NATIVE_WRAPPER, '_verleank_native_{pkg}')",
+        "    return getattr(_NATIVE_MOD, name)",
+        "",
+        "",
+        "def _assume_requires(spec_fn: Callable[..., Any], args: tuple[Any, ...]) -> None:",
+        "    for clause in get_metadata(spec_fn).requires:",
+        "        verdict = clause.predicate(*copy.deepcopy(args))",
+        "        if isinstance(verdict, Prop):",
+        "            continue",
+        "        assume(bool(verdict))",
+        "",
+        "",
+        "def _assert_ensures(",
+        "    spec_fn: Callable[..., Any], args: tuple[Any, ...], res: Any, *, allow_prop: bool",
+        ") -> None:",
+        "    for idx, clause in enumerate(get_metadata(spec_fn).ensures):",
+        "        verdict = clause.predicate(*copy.deepcopy(args), res)",
+        "        if isinstance(verdict, Prop):",
+        "            assert allow_prop, f'Unexpected non-executable Prop clause #{idx} in bool contract'",
+        "            continue",
+        "        label = clause.label or f'ensures[{idx}]'",
+        "        assert bool(verdict), f'@ensures `{label}` failed for args={args!r}, result={res!r}'",
+        "",
+        "",
+        "def _status_tag(value: object) -> object:",
+        "    if isinstance(value, bool) or value is None:",
+        "        return value",
+        "    if isinstance(value, list):",
+        "        return (len(value) > 0, value[0] if value else None)",
+        "    return type(value)",
+        "",
+        "",
+        "def _ffi_disabled() -> bool:",
+        "    return (not NATIVE_WRAPPER.exists()) or os.environ.get('VERLEANK_TEST_FFI', '1') == '0'",
         "",
     ]
 
     for t in manifest.targets:
         ora = t.effective_oracle
+        pnames = [p for p, _ in t.params]
+        param_sig = ", ".join(f"{p}: Any" for p in pnames)
+        args_tuple = f"({pnames[0]},)" if len(pnames) == 1 else f"({', '.join(pnames)})"
+        allow_prop = "True" if t.contract == "prop" else "False"
+
         if ora is not None:
-            lines.extend(
-                [
-                    "",
-                    f"def test_step0_{t.name}_pbt() -> None:",
-                    f"    mod = _load_module(SPEC_PATH, '_verleank_spec_{manifest.safe_pkg_name}')",
-                    f"    target_fn = getattr(mod, '{t.name}')",
-                    f"    runner_fn = getattr(mod, '{ora}')",
-                ]
+            strat_call = (
+                f"strategies_for_function(SPEC_MOD.{ora}, fallback_fn=SPEC_MOD.{t.name})"
+                if ora != t.name
+                else f"strategies_for_function(SPEC_MOD.{t.name})"
             )
-            if ora != t.name:
-                lines.append("    _bind_contract(target_fn, runner_fn)")
-            lines.extend(
-                [
-                    "    report = check_function(runner_fn, max_examples=80)",
-                    "    assert report.passed, report.failure_message",
-                    "    assert report.examples_tested > 0",
-                ]
-            )
-            if t.contract == "bool":
-                lines.append("    assert report.skipped_prop_ensures == []")
+            lines.append("")
+            if pnames:
+                lines.append("@_SETTINGS")
+                lines.append(f"@given(**{strat_call})")
+            lines.append(f"def test_step0_{t.name}_pbt({param_sig}) -> None:")
+            lines.append(f"    args = {args_tuple}")
+            lines.append(f"    _assume_requires(SPEC_MOD.{t.name}, args)")
+            if t.fallible:
+                lines.extend(
+                    [
+                        "    try:",
+                        f"        res = SPEC_MOD.{ora}(*copy.deepcopy(args))",
+                        "    except _PY_ERRORS:",
+                        "        return",
+                    ]
+                )
+            else:
+                lines.append(f"    res = SPEC_MOD.{ora}(*copy.deepcopy(args))")
+            lines.append(f"    _assert_ensures(SPEC_MOD.{t.name}, args, res, allow_prop={allow_prop})")
         else:
             lines.extend(
                 [
                     "",
                     f"def test_step0_{t.name}_contract_metadata() -> None:",
-                    f"    mod = _load_module(SPEC_PATH, '_verleank_spec_{manifest.safe_pkg_name}')",
-                    f"    target_fn = getattr(mod, '{t.name}')",
-                    "    meta = get_metadata(target_fn)",
+                    f"    meta = get_metadata(SPEC_MOD.{t.name})",
                     f"    assert len(meta.ensures) >= {1 if t.has_post else 0}",
                 ]
             )
 
         if t.ffi:
-            lines.extend(
-                [
-                    "",
-                    f"def test_ffi_{t.name}_binary_pbt() -> None:",
-                    "    if not NATIVE_WRAPPER.exists():",
-                    "        pytest.skip('Native FFI library not built yet (run `verleank ffi`).')",
-                    "    if os.environ.get('VERLEANK_TEST_FFI', '1') == '0':",
-                    "        pytest.skip('FFI PBT disabled via VERLEANK_TEST_FFI=0')",
-                    f"    spec_mod = _load_module(SPEC_PATH, '_verleank_spec_{manifest.safe_pkg_name}')",
-                    f"    native_mod = _load_module(NATIVE_WRAPPER, '_verleank_native_{manifest.safe_pkg_name}')",
-                    f"    spec_fn = getattr(spec_mod, '{t.name}')",
-                    f"    native_fn = getattr(native_mod, '{t.name}')",
-                ]
+            lines.append("")
+            lines.append(
+                "@pytest.mark.skipif(_ffi_disabled(), reason='Native FFI library not built or VERLEANK_TEST_FFI=0')"
             )
-            if ora is not None and t.pbt_relation == "exact":
-                if ora == t.name:
-                    lines.append(
-                        "    report = check_compiled_binary(spec_fn, native_fn, compare_against_spec_body=True, max_examples=80)"
-                    )
-                else:
-                    lines.append(f"    ref_fn = getattr(spec_mod, '{ora}')")
-                    lines.append(
-                        "    report = check_compiled_binary(spec_fn, native_fn, reference_fn=ref_fn, max_examples=80)"
-                    )
-            else:
-                lines.append(
-                    "    report = check_compiled_binary(spec_fn, native_fn, max_examples=80)"
+            if pnames:
+                lines.append("@_SETTINGS")
+                lines.append(f"@given(**strategies_for_function(SPEC_MOD.{t.name}))")
+            lines.append(f"def test_ffi_{t.name}_binary_pbt({param_sig}) -> None:")
+            lines.append(f"    native_fn = _native_fn('{t.name}')")
+            lines.append(f"    args = {args_tuple}")
+            lines.append(f"    _assume_requires(SPEC_MOD.{t.name}, args)")
+            if t.fallible:
+                lines.extend(
+                    [
+                        "    got_err: type[BaseException] | None = None",
+                        "    got: Any = None",
+                        "    try:",
+                        "        got = native_fn(*copy.deepcopy(args))",
+                        "    except _PY_ERRORS as exc:",
+                        "        got_err = type(exc)",
+                    ]
                 )
-            lines.extend(
-                [
-                    "    assert report.passed, report.failure_message",
-                    "    assert report.examples_tested > 0",
-                ]
-            )
+                if ora is not None:
+                    lines.extend(
+                        [
+                            "    ref_err: type[BaseException] | None = None",
+                            "    expected: Any = None",
+                            "    try:",
+                            f"        expected = SPEC_MOD.{ora}(*copy.deepcopy(args))",
+                            "    except _PY_ERRORS as exc:",
+                            "        ref_err = type(exc)",
+                            "    assert got_err is ref_err, f'exception mismatch: native={got_err}, oracle={ref_err}'",
+                            "    if got_err is not None:",
+                            "        return",
+                        ]
+                    )
+                    if t.pbt_relation == "exact":
+                        lines.append(
+                            "    assert got == expected, f'FFI mismatch for args={args!r}: native={got!r}, oracle={expected!r}'"
+                        )
+                    else:
+                        lines.append(
+                            "    assert _status_tag(got) == _status_tag(expected), "
+                            "f'status mismatch for args={args!r}: native={got!r}, oracle={expected!r}'"
+                        )
+                else:
+                    lines.extend(["    if got_err is not None:", "        return"])
+                lines.append(
+                    f"    _assert_ensures(SPEC_MOD.{t.name}, args, got, allow_prop={allow_prop})"
+                )
+            else:
+                lines.append("    got = native_fn(*copy.deepcopy(args))")
+                lines.append(
+                    f"    _assert_ensures(SPEC_MOD.{t.name}, args, got, allow_prop={allow_prop})"
+                )
+                if ora is not None:
+                    lines.append(f"    expected = SPEC_MOD.{ora}(*copy.deepcopy(args))")
+                    if t.pbt_relation == "exact":
+                        lines.append(
+                            "    assert got == expected, f'FFI mismatch for args={args!r}: native={got!r}, oracle={expected!r}'"
+                        )
+                    else:
+                        lines.append(
+                            "    assert _status_tag(got) == _status_tag(expected), "
+                            "f'status mismatch for args={args!r}: native={got!r}, oracle={expected!r}'"
+                        )
 
     lines.append("")
     return "\n".join(lines)

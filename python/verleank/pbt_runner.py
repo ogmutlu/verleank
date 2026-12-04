@@ -58,18 +58,19 @@ def run_python_pbt(
     ffi_only: bool = False,
     timeout_s: float = 180.0,
 ) -> PBTSuiteOutcome:
-    """Execute `pbt/test_spec_pbt.py` via pytest."""
-    pbt_file = project_dir / "pbt" / "test_spec_pbt.py"
-    if not pbt_file.exists():
+    """Execute all Python Hypothesis PBT files (`pbt/test_*.py`) via pytest."""
+    pbt_dir = project_dir / "pbt"
+    test_files = sorted(pbt_dir.glob("test_*.py")) if pbt_dir.is_dir() else []
+    if not test_files:
         return PBTSuiteOutcome(
             kind="ffi" if ffi_only else "python",
             passed=True,
             skipped=True,
-            summary=f"No Python PBT file at {pbt_file} (skipped).",
+            summary=f"No Python PBT test files under {pbt_dir} (skipped).",
         )
 
     env = _python_env(project_dir)
-    cmd = [sys.executable, "-m", "pytest", "-v", str(pbt_file)]
+    cmd = [sys.executable, "-m", "pytest", "-v", *(str(p) for p in test_files)]
     if ffi_only:
         env["VERLEANK_TEST_FFI"] = "1"
         cmd.extend(["-k", "test_ffi_"])

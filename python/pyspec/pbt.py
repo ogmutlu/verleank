@@ -94,6 +94,41 @@ def _clause_label(clause: ContractClause, idx: int) -> str:
     return clause.label or f"{clause.kind}[{idx}]"
 
 
+def strategies_for_function(
+    fn: Callable[..., Any],
+    *,
+    fallback_fn: Callable[..., Any] | None = None,
+    overrides: dict[str, SearchStrategy[Any]] | None = None,
+) -> dict[str, SearchStrategy[Any]]:
+    """Build parameter-name -> Hypothesis `SearchStrategy` dict for a `pyspec` function."""
+    meta: SpecMetadata = get_metadata(fn)
+    fb_meta: SpecMetadata | None = get_metadata(fallback_fn) if fallback_fn is not None else None
+    sig = inspect.signature(fn)
+    hints = get_type_hints(fn)
+
+    param_strategies: dict[str, SearchStrategy[Any]] = {}
+    for pname in sig.parameters:
+        if overrides is not None and pname in overrides:
+            param_strategies[pname] = overrides[pname]
+        elif pname in meta.strategies:
+            strat = meta.strategies[pname]
+            if not isinstance(strat, SearchStrategy):
+                raise TypeError(f"@strategy for parameter '{pname}' must be a SearchStrategy.")
+            param_strategies[pname] = strat
+        elif fb_meta is not None and pname in fb_meta.strategies:
+            strat = fb_meta.strategies[pname]
+            if not isinstance(strat, SearchStrategy):
+                raise TypeError(f"@strategy for parameter '{pname}' must be a SearchStrategy.")
+            param_strategies[pname] = strat
+        else:
+            if pname not in hints:
+                raise TypeError(
+                    f"Parameter '{pname}' of '{_fn_name(fn)}' lacks a type annotation."
+                )
+            param_strategies[pname] = strategy_for_type(hints[pname])
+    return param_strategies
+
+
 def check_function(
     fn: Callable[..., Any],
     *,
@@ -107,24 +142,8 @@ def check_function(
     """
     meta: SpecMetadata = get_metadata(fn)
     sig = inspect.signature(fn)
-    hints = get_type_hints(fn)
-
     param_names = list(sig.parameters.keys())
-    param_strategies: dict[str, SearchStrategy[Any]] = {}
-    for pname in param_names:
-        if strategies is not None and pname in strategies:
-            param_strategies[pname] = strategies[pname]
-        elif pname in meta.strategies:
-            strat = meta.strategies[pname]
-            if not isinstance(strat, SearchStrategy):
-                raise TypeError(f"@strategy for parameter '{pname}' must be a SearchStrategy.")
-            param_strategies[pname] = strat
-        else:
-            if pname not in hints:
-                raise TypeError(
-                    f"Parameter '{pname}' of '{_fn_name(fn)}' lacks a type annotation."
-                )
-            param_strategies[pname] = strategy_for_type(hints[pname])
+    param_strategies = strategies_for_function(fn, overrides=strategies)
 
     executed_req_indices: set[int] = set()
     executed_ens_indices: set[int] = set()

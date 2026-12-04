@@ -239,7 +239,8 @@ projects/<name>/
 ├── spec/
 │   └── spec.py                # [USER / LOCKED] Ground-truth Python spec (`--from python`)
 ├── pbt/
-│   └── test_spec_pbt.py       # Auto-generated Hypothesis suite (remove line 1 to customize)
+│   ├── test_spec_pbt.py       # Auto-generated `@given` Hypothesis suite (managed by `verleank sync`)
+│   └── test_domain_pbt.py     # [AGENT / USER] Optional domain-specific Hypothesis PBT & edge cases
 ├── prompts/
 │   └── agent_task.md          # Generated handoff prompt for coding agents
 ├── dist/                      # Optional compiled native `.so` + `<name>_ffi.py` wrapper
