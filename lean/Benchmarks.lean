@@ -17,3 +17,4 @@ import Benchmarks.GraphReachability.Spec
 import Benchmarks.GraphReachability.Impl
 import Benchmarks.GraphReachability.Proof
 import Benchmarks.PyRoundtrip
+import Benchmarks.TranspilerProof

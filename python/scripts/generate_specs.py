@@ -15,21 +15,25 @@ if str(PYTHON_DIR) not in sys.path:
 
 from pyspec.transpiler import transpile_file  # noqa: E402
 
-BENCHMARK_MAP: list[tuple[str, str, str]] = [
-    ("isqrt.py", "ISqrt.lean", "GeneratedSpecs.ISqrt"),
-    ("binary_search.py", "BinarySearch.lean", "GeneratedSpecs.BinarySearch"),
-    ("sort.py", "Sort.lean", "GeneratedSpecs.Sort"),
-    ("prefix_sums.py", "PrefixSums.lean", "GeneratedSpecs.PrefixSums"),
-    ("py_div_indexing.py", "PyDivIndexing.lean", "GeneratedSpecs.PyDivIndexing"),
-    ("graph_reachability.py", "GraphReachability.lean", "GeneratedSpecs.GraphReachability"),
+BENCHMARK_MAP: list[tuple[Path, str, str]] = [
+    (BENCH_DIR / "isqrt.py", "ISqrt.lean", "GeneratedSpecs.ISqrt"),
+    (BENCH_DIR / "binary_search.py", "BinarySearch.lean", "GeneratedSpecs.BinarySearch"),
+    (BENCH_DIR / "sort.py", "Sort.lean", "GeneratedSpecs.Sort"),
+    (BENCH_DIR / "prefix_sums.py", "PrefixSums.lean", "GeneratedSpecs.PrefixSums"),
+    (BENCH_DIR / "py_div_indexing.py", "PyDivIndexing.lean", "GeneratedSpecs.PyDivIndexing"),
+    (BENCH_DIR / "graph_reachability.py", "GraphReachability.lean", "GeneratedSpecs.GraphReachability"),
+    (
+        PYTHON_DIR / "pyspec" / "transpiler_core.py",
+        "TranspilerCore.lean",
+        "GeneratedSpecs.TranspilerCore",
+    ),
 ]
 
 
 def generate_all() -> list[Path]:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
-    for py_name, lean_name, ns in BENCHMARK_MAP:
-        src_path = BENCH_DIR / py_name
+    for src_path, lean_name, ns in BENCHMARK_MAP:
         lean_code = transpile_file(src_path, namespace=ns, run_stage1=True)
         out_path = OUT_DIR / lean_name
         out_path.write_text(lean_code, encoding="utf-8")
