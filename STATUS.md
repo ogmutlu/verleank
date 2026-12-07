@@ -285,8 +285,14 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 - The old benchmark prototype (`python/benchmarks/sat_solver.py`, `lean/GeneratedSpecs/SatSolver.lean`, `python/tests/test_sat_pbt.py`) was removed so the SAT solver lives cleanly as a standalone `verleank` project under `projects/sat_solver/`.
 - `python/tests/test_transpiler_selfhost.py` keeps an inline SAT contract/oracle fixture so compiler bootstrap and guarded-indexing/recursion differential tests remain 100% self-contained.
 
+## Local Rust + Aeneas Toolchain Readiness (Pre-Implementation Probes Complete)
+
+- [x] Rebuilt sibling `/home/oguz/logicode/aeneas` (`origin/main` `f23089f4`) on `leanprover/lean4:v4.36.0` (exact toolchain match with `verleank`): built pinned Charon (`26ae19a060729925c7d9af1f140149883567b29e` at `<aeneas>/charon/bin/charon`), Aeneas binary (`<aeneas>/bin/aeneas`), and Lean backend (`<aeneas>/backends/lean`, 3,611 Lake jobs + Mathlib `v4.36.0` cache).
+- [x] Verified end-to-end scratch probes: `charon cargo --preset=aeneas` → `aeneas -backend lean -split-files -emit-json` → zero-network `packagesDir`/`lake-manifest.json` build (~21s) → `#print axioms` (`[propext, Classical.choice, Quot.sound]` on arithmetic, `&mut`, loops, slices) → `lake comparator` (~15s).
+- [x] Documented complete agent handoff plan in `docs/rust_aeneas_plan.md` (covering all 3 Rust+Aeneas modes inside `cli/verleank/` only, zero FFI, `core/` untouched, hardlink-staged `bwrap` `lake comparator`, and full anti-cheating verification plan).
+
 ---
 
 ## Concrete Starting Task for Next Session
 
-Develop and verify the SAT solver inside the standalone `verleank` project (`projects/sat_solver/`) using `verleank sync`, `verleank pbt`, `verleank prompt`, and `verleank audit`.
+Read `docs/rust_aeneas_plan.md` (and confirm the 4 design defaults in Section 3 with the user if needed), then implement the optional Rust + Aeneas frontend strictly inside `cli/verleank/`, `tests/test_rust_aeneas.py`, `docs/rust_aeneas_guide.md`, and `projects/rust_isqrt/`. Keep `core/` (`core/lean/` + `core/python/pyspec/`) 100% untouched.
