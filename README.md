@@ -29,25 +29,26 @@ Zero-trust gate: locks + re-transpile + escape scan + bwrap lake comparator + PB
 ## 1. Prerequisites & Setup
 
 Required system tools:
-- **Lean 4.36.0** (`lean`, `lake`) — pinned in [`lean/lean-toolchain`](lean/lean-toolchain) (`leanprover/lean4:v4.36.0`).
+- **Lean 4.36.0** (`lean`, `lake`) — pinned in [`core/lean/lean-toolchain`](core/lean/lean-toolchain) (`leanprover/lean4:v4.36.0`).
 - **Bubblewrap (`bwrap`)** — used by Lean 4.36's `lake comparator` for sandboxed kernel replay.
-- **`uv`** — manages the Python 3.11+ environment (`ty`, `hypothesis`, `pytest`).
+- **`uv`** — manages the Python 3.13+ environment (`ty`, `hypothesis`, `pytest`).
 - **C compiler (`cc`, `gcc`, or `clang`)** — required for `verleank ffi` and `--transpiler native`.
 
-Install the Python environment and build the Lean core libraries once:
+Install the `verleank` CLI onto your `PATH` (editable, so repo edits take effect immediately) and build the Lean core & example libraries once:
 
 ```bash
-uv sync --project python
+uv tool install --editable .
+uv sync
 ./scripts/verify_lean.sh
 ```
 
-Check that the CLI works:
+Check that the CLI works directly (without `uv run`):
 
 ```bash
-uv run --project python verleank --help
+verleank --help
 ```
 
-*(Tip: run `uv run --project python verleank guide` anytime to print the 1-page [Spec Writing Guide](docs/spec_guide.md).)*
+*(Tip: run `verleank guide` anytime to print the [Spec Writing Guide](docs/spec_guide.md), or read the exact Python subset grammar in [docs/pyspec_subset.md](docs/pyspec_subset.md).)*
 
 ---
 
@@ -58,7 +59,7 @@ This walkthrough creates a project under `projects/tri_sum` where you specify an
 ### Step 1 — Initialize a project
 
 ```bash
-uv run --project python verleank init projects/tri_sum --from python
+verleank init projects/tri_sum --from python
 ```
 
 Useful flags on `init`:
@@ -66,14 +67,14 @@ Useful flags on `init`:
 - `--transpiler native` — use the compiled Lean `TranspilerCore` `.so` binary instead of the Python reference lowering pass (both produce byte-for-byte identical Lean output).
 - `--direct` — skip `Spec.lean` / `SpecEquiv.lean` and prove `Impl.lean` directly against `GeneratedSpec.lean` (by default, Python-origin projects enable `idiomatic_spec = true`).
 
-`init` does **not** copy `SpecCore`, `PyCompat`, or `Plausible` into your project—it writes Lake `[[require]] path` dependencies in `lean/lakefile.toml` so your project stays clean and reuses prebuilt `.olean` caches.
+`init` does **not** copy `SpecCore` or `Plausible` into your project—it writes Lake `[[require]] path` dependencies to `core/lean` in `lean/lakefile.toml` so your project stays clean and reuses prebuilt `.olean` caches.
 
 ### Step 2 — Write your specification (`spec/spec.py`)
 
 Every public function declares its role explicitly with one decorator:
 - `@target` — entrypoint(s) to implement, verify, and (optionally) export via FFI. Can have an executable body or a `...` stub.
 - `@spec` — pure mathematical helper/predicate used inside `@requires` / `@ensures`.
-- `@oracle(for_="...")` — optional executable PBT oracle for a stub `@target` (e.g., an $O(2^n)$ brute-force SAT checker). Never weakens `@target`'s contract.
+- `@oracle(for_="...")` — optional **Python-only** PBT/benchmark oracle for a `@target` (e.g., an $O(2^n)$ brute-force SAT checker). Arbitrary Python (`set`, `dict`, `.append`, `//`, `%`, stdlib) is allowed; never transpiled to Lean and never weakens `@target`'s contract.
 
 Example `projects/tri_sum/spec/spec.py`:
 
@@ -101,7 +102,7 @@ If your `@target` uses a custom frozen dataclass with cross-field invariants (e.
 from hypothesis import strategies as st
 from pyspec import strategy
 
-@target(ffi=False)
+@target
 @strategy(
     cnf=st.integers(0, 5).flatmap(
         lambda n: st.builds(
@@ -122,16 +123,16 @@ def solve_sat(cnf: CNF) -> SatResult:
     ...
 ```
 
-See [docs/spec_guide.md](docs/spec_guide.md) for all `pyspec` rules (`bool` vs. `Prop`, `forall_in_range`, frozen ADTs, `variant(...)`, and ownership rules).
+See [docs/pyspec_subset.md](docs/pyspec_subset.md) for the exact allowed Python subset and [docs/spec_guide.md](docs/spec_guide.md) for authoring patterns (`bool` vs. `Prop`, `forall_in_range`, frozen ADTs, `variant(...)`, and ownership rules).
 
 ### Step 3 — Sync & lock the ground-truth Lean spec
 
 ```bash
-uv run --project python verleank sync projects/tri_sum
+verleank sync projects/tri_sum
 ```
 
 `sync` runs:
-1. **Stage 1 (`ty`) + Stage 2 (`pyspec.checker`)** static validation (bans `Any`, `cast`, `eval`, `int`/`bool` conflation, aliased mutable containers).
+1. **Stage 1 (`ty`) + Stage 2 (`pyspec.checker`)** static validation (bans `Any`, `cast`, `eval`, `int`/`bool` conflation, all container mutation, and all partial/throwing operators; skips Python-only `@oracle` functions).
 2. **Verified `py2lean` transpilation** → writes read-only `lean/GeneratedSpec.lean` and verifies it compiles with `lake build`.
 3. **Challenge & lock generation** → writes read-only `lean/Challenge.lean`, `lean/comparator.json` (locking `Spec.*`, `Impl.*`, biconditional `SpecEquiv.*_equiv`, and `*_correct`), and SHA-256 hashes in `.verleank/locks.json`.
 4. **Scaffolds & agent prompt** → writes starter stubs (`lean/Spec.lean`, `lean/SpecEquiv.lean`, `lean/Impl.lean`, `lean/Proof.lean`), PBT suites (`pbt/test_spec_pbt.py`, `lean/PBT.lean`), and `prompts/agent_task.md`.
@@ -139,18 +140,18 @@ uv run --project python verleank sync projects/tri_sum
 ### Step 4 — Run Step 0 Python PBT (before writing any Lean)
 
 ```bash
-uv run --project python verleank pbt projects/tri_sum --python
+verleank pbt projects/tri_sum --python
 ```
 
-This fuzzes your naive executable `@target` (or `@oracle`) against all executable `@requires` / `@ensures` clauses using Hypothesis to catch spec bugs early.
+This fuzzes your naive executable `@target` (or Python-only `@oracle`) against all executable `@requires` / `@ensures` clauses using Hypothesis to catch spec bugs early.
 
 ### Step 5 — Hand off to a coding agent
 
 Copy or print the generated task prompt:
 
 ```bash
-uv run --project python verleank prompt projects/tri_sum --copy
-# or: uv run --project python verleank prompt projects/tri_sum --print
+verleank prompt projects/tri_sum --copy
+# or: verleank prompt projects/tri_sum --print
 ```
 
 Paste the prompt into your coding agent (Codex, Claude Code, etc.). The agent owns and completes:
@@ -164,25 +165,25 @@ Paste the prompt into your coding agent (Codex, Claude Code, etc.). The agent ow
 Once `lean/Impl.lean` is implemented, run Lean property-based testing to fast-fail catch bugs before finishing proofs:
 
 ```bash
-uv run --project python verleank pbt projects/tri_sum --lean
+verleank pbt projects/tri_sum --lean
 ```
 
-*(For custom ADTs or `Prop` postconditions, remove the `-- verleank:autogen` line at the top of `lean/PBT.lean` and add custom `Plausible` checks there.)*
+*(For custom ADTs or `Prop` postconditions, add custom `Plausible` checks inside `lean/DomainPBT.lean`—`lean/PBT.lean` runs `DomainPBT.checks` automatically.)*
 
-### Step 7 — Build a native `.so` Python drop-in (optional, for FFI-supported types)
+### Step 7 — Build a native `.so` Python drop-in (optional)
 
 ```bash
-uv run --project python verleank ffi projects/tri_sum --bench
+verleank ffi projects/tri_sum --bench
 ```
 
-This compiles `lean/Impl.lean` and its transitive C IR into `dist/libtri_sum.so` + a `ty`-clean Python wrapper `dist/tri_sum_ffi.py`, records `Impl.lean`'s SHA-256 in `.verleank/locks.json`, runs Hypothesis binary PBT on the compiled `.so`, and benchmarks native vs. Python speed.
+This compiles `lean/Impl.lean` and its transitive C IR into `dist/_tri_sum_capi.*.so` + a `ty`-clean Python wrapper `dist/tri_sum_ffi.py`, records `Impl.lean` and FFI artifact SHA-256 hashes in `.verleank/locks.json`, enforces decidable `@requires` preconditions at runtime (with kernel-checked `export_<fn>_sound`), runs Hypothesis binary PBT on the compiled `.so`, and benchmarks native vs. Python speed.
 
-*(Supported FFI types: `int`, `nat`, `bool`, `str`, `list[int]`, `list[nat]`, `Optional[int]`, `Optional[nat]`, `Graph`, and fallible `Except PyError`. Mark custom-ADT targets with `@target(ffi=False)`.)*
+*(Supported FFI types: primitives `int`, `nat`, `bool`, `str`, `None`, arbitrarily nested `list[T]`, `Optional[T]` / `T | None`, `tuple[...]`, `Graph`, and user-defined frozen `@dataclass` records & tagged-union ADTs — including recursive ADTs — automatically discovered from `spec/spec.py` or `lean/Spec.lean`. Use `@target(ffi=False)` to opt out of FFI for a specific target.)*
 
 ### Step 8 — Run the zero-trust final audit
 
 ```bash
-uv run --project python verleank audit projects/tri_sum
+verleank audit projects/tri_sum
 ```
 
 *(Add `--json` for machine-readable CI output.)*
@@ -190,7 +191,7 @@ uv run --project python verleank audit projects/tri_sum
 `verleank audit` independently verifies:
 1. **SHA-256 locks** — `spec/spec.py`, `lean/GeneratedSpec.lean`, `lean/Challenge.lean`, and `lean/comparator.json` are untouched.
 2. **Deterministic re-transpilation** — re-running `pyspec.checker` + `py2lean` reproduces `lean/GeneratedSpec.lean` byte-for-byte.
-3. **Static source-escape scan** — rejects `sorry`, `admit`, custom `axiom`, `opaque`, `native_decide`, `unsafe`, `@[implemented_by]`, `@[extern]`, `@[csimp]`, `partial def`, `set_option debug.*`, `Lean.ofReduceBool`, `Lean.trustCompiler`, and unauthorized `PyCompat` imports.
+3. **Static source-escape scan** — rejects `sorry`, `admit`, custom `axiom`, `opaque`, `native_decide`, `unsafe`, `@[implemented_by]`, `@[extern]`, `@[csimp]`, `partial def`, `set_option debug.*`, `Lean.ofReduceBool`, and `Lean.trustCompiler`.
 4. **`lake build` + `#print axioms`** — confirms clean compilation and fast-fails on weakened `SpecEquiv` signatures or non-standard axioms.
 5. **`bwrap`-sandboxed `lake comparator`** — independently replays `Challenge` vs. `Proof` through Lean's kernel inside Bubblewrap, verifying exact signatures and permitted axioms (`propext`, `Classical.choice`, `Quot.sound`) for `Spec.*`, `SpecEquiv.*_equiv`, `Impl.*`, and `*_correct` in a single pass.
 6. **PBT suites** — runs Lean `Plausible` and Python Hypothesis tests.
@@ -204,13 +205,13 @@ uv run --project python verleank audit projects/tri_sum
 If you prefer writing your specification directly in Lean 4:
 
 ```bash
-uv run --project python verleank init projects/my_algo --from lean
+verleank init projects/my_algo --from lean
 # Edit projects/my_algo/lean/Spec.lean
-uv run --project python verleank sync projects/my_algo
-uv run --project python verleank prompt projects/my_algo --copy
+verleank sync projects/my_algo
+verleank prompt projects/my_algo --copy
 # Agent writes lean/Impl.lean and lean/Proof.lean
-uv run --project python verleank pbt projects/my_algo
-uv run --project python verleank audit projects/my_algo
+verleank pbt projects/my_algo
+verleank audit projects/my_algo
 ```
 
 ---
@@ -249,8 +250,7 @@ projects/<name>/
     ├── lean-toolchain         # Pinned Lean v4.36.0
     ├── lakefile.toml          # References `verleank` & `plausible` via `[[require]] path`
     ├── GeneratedTypes.lean    # [LOCKED] Pure shared ADTs (only emitted for custom dataclasses/unions)
-    ├── GeneratedSpec.lean     # [LOCKED] Pure `py2lean` spec (TCB; only `SpecEquiv` / `Challenge` import it)
-    ├── GeneratedOracle.lean   # Non-TCB Lean `@oracle` defs for `DomainPBT` / `Sandbox` (if present)
+    ├── GeneratedSpec.lean     # [LOCKED] Pure `py2lean` spec (TCB; `@oracle` skipped)
     ├── Challenge.lean         # [LOCKED] Exact obligations (`Spec`, `SpecEquiv`, `Impl`, `*_correct`)
     ├── comparator.json        # [LOCKED] `lake comparator` config
     ├── Spec.lean              # [AGENT] Idiomatic Lean spec (or [USER / LOCKED] if `--from lean`)
@@ -266,41 +266,50 @@ projects/<name>/
 
 ## 6. Repository Structure & Developer Checks
 
+The repository strictly separates the **Trusted Computing Base (`core/`)** from untrusted workflow utilities (`cli/`), example benchmarks (`examples/`), and test suites (`tests/`):
+
 ```text
-├── lean/
-│   ├── SpecCore/              # Idiomatic Lean 4 spec library (Order, Bag, Frame, Aggregate, Search, Refine, PBT)
-│   ├── PyCompat/              # Python semantic shim (PyError, floored // / %, negative indexing, slicing)
-│   ├── Benchmarks/            # 6 verified benchmarks, Python round-trip proofs & TranspilerCore soundness proofs
-│   ├── GeneratedSpecs/        # Auto-generated Lean specs (including self-hosted TranspilerCore.lean)
-│   └── FFI/                   # Lean 4.36 C runtime header (`verleank_runtime.h`) & `@[export]` modules
-├── python/
-│   ├── pyspec/                # Strict Python DSL, 2-stage checker, Hypothesis PBT, verified transpiler & FFI builder
-│   ├── verleank/              # `verleank` CLI (`init`, `sync`, `pbt`, `prompt`, `ffi`, `audit`, `guide`)
-│   ├── benchmarks/            # Reference Python benchmark specs
-│   ├── scripts/               # `generate_specs.py`
-│   └── tests/                 # Checker, PBT, round-trip, differential, self-host, FFI & CLI suites
+├── pyproject.toml             # Unified root uv/ty/pytest config (`pyspec` + `verleank`)
+├── core/                      # === TRUSTED COMPUTING BASE (TCB) ===
+│   ├── lean/                  # Lean package `verleank` (TCB only; zero benchmarks)
+│   │   ├── SpecCore/          # Idiomatic Lean 4 spec library (Order, Bag, Frame, Aggregate, Search, Refine, PBT)
+│   │   ├── FFI/               # Verified binary `Codec.lean`, `Transpiler.lean`, 45-LOC `verleank_runtime.h`
+│   │   ├── TranspilerCore.lean  # Self-transpiled pure total PyIR -> LeanIR lowering pass
+│   │   ├── TranspilerProof.lean # Kernel-verified big-step semantic preservation proof
+│   │   └── Tests/CorePBT.lean   # Plausible PBT for SpecCore + TranspilerCore
+│   └── python/pyspec/         # Pure total immutable Python DSL, 2-stage checker, transpiler & FFI codegen
+├── cli/verleank/              # Project workflow CLI (`init`, `sync`, `pbt`, `prompt`, `ffi`, `audit`, `guide`)
+├── examples/                  # === EXAMPLE BENCHMARKS (outside TCB) ===
+│   ├── lean/                  # Lean package `verleank_examples` (`require verleank`)
+│   │   ├── Benchmarks/        # 6 verified benchmarks, `PyRoundtrip.lean` & `FFIExports.lean`
+│   │   ├── GeneratedSpecs/    # Auto-generated Lean specs for the 6 Python benchmarks
+│   │   └── Tests/BenchmarkPBT.lean
+│   └── python/benchmarks/     # 6 reference Python benchmark specs + `ffi_spec.py`
+├── tests/                     # Checker, PBT, round-trip, differential, self-host, FFI & CLI suites
 ├── docs/
-│   ├── spec_guide.md          # 1-page Spec Writing Guide
+│   ├── pyspec_subset.md       # Exact normative Python subset & 1-to-1 Lean 4 translation reference
+│   ├── spec_guide.md          # Practical Spec Writing Guide
 │   └── lean_style_guide.md    # Lean 4.36.0 performance & `vcgen` / `grind` style guide
 └── scripts/
-    └── verify_lean.sh         # SpecCore/PyCompat boundary check + lake build + lake check + lake test
+    ├── verify_lean.sh         # core/lean & examples/lean build, kernel check & Plausible PBT
+    └── generate_specs.py      # Regenerate `core/lean/{TranspilerCore,FFI/Transpiler}.lean` & `examples/lean/GeneratedSpecs/*.lean`
 ```
 
 Run the repository verification gates:
 
 ```bash
-# Lean boundary check, build, independent kernel replay & Plausible PBT
+# Lean boundary check, build, independent kernel replay & Plausible PBT (core + examples)
 ./scripts/verify_lean.sh
 
 # Strict static type check (`ty`, zero warnings allowed)
-uv run --project python ty check --project python --error-on-warning \
-  python/pyspec python/verleank python/scripts python/tests
+uv run ty check --error-on-warning core/python/pyspec cli/verleank scripts tests
 
 # Full Python, differential, transpiler, FFI & CLI test suites
-uv run --project python pytest -c python/pyproject.toml -v python/tests
+uv run pytest -v tests
 ```
 
 Further reading:
+- [Exact `pyspec` Python Subset Specification](docs/pyspec_subset.md)
 - [Spec Writing Guide](docs/spec_guide.md)
 - [Lean 4.36.0 Performance & Verification Style Guide](docs/lean_style_guide.md)
 - [Engineering & Verification Contract](AGENTS.md)

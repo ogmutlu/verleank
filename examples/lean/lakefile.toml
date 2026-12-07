@@ -1,0 +1,22 @@
+name = "verleank_examples"
+version = "0.1.0"
+defaultTargets = ["GeneratedSpecs", "Benchmarks"]
+testDriver = "benchmark_pbt"
+
+[[require]]
+name = "plausible"
+path = "../../core/lean/.lake/packages/plausible"
+
+[[require]]
+name = "verleank"
+path = "../../core/lean"
+
+[[lean_lib]]
+name = "GeneratedSpecs"
+
+[[lean_lib]]
+name = "Benchmarks"
+
+[[lean_exe]]
+name = "benchmark_pbt"
+root = "Tests.BenchmarkPBT"

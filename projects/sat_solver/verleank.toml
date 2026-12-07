@@ -1,0 +1,46 @@
+# verleank project manifest — updated by `verleank sync`
+[project]
+name = "sat_solver"
+origin = "python"
+idiomatic_spec = true
+transpiler = "native"
+has_types = true
+lean_pkg_name = "sat_solver"
+specs = ["valid_cnf", "eval_lit", "eval_clause", "eval_cnf", "valid_sat_result", "valid_dimacs", "decode_dimacs", "encode_sat_result", "decode_sat_result", "valid_dimacs_encoding", "valid_dimacs_result"]
+oracles = { brute_force_dimacs = "solve_dimacs", brute_force_sat = "solve_sat" }
+
+[[targets]]
+name = "solve_sat"
+body = "stub"
+contract = "prop"
+contract_reason = "`valid_sat_result` (which uses `forall` at spec/spec.py:128)"
+params = [["cnf", "CNF"]]
+ret_type = "SatResult"
+lean_params = [["cnf", "CNF"]]
+lean_ret_type = "SatResult"
+impl = "lean"
+lean_spec = false
+oracle = "brute_force_sat"
+pbt_relation = "contract_and_status"
+ffi = true
+has_pre = true
+pre_decidable = true
+has_post = true
+
+[[targets]]
+name = "solve_dimacs"
+body = "stub"
+contract = "prop"
+contract_reason = "`valid_dimacs_result` (which uses `valid_sat_result` (which uses `forall` at spec/spec.py:128))"
+params = [["num_vars", "int"], ["dimacs", "list[int]"]]
+ret_type = "list[int]"
+lean_params = [["num_vars", "Int"], ["dimacs", "Array (Int)"]]
+lean_ret_type = "Array (Int)"
+impl = "lean"
+lean_spec = false
+oracle = "brute_force_dimacs"
+pbt_relation = "contract_and_status"
+ffi = true
+has_pre = true
+pre_decidable = true
+has_post = true

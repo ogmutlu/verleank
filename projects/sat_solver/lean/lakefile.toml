@@ -1,0 +1,43 @@
+name = "sat_solver"
+version = "0.1.0"
+defaultTargets = ["SpecEquiv", "Proof"]
+testDriver = "pbt_tests"
+
+[[require]]
+name = "plausible"
+path = "../../../core/lean/.lake/packages/plausible"
+
+[[require]]
+name = "verleank"
+path = "../../../core/lean"
+
+[[lean_lib]]
+name = "GeneratedTypes"
+
+[[lean_lib]]
+name = "GeneratedSpec"
+
+[[lean_lib]]
+name = "Spec"
+
+[[lean_lib]]
+name = "SpecEquiv"
+
+[[lean_lib]]
+name = "Challenge"
+
+[[lean_lib]]
+name = "Impl"
+
+[[lean_lib]]
+name = "Proof"
+
+[[lean_lib]]
+name = "DomainPBT"
+
+[[lean_lib]]
+name = "FFIExports"
+
+[[lean_exe]]
+name = "pbt_tests"
+root = "PBT"

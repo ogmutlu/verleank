@@ -17,22 +17,20 @@ Read `PLAN.md`, `STATUS.md`, and `DECISIONS.md` before modifying any file. Every
   * `lean_verify` to audit each completed theorem's axioms and scan for source-level soundness escapes (`unsafe`, `@[implemented_by]`, `set_option debug.*`).
   * `lean_build` only when dependency modules change and need recompilation / LSP refresh.
   * `lean_run_code` for quick standalone smoke tests.
-* **Outer acceptance gate (before committing / handoff):** `./scripts/verify_lean.sh` (13-line executable script):
-  1. Static check verifying no file under `lean/SpecCore/` or `lean/SpecCore.lean` imports `PyCompat`.
-  2. `cd lean && lake build`
-  3. `cd lean && lake check` (uses `bwrap` `0.12.0` to independently export & replay default targets through Lean's kernel, rejecting any non-standard axioms)
-  4. `cd lean && lake test` (executes the `pbt_tests` `testDriver` running `Plausible` PBT checks)
-  * *Spec-vs-impl comparator (optional per-benchmark audit):* `cd lean && lake comparator --config=<file>` (available locally with `bwrap 0.12.0`)
+* **Outer acceptance gate (before committing / handoff):** `./scripts/verify_lean.sh`:
+  1. `core/lean`: `lake build`, `lake check` (`bwrap` `0.12.0` independent kernel replay covering `SpecCore`, `FFI.Codec`, `FFI.Transpiler`, `TranspilerCore`, and `TranspilerProof`, rejecting non-standard axioms), and `lake test` (`core_pbt`).
+  2. `examples/lean`: `lake build`, staged `bwrap` `lake check`, and `lake test` (`benchmark_pbt`).
+  * *Spec-vs-impl comparator (optional per-benchmark audit):* `cd core/lean && lake comparator --config=<file>` (available locally with `bwrap 0.12.0`)
 * **Python checks, PBT, round-trip & `verleank` CLI (`uv` + `ty`):**
-  * Package manager & env: `uv` (`python/pyproject.toml` + `python/uv.lock` -> `python/.venv`, Python 3.13+, `ty 1.1.0`, `hypothesis`, `pytest`; no `mypy`/`pyright`).
-  * Sync environment: `uv sync --project python`
-  * Static type check (`ty`, Stage 1 & repo-wide): `uv run --project python ty check --project python --error-on-warning python/pyspec python/verleank python/scripts python/tests`
-  * Unit, checker, PBT, round-trip, differential, FFI & CLI suite: `uv run --project python pytest -c python/pyproject.toml -v python/tests`
-  * Regenerate Lean specs from Python benchmarks & `transpiler_core.py`: `uv run --project python python python/scripts/generate_specs.py`
+  * Package manager & env: root `uv` (`pyproject.toml` + `uv.lock` -> `.venv`, Python 3.13+, `ty 1.1.0`, `hypothesis`, `pytest`; no `mypy`/`pyright`).
+  * Sync environment: `uv sync`
+  * Static type check (`ty`, Stage 1 & repo-wide): `uv run ty check --error-on-warning core/python/pyspec cli/verleank scripts tests`
+  * Unit, checker, PBT, round-trip, differential, FFI & CLI suite: `uv run pytest -v tests`
+  * Regenerate Lean specs & binary `FFI/Transpiler.lean` from `transpiler_core.py` & Python benchmarks: `uv run python scripts/generate_specs.py`
 
 ### Lean 4.36.0 Toolchain Notes
-* **Do not switch toolchains with `elan`.** Pin `lean/lean-toolchain` to `leanprover/lean4:v4.36.0` and use the system-installed Lean 4.36.0.
-* **`Plausible` dependency:** Pin `leanprover-community/plausible` in `lean/lakefile.toml` to a `v4.36.0`-compatible tag/revision and verify it builds in the initial smoke test. Keep `Plausible` properties to at most 4–5 top-level quantified variables (or bundle inputs into a `structure`/tuple) to avoid the Lean 4.36 LCNF specialization regression (#16723).
+* **Do not switch toolchains with `elan`.** Pin `core/lean/lean-toolchain` and `examples/lean/lean-toolchain` to `leanprover/lean4:v4.36.0` and use the system-installed Lean 4.36.0.
+* **`Plausible` dependency:** Pin `leanprover-community/plausible` in `core/lean/lakefile.toml` to a `v4.36.0`-compatible tag/revision and verify it builds in the initial smoke test. Keep `Plausible` properties to at most 4–5 top-level quantified variables (or bundle inputs into a `structure`/tuple) to avoid the Lean 4.36 LCNF specialization regression (#16723).
 * **`Decidable` instances:** `Decidable` is a `Bool`-backed structure in Lean 4.35+; write instances using `inferInstanceAs` or `decidable_of_iff` rather than assuming the legacy inductive definition.
 * **Experimental option stability:** Only enable `experimental.vcgen` / `experimental.intrinsic` where needed, and log any 4.36.0 syntax quirks in `DECISIONS.md`.
 
@@ -42,20 +40,21 @@ Never mark a task complete without running `lean_verify` on new theorems and obs
 
 ## 2. Hard Architecture & Module Boundary Rules
 
-1. **Strict `SpecCore` / `PyCompat` split:**
-   * `SpecCore` must be 100% idiomatic Lean 4 with **zero** Pythonisms (`PyError`, floored division helpers, negative-index quirks).
-   * `SpecCore` must **never** import `PyCompat`. Enforce this automatically in `scripts/verify_lean.sh`.
-   * Standalone Lean benchmarks must build and verify importing only `SpecCore`.
+1. **Pure Idiomatic Lean 4 Everywhere:**
+   * `SpecCore` and all generated/verified Lean specs must be 100% pure idiomatic Lean 4 using Lean stdlib (`Int.fdiv`, `Int.fmod`, `Array.extract`, `Option`) with no exception shims.
+   * Standalone Lean benchmarks must build and verify importing only `SpecCore` and Lean stdlib.
 2. **Keep `SpecCore` ultra-thin:**
    * Use native Lean 4.36 `do`-notation, `vcgen`, `requires`/`ensures`, `grind`, and `Plausible`.
    * Do **not** invent a custom imperative control-flow DSL or heap model inside Lean.
 3. **Read-only specification trust boundary:**
    * Separate every benchmark or synthesis task into dedicated `Spec.lean`, `Impl.lean`, and `Proof.lean` files.
    * During implementation, optimization, and proof work, treat `Spec.lean` as **strictly read-only**. Never weaken a precondition, postcondition, or reference spec to make a proof pass.
-4. **Python front-end discipline (Phase 2+):**
-   * Wrap Astral `ty` as Stage 1 (managed via `uv`); never fork a type checker.
-   * Keep Stage 2 (`checker.py`) small, conservative, and strict: ban `Any`, `cast`, `eval`/`exec`, mutable globals, `int`/`bool` conflation, and aliased mutable containers (`list`/`dict`).
-   * Python `//` and `%` must map to floored division (`Int.fdiv` / `Int.fmod`) via `PyCompat`, never truncating division.
+4. **Python front-end discipline (Pure Total Immutable `pyspec`, TCB in `core/`):**
+   * Keep the Trusted Computing Base strictly inside `core/` (`core/lean/` + `core/python/pyspec/`), separated from untrusted workflow utilities (`cli/verleank/`), example benchmarks (`examples/`), and tests (`tests/`).
+   * Wrap Astral `ty` as Stage 1 (managed via root `uv`); never fork a type checker.
+   * Keep Stage 2 (`core/python/pyspec/checker.py`) small, conservative, and strict matching `docs/pyspec_subset.md`: ban `Any`, `cast`, `eval`/`exec`, `dict`/`set`/`float`, mutable globals, `int`/`bool` conflation, all container mutation (`.append`/`.extend`/`xs[i] = v`/etc.), and all partial/throwing operations (`//`, `%`, `raise`, `try`/`except`, raw slicing, unguarded indexing).
+   * `@oracle(for_="...")` functions (and private `_`-prefixed helpers reachable solely from them) are strictly **Python-only** (exempt from Stage 2, never transpiled to Lean, and banned from being referenced by non-oracle code/contracts).
+   * Total floored division/modulo/indexing/slicing helpers (`safe_div`, `safe_mod`, `fdiv`, `fmod`, `get_opt`, `get_or`, `slice_list`) map 1-to-1 to pure Lean stdlib (`Int.fdiv`, `Int.fmod`, `xs[i.toNat]?`, `Array.extract`).
 
 ---
 
@@ -81,7 +80,7 @@ Never mark a task complete without running `lean_verify` on new theorems and obs
 ## 4. Multi-Agent Handoff Protocol
 
 * **Check state first:** Read `STATUS.md` and `DECISIONS.md` before writing code so you do not duplicate work or undo an intentional design choice.
-* **Log decisions:** Whenever you deviate from `PLAN.md`, work around a Lean 4.36.0 quirk, or change a `SpecCore` / `PyCompat` API, append a concise ADR to `DECISIONS.md` (Context, Decision, Consequence).
+* **Log decisions:** Whenever you deviate from `PLAN.md`, work around a Lean 4.36.0 quirk, or change a `SpecCore` API, append a concise ADR to `DECISIONS.md` (Context, Decision, Consequence).
 * **Atomic commits:** Commit logical milestones with clear messages (e.g., `feat(SpecCore): add Order predicates with Decidable and grind lemmas`). Leave zero untracked scratch files, debug `#eval` noise, or dead code.
 * **Before stopping:**
   1. Run `lean_verify` on every benchmark theorem and run `./scripts/verify_lean.sh` (and Python tests once Phase 2 exists) to confirm 100% pass.

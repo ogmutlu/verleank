@@ -1,0 +1,25 @@
+{
+  "challenge_module": "Challenge",
+  "solution_module": "Proof",
+  "theorem_names": [
+    "SpecEquiv.solve_sat_pre_equiv",
+    "SpecEquiv.solve_sat_post_equiv",
+    "SpecEquiv.solve_dimacs_pre_equiv",
+    "SpecEquiv.solve_dimacs_post_equiv",
+    "solve_sat_correct",
+    "solve_dimacs_correct"
+  ],
+  "definition_names": [
+    "Spec.solve_sat_pre",
+    "Spec.solve_sat_post",
+    "Spec.solve_dimacs_pre",
+    "Spec.solve_dimacs_post",
+    "Impl.solve_sat",
+    "Impl.solve_dimacs"
+  ],
+  "permitted_axioms": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ]
+}
