@@ -9,10 +9,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-OriginKind = Literal["python", "lean"]
+OriginKind = Literal["python", "lean", "rust"]
 BodyKind = Literal["stub", "executable"]
 ContractKind = Literal["bool", "prop", "none"]
-ImplSource = Literal["lean", "python"]
+ImplSource = Literal["lean", "python", "rust"]
+SpecSource = Literal["python", "lean", "rust"]
 PBTRelationKind = Literal["exact", "contract_and_status"]
 TranspilerMode = Literal["python", "native"]
 
@@ -86,6 +87,29 @@ class ProjectManifest:
     specs: list[str] = field(default_factory=list)
     oracles: dict[str, str] = field(default_factory=dict)  # oracle_fn -> target_name
     lean_pkg_name: str = ""
+    # Rust + Aeneas projects only (`[rust]` section; all defaulted for Python/Lean projects)
+    spec_source: SpecSource | None = None
+    rust_crate_name: str = ""
+    rust_namespace: str = ""
+    lock_impl: bool = False
+    aeneas_dir: str = ""
+
+    @property
+    def is_rust_project(self) -> bool:
+        """True when verified implementations are safe Rust translated by Charon + Aeneas."""
+        return self.origin == "rust"
+
+    @property
+    def effective_spec_source(self) -> SpecSource:
+        """Language the ground-truth spec is written in (defaults to the origin; Lean for Rust crates)."""
+        if self.spec_source is not None:
+            return self.spec_source
+        return "lean" if self.origin == "rust" else self.origin
+
+    @property
+    def needs_rust_impl(self) -> bool:
+        """True when at least one target is implemented in `rust/src/lib.rs`."""
+        return any(t.impl == "rust" for t in self.targets)
 
     @property
     def safe_pkg_name(self) -> str:
@@ -123,6 +147,10 @@ class ProjectManifest:
     @property
     def mode_summary(self) -> str:
         """Human-readable summary of spec composition across targets."""
+        if self.is_rust_project:
+            if self.effective_spec_source == "rust":
+                return "rust (rust spec, verify-existing)" if self.lock_impl else "rust (rust spec)"
+            return "rust (verify-existing)" if self.lock_impl else "rust (lean spec)"
         if not self.targets:
             return "empty"
         has_oracle = any(t.oracle is not None for t in self.targets)
@@ -159,6 +187,9 @@ class LockState:
     files: dict[str, str] = field(default_factory=dict)  # relpath -> sha256
     ffi_impl_sha256: str | None = None
     ffi_artifacts: dict[str, str] = field(default_factory=dict)  # relpath -> sha256
+    # Rust + Aeneas: Lean declaration name -> sha256 of the exact block Aeneas emitted for
+    # every item originating from locked `rust/src/types.rs` / `rust/src/spec.rs`.
+    rust_locked_decls: dict[str, str] = field(default_factory=dict)
 
     def to_json(self) -> str:
         payload: dict[str, Any] = {"files": dict(sorted(self.files.items()))}
@@ -166,6 +197,8 @@ class LockState:
             payload["ffi_impl_sha256"] = self.ffi_impl_sha256
         if self.ffi_artifacts:
             payload["ffi_artifacts"] = dict(sorted(self.ffi_artifacts.items()))
+        if self.rust_locked_decls:
+            payload["rust_locked_decls"] = dict(sorted(self.rust_locked_decls.items()))
         return json.dumps(payload, indent=2) + "\n"
 
     @classmethod
@@ -174,10 +207,12 @@ class LockState:
         files = {str(k): str(v) for k, v in data.get("files", {}).items()}
         ffi_hash = data.get("ffi_impl_sha256")
         ffi_arts = {str(k): str(v) for k, v in data.get("ffi_artifacts", {}).items()}
+        rust_decls = {str(k): str(v) for k, v in data.get("rust_locked_decls", {}).items()}
         return cls(
             files=files,
             ffi_impl_sha256=str(ffi_hash) if ffi_hash is not None else None,
             ffi_artifacts=ffi_arts,
+            rust_locked_decls=rust_decls,
         )
 
 
@@ -218,6 +253,19 @@ def dump_manifest(manifest: ProjectManifest) -> str:
         lines.append(f"oracles = {{ {oracle_pairs} }}")
     else:
         lines.append("oracles = {}")
+
+    if manifest.is_rust_project:
+        lines.extend(
+            [
+                "",
+                "[rust]",
+                f"spec_source = {_toml_str(manifest.effective_spec_source)}",
+                f"crate_name = {_toml_str(manifest.rust_crate_name)}",
+                f"namespace = {_toml_str(manifest.rust_namespace)}",
+                f"lock_impl = {_toml_bool(manifest.lock_impl)}",
+                f"aeneas_dir = {_toml_str(manifest.aeneas_dir)}",
+            ]
+        )
 
     for t in manifest.targets:
         lines.append("")
@@ -264,7 +312,14 @@ def load_manifest(project_dir: Path) -> ProjectManifest:
     raw = tomllib.loads(path.read_text(encoding="utf-8"))
     proj = raw.get("project", {})
     origin_raw = str(proj.get("origin", "python"))
-    origin: OriginKind = "lean" if origin_raw == "lean" else "python"
+    origin: OriginKind = (
+        "lean" if origin_raw == "lean" else ("rust" if origin_raw == "rust" else "python")
+    )
+    rust_raw = raw.get("rust", {})
+    rust_cfg: dict[str, Any] = rust_raw if isinstance(rust_raw, dict) else {}
+    spec_source: SpecSource | None = None
+    if origin == "rust":
+        spec_source = "rust" if str(rust_cfg.get("spec_source", "lean")) == "rust" else "lean"
     transpiler_raw = str(proj.get("transpiler", "python"))
     transpiler_mode: TranspilerMode = "native" if transpiler_raw == "native" else "python"
     idiomatic_default = origin == "python"
@@ -286,7 +341,9 @@ def load_manifest(project_dir: Path) -> ProjectManifest:
         params = [(str(p[0]), str(p[1])) for p in entry.get("params", [])]
         lean_params = [(str(p[0]), str(p[1])) for p in entry.get("lean_params", [])]
         impl_raw = str(entry.get("impl", "lean"))
-        impl: ImplSource = "python" if impl_raw == "python" else "lean"
+        impl: ImplSource = (
+            "python" if impl_raw == "python" else ("rust" if impl_raw == "rust" else "lean")
+        )
         oracle_val = entry.get("oracle")
         targets.append(
             TargetSpec(
@@ -319,6 +376,11 @@ def load_manifest(project_dir: Path) -> ProjectManifest:
         specs=[str(s) for s in proj.get("specs", [])],
         oracles=oracles,
         lean_pkg_name=str(proj.get("lean_pkg_name", "")),
+        spec_source=spec_source,
+        rust_crate_name=str(rust_cfg.get("crate_name", "")),
+        rust_namespace=str(rust_cfg.get("namespace", "")),
+        lock_impl=bool(rust_cfg.get("lock_impl", False)),
+        aeneas_dir=str(rust_cfg.get("aeneas_dir", "")),
     )
 
 
@@ -376,6 +438,24 @@ def verify_ffi_artifact_locks(project_dir: Path, locks: LockState) -> list[str]:
                 f"(expected {expected[:12]}..., got {actual[:12]}...)"
             )
     return errors
+
+
+def spec_fingerprint(project_dir: Path, locks: LockState) -> str:
+    """SHA-256 over the *current* contents of every locked file plus the locked Rust declarations.
+
+    `locks.json` lives in the project and is writable by the agent, so lock verification alone only
+    proves self-consistency. A human records this fingerprint once after reviewing the spec and
+    passes it to `verleank audit --expect-fingerprint`; swapping the spec (and re-locking) changes it.
+    """
+    h = hashlib.sha256()
+    h.update(b"verleank-spec-fingerprint-v1\0")
+    for rel in sorted(locks.files):
+        p = project_dir / rel
+        digest = sha256_file(p) if p.exists() else "missing"
+        h.update(f"file\0{rel}\0{digest}\0".encode())
+    for name, digest in sorted(locks.rust_locked_decls.items()):
+        h.update(f"rust\0{name}\0{digest}\0".encode())
+    return h.hexdigest()
 
 
 def verify_locks(project_dir: Path, locks: LockState) -> list[str]:

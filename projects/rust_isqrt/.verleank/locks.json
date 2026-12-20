@@ -1,0 +1,22 @@
+{
+  "files": {
+    "lean/Challenge.lean": "a7da493d4bd29a780ebccd12cc5779e328cd4535806a0700959df5db623d0438",
+    "lean/Spec.lean": "cc9797008e939d4ee41d41cfeba285549fd6ce00d18d3ff3ecd92453136dc333",
+    "lean/comparator.json": "5a7ee4303a51effc13c2a951cd23430ca7ba0fdd43f74e123aa544154f0f4083",
+    "rust/Cargo.toml": "8f1d476e551bf49a34029ee4add6028f3234ab78ee43b8c2282b11191c214d85",
+    "rust/src/types.rs": "3e5eaef8bc76a5b222b79c991c3724b5cc9999bdadd91d638a08ee1154dbece4"
+  },
+  "rust_locked_decls": {
+    "RustIsqrt.types.SqrtRem": "ab8a7fc24e22e16c3239f4b1e02255782a73401832db2664f5a2b04811b117ff",
+    "RustIsqrt.types.SqrtRem.Insts.CoreCloneClone": "799a9175737f350298c8af63a5ebc8c4d51d370979702ad52ea0ad3d8458ddc3",
+    "RustIsqrt.types.SqrtRem.Insts.CoreCloneClone.clone": "7d3c4257d7fe5a327fbec45b6a99599e7d56ac205bf962946adfcafd37f476cb",
+    "RustIsqrt.types.SqrtRem.Insts.CoreCmpEq": "aa709205aa1d2eed1a6eaa4c5cb5bbca110a56bdc24d4d0ca1c96f34f3430813",
+    "RustIsqrt.types.SqrtRem.Insts.CoreCmpEq.assert_fields_are_eq": "7b91e51d2889e45075a39c075c0bf6ff045a226dd7ed607f2d3fb0a4ef5b6b27",
+    "RustIsqrt.types.SqrtRem.Insts.CoreCmpPartialEqSqrtRem": "22994dcf1ef0e71477e798cb1113d622b5c049e26d7e8155b588cd7589f357c9",
+    "RustIsqrt.types.SqrtRem.Insts.CoreCmpPartialEqSqrtRem.eq": "3cb6ace4a7c3d05dcc18aaa35c47416574a0b7b0b61e986119a62a3b90e0b597",
+    "RustIsqrt.types.SqrtRem.Insts.CoreFmtDebug": "896b424f72f0f02b8ed68ceb92fff1ca789f8c47cb2eb885500083b79b04abf4",
+    "RustIsqrt.types.SqrtRem.Insts.CoreFmtDebug.fmt": "17d05c27f437bb7632274b93464cc87362464b85c24be435812eaf87bde03240",
+    "RustIsqrt.types.SqrtRem.Insts.CoreMarkerCopy": "573f3dc3d8e1eaa99fc7801a651dac56b02132441ddf7239e062fd4d5bf29f7e",
+    "RustIsqrt.types.SqrtRem.Insts.CoreMarkerStructuralPartialEq": "2ecf869d212d3e5659681eabd03ddafdf68fd1e62f46c523691fed304f1d3334"
+  }
+}

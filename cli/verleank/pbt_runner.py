@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from verleank.lean_sandbox import LeanRunner
 from verleank.manifest import load_manifest
 from verleank.scaffold import (
     AUTOGEN_LEAN_HEADER,
@@ -114,8 +116,13 @@ def run_python_pbt(
     )
 
 
-def run_lean_pbt(project_dir: Path, *, timeout_s: float = 240.0) -> PBTSuiteOutcome:
-    """Execute Lean 4 `Plausible` tests (`lake test`) in `<project>/lean`."""
+def run_lean_pbt(
+    project_dir: Path, *, timeout_s: float = 240.0, runner: LeanRunner | None = None
+) -> PBTSuiteOutcome:
+    """Execute Lean 4 `Plausible` tests (`lake test`) in `<project>/lean`.
+
+    `verleank audit` passes its sandboxed `runner`: `lake test` compiles and runs agent code.
+    """
     manifest = load_manifest(project_dir)
     lean_dir = project_dir / "lean"
 
@@ -144,22 +151,24 @@ def run_lean_pbt(project_dir: Path, *, timeout_s: float = 240.0) -> PBTSuiteOutc
         AUTOGEN_LEAN_HEADER,
     )
 
-    lake_bin = shutil.which("lake")
-    if lake_bin is None:
-        return PBTSuiteOutcome(
-            kind="lean",
-            passed=False,
-            summary="`lake` not found on PATH.",
+    if runner is not None:
+        proc = runner.run(["lake", "test"], cwd=lean_dir, timeout_s=timeout_s)
+    else:
+        lake_bin = shutil.which("lake")
+        if lake_bin is None:
+            return PBTSuiteOutcome(
+                kind="lean",
+                passed=False,
+                summary="`lake` not found on PATH.",
+            )
+        proc = subprocess.run(
+            [lake_bin, "test"],
+            cwd=lean_dir,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
         )
-
-    proc = subprocess.run(
-        [lake_bin, "test"],
-        cwd=lean_dir,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-    )
     out = (proc.stdout + "\n" + proc.stderr).strip()
     ok = proc.returncode == 0
     summary_line = next(
@@ -174,16 +183,86 @@ def run_lean_pbt(project_dir: Path, *, timeout_s: float = 240.0) -> PBTSuiteOutc
     )
 
 
+def rust_cargo_env() -> dict[str, str]:
+    """Environment for every cargo invocation on a verified crate: `unsafe` is a hard error."""
+    env = dict(os.environ)
+    flags = env.get("RUSTFLAGS", "").strip()
+    env["RUSTFLAGS"] = f"{flags} -F unsafe-code".strip()
+    return env
+
+
+def run_rust_pbt(project_dir: Path, *, timeout_s: float = 600.0) -> PBTSuiteOutcome:
+    """Run the dependency-free Rust property tests (`cargo test`) of a Rust + Aeneas project."""
+    # Lazy import: only Rust projects need the Rust policy scanner.
+    from verleank.scanner import validate_rust_crate_policy
+
+    rust_dir = project_dir / "rust"
+    cargo_bin = shutil.which("cargo")
+    if cargo_bin is None:
+        return PBTSuiteOutcome(kind="rust", passed=False, summary="`cargo` not found on PATH.")
+    if not (rust_dir / "Cargo.toml").exists():
+        return PBTSuiteOutcome(kind="rust", passed=False, summary=f"Missing {rust_dir / 'Cargo.toml'}.")
+    # Never let cargo execute a build script / proc-macro of an unvetted crate.
+    violations = [
+        v
+        for v in validate_rust_crate_policy(rust_dir, allow_todo=True)
+        if v.rule in ("build_script", "proc_macro", "cargo_config", "invalid_cargo_toml", "lib_path")
+    ]
+    if violations:
+        return PBTSuiteOutcome(
+            kind="rust",
+            passed=False,
+            summary="Rust crate violates the verleank build policy (refusing to run cargo).",
+            output="\n".join(f"{v.file}:{v.line} [{v.rule}] {v.snippet}" for v in violations),
+        )
+    proc = subprocess.run(
+        [cargo_bin, "test", "--manifest-path", str(rust_dir / "Cargo.toml")],
+        cwd=rust_dir,
+        env=rust_cargo_env(),
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    out = (proc.stdout + "\n" + proc.stderr).strip()
+    ok = proc.returncode == 0
+    results = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("test result:")]
+    n_passed = sum(int(m.group(1)) for ln in results if (m := re.search(r"(\d+) passed", ln)) is not None)
+    n_failed = sum(int(m.group(1)) for ln in results if (m := re.search(r"(\d+) failed", ln)) is not None)
+    if ok:
+        summary = f"cargo test: {n_passed} passed, {n_failed} failed"
+    else:
+        summary = (
+            f"cargo test: {n_passed} passed, {n_failed} failed"
+            if results
+            else "cargo test failed to build or run"
+        )
+    return PBTSuiteOutcome(kind="rust", passed=ok, summary=summary, output=out)
+
+
 def run_pbt(
     project_dir: Path,
     *,
     python: bool = False,
     lean: bool = False,
     ffi: bool = False,
+    rust: bool = False,
 ) -> PBTRunReport:
-    """Run requested PBT suites (defaults to Python+Lean for Python-origin, Lean-only for Lean)."""
+    """Run requested PBT suites (defaults: Python+Lean for Python-origin, Lean for Lean, cargo for Rust)."""
     proj_dir = project_dir.resolve()
     manifest = load_manifest(proj_dir)
+
+    if manifest.is_rust_project:
+        report = PBTRunReport()
+        skipped = "Rust + Aeneas project (properties run with `cargo test`)."
+        for flag, kind in ((python, "python"), (lean, "lean"), (ffi, "ffi")):
+            if flag:
+                report.outcomes.append(PBTSuiteOutcome(kind=kind, passed=True, skipped=True, summary=skipped))
+        if rust or not (python or lean or ffi):
+            report.outcomes.append(run_rust_pbt(proj_dir))
+        return report
+    if rust:
+        raise ValueError("`--rust` PBT only applies to Rust + Aeneas projects (`--from rust`).")
 
     if not python and not lean and not ffi:
         lean = True

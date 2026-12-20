@@ -1,0 +1,98 @@
+{
+ "version": "1.3.0",
+ "packagesDir": ".lake/packages",
+ "packages": [
+  {
+   "type": "path",
+   "scope": "",
+   "name": "aeneas",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "../../../../aeneas/backends/lean",
+   "configFile": "lakefile.lean"
+  },
+  {
+   "type": "path",
+   "scope": "",
+   "name": "mathlib",
+   "manifestFile": "lake-manifest.json",
+   "inherited": true,
+   "dir": "../../../../aeneas/backends/lean/.lake/packages/mathlib",
+   "configFile": "lakefile.lean"
+  },
+  {
+   "type": "path",
+   "scope": "leanprover-community",
+   "name": "plausible",
+   "manifestFile": "lake-manifest.json",
+   "inherited": true,
+   "dir": "../../../../aeneas/backends/lean/.lake/packages/plausible",
+   "configFile": "lakefile.toml"
+  },
+  {
+   "type": "path",
+   "scope": "leanprover-community",
+   "name": "LeanSearchClient",
+   "manifestFile": "lake-manifest.json",
+   "inherited": true,
+   "dir": "../../../../aeneas/backends/lean/.lake/packages/LeanSearchClient",
+   "configFile": "lakefile.toml"
+  },
+  {
+   "type": "path",
+   "scope": "leanprover-community",
+   "name": "importGraph",
+   "manifestFile": "lake-manifest.json",
+   "inherited": true,
+   "dir": "../../../../aeneas/backends/lean/.lake/packages/importGraph",
+   "configFile": "lakefile.toml"
+  },
+  {
+   "type": "path",
+   "scope": "leanprover-community",
+   "name": "proofwidgets",
+   "manifestFile": "lake-manifest.json",
+   "inherited": true,
+   "dir": "../../../../aeneas/backends/lean/.lake/packages/proofwidgets",
+   "configFile": "lakefile.lean"
+  },
+  {
+   "type": "path",
+   "scope": "leanprover-community",
+   "name": "aesop",
+   "manifestFile": "lake-manifest.json",
+   "inherited": true,
+   "dir": "../../../../aeneas/backends/lean/.lake/packages/aesop",
+   "configFile": "lakefile.toml"
+  },
+  {
+   "type": "path",
+   "scope": "leanprover-community",
+   "name": "Qq",
+   "manifestFile": "lake-manifest.json",
+   "inherited": true,
+   "dir": "../../../../aeneas/backends/lean/.lake/packages/Qq",
+   "configFile": "lakefile.toml"
+  },
+  {
+   "type": "path",
+   "scope": "leanprover-community",
+   "name": "batteries",
+   "manifestFile": "lake-manifest.json",
+   "inherited": true,
+   "dir": "../../../../aeneas/backends/lean/.lake/packages/batteries",
+   "configFile": "lakefile.toml"
+  },
+  {
+   "type": "path",
+   "scope": "leanprover",
+   "name": "Cli",
+   "manifestFile": "lake-manifest.json",
+   "inherited": true,
+   "dir": "../../../../aeneas/backends/lean/.lake/packages/Cli",
+   "configFile": "lakefile.toml"
+  }
+ ],
+ "name": "rust_isqrt",
+ "lakeDir": ".lake"
+}

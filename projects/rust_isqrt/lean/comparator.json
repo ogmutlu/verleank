@@ -1,0 +1,15 @@
+{
+  "challenge_module": "Challenge",
+  "solution_module": "Proof",
+  "theorem_names": [
+    "isqrt_correct",
+    "isqrt_in_place_correct",
+    "isqrt_rem_correct"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ]
+}

@@ -264,7 +264,96 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or deviat
   4. **Wire CLI ADT discovery & enable `solve_sat` ADT FFI:** Extract ADTs automatically from `spec/spec.py` (`lower_data_decls`) for Python-origin projects and from Lean's `Environment` (`_discover_lean_adts`) for Lean-origin projects in `cli/verleank/ffi_cmd.py`. Enable `@target` (`ffi=True`) on `solve_sat(CNF) -> SatResult` in `projects/sat_solver/spec/spec.py` alongside `solve_dimacs`.
 * **Consequence:** Every user project (Python-origin or Lean-origin) can now export functions over arbitrary frozen records, tagged sums, tuples, lists, options, and recursive ADTs with runtime-enforced decidable preconditions and kernel-verified `export_<fn>_sound` theorems; `FFI.Transpiler` has zero JSON and zero `Lean.Elab` dependencies, passes `lean_verify` (`trust: "standard"`, zero warnings) and `bwrap` `lake check` directly, and `verleank_runtime.h` is now the sole C FFI header in the entire repository.
 
+## ADR-030 — Optional Rust + Aeneas Frontend (`--from rust`): Two Modes, WP-Triple Obligations, Environment-Level Spec Closure
+
+* **Context:** `docs/rust_aeneas_plan.md` specified an optional frontend that verifies safe Rust through Charon + Aeneas with zero FFI and zero `core/` changes. Implementing it against the local toolchain (Aeneas `f23089f4`, Charon `0.1.336`, Lean `v4.36.0`) surfaced several points where the plan's sketch was either unnecessary, unprovable in practice, or unsound:
+  1. The plan's third mode (`--from lean --target rust`, Lean spec → Rust implementation) is the same workflow as `--from rust --spec lean`; the user confirmed it is not needed.
+  2. Aeneas's `Result` is an interaction tree (`ok` / `vis` / `div`), not a plain inductive, so the plan's equational theorem forms (`f x = .ok true`, `∃ r, f x = .ok r ∧ …`) fight Aeneas's own `step` automation, which works on total-correctness WP triples `f args ⦃ res => P res ⦄`.
+  3. SHA-256 file locks on `rust/src/spec.rs` do not pin the *meaning* of the specification: the agent-owned `lib.rs` can replace `pub mod spec;` with an inline `mod spec { … }`, shadow it through a macro, or have a locked contract call an agent-editable helper, all without touching a locked file.
+  4. Aeneas's `backends/lean` depends on Mathlib through git entries in `lake-manifest.json`; a project manifest that repeats them makes Lake clone/fetch (network, minutes) and, inside the `bwrap` comparator sandbox, fail.
+* **Decision:**
+  1. **Two modes only (Mode 3 dropped):** `verleank init --from rust` with `--spec lean` (default; user-owned locked `lean/Spec.lean` over `Aeneas.Std` types; `--lock-impl` additionally locks every file under `rust/src/` for verify-existing) or `--spec rust` (user-owned locked executable contracts in `rust/src/spec.rs`). There is no `--target` flag. `verleank ffi` rejects Rust projects.
+  2. **Module layout:** All Rust code lives in `cli/verleank/` (`aeneas.py` — toolchain resolution, Charon/Aeneas runner, translation/LLBC parsing, Lake config, staging; `rust_scaffold.py` — init/sync/translate; `rust_audit.py` — audit; Lean-`Environment` analysis appended to `analyze.py`; Rust rules appended to `scanner.py`), dispatched lazily from `scaffold.py`, `audit.py`, `pbt_runner.py`, `prompt_gen.py`, and `cli.py` on `manifest.is_rust_project`. `core/` is untouched and never imported by the Rust path.
+  3. **WP-triple obligations** (generated into locked `lean/Challenge.lean`):
+     - `--spec lean`: `theorem <t>_correct (args) [(h_pre : Spec.<t>_pre args)] : <Ns>.<t> args ⦃ res => Spec.<t>_post args res ⦄`
+     - `--spec rust` with `<t>_post`: `<Ns>.<t> args ⦃ res => <Ns>.spec.<t>_post args res ⦃ holds => holds = true ⦄ ⦄`
+     - `--spec rust` with only `<t>_spec`: `<Ns>.spec.<t>_spec args ⦃ expected => <Ns>.<t> args ⦃ res => res = expected ⦄ ⦄`
+     - precondition hypothesis (`--spec rust`): `(h_pre : <Ns>.spec.<t>_pre args = ok true)`
+     These are at least as strong as the plan's forms (termination + no panic + no overflow + postcondition) and require the executable contract itself to be total under the precondition. Signatures are read from Lean's elaborated `Environment` (an inspector script run with `lake env lean`), never parsed from Rust or Lean source text. Generic targets are rejected.
+  4. **Specification integrity beyond file hashes:**
+     - `rust_locked_decls` in `.verleank/locks.json` records the SHA-256 of the exact Lean text Aeneas emits for every declaration whose Rust source file is locked (`src/types.rs`, `src/spec.rs`); `translate` and `audit` require an identical snapshot, which defeats module/macro shadowing.
+     - A **locked-spec closure check** on the elaborated `Environment` requires every translated constant reachable from a locked declaration, from module `Spec`, or from a `Challenge` theorem statement to be owned by a locked Rust source (the only exception: a theorem naming its own target). Theorem-kind dependencies are ignored (proof irrelevance; Lean shares auxiliary `_proof_n` constants across definitions) and matchers are looked through. Skipped with `--lock-impl`, where all Rust sources are locked.
+     - **Safe-Rust policy** (`scanner.py`): comment/literal-aware ban on `unsafe`, `extern`, raw pointers, inline asm, linkage attributes, `#[path]`, `include!*`, `env!`, `transmute`, `cfg_attr`, `cfg!`, every `#[cfg]` except exactly `#[cfg(test)]`, plus `build.rs`, proc-macro crates, a relocated `[lib] path`, and `.cargo/config*` (crate and project root); `todo!()`/`unimplemented!()` are allowed at `sync` and rejected at `audit`. Every cargo invocation adds `RUSTFLAGS="-F unsafe-code"`, and a crate failing the policy is never handed to cargo or Charon.
+  5. **Zero-trust audit stage:** `verleank audit` re-runs Charon + Aeneas and requires byte-for-byte equality with `lean/<Ns>/` (no extra files), then builds `<Ns> [Spec] Challenge Proof` from scratch in a throwaway stage containing only the fresh translation, the locked files, and `Proof.lean` (which must therefore be a single self-contained file), and runs `#print axioms`, the closure check, and the `bwrap` `lake comparator` there. The stage hardlinks the prebuilt Aeneas + Mathlib packages (copying only mutable trace/config files) and is created under `<project>/.verleank/_bwrap_stage_verleank_*` when that shares a filesystem with the Aeneas checkout, otherwise under `<aeneas>/backends/lean/.lake/`; it is always removed.
+  6. **All-`path` Lake manifest:** `lean/lakefile.toml` requires `aeneas` by path and `lean/lake-manifest.json` lists Aeneas and its transitive packages as `path` entries into `<aeneas>/backends/lean/.lake/packages`, so Lake never touches git or the network. Both files are derived, untrusted, and regenerated by `sync` / `translate` / `audit` (relative paths when the Aeneas checkout is a sibling of the repository). The toolchain must be a built checkout whose `lean-toolchain` equals `core/lean/lean-toolchain`; resolution order is `--aeneas-dir` → `[rust].aeneas_dir` → `VERLEANK_AENEAS_DIR` / `AENEAS_HOME` → `aeneas` on `PATH` → sibling `../aeneas`.
+  7. **Dependency-free Rust PBT:** `rust/tests/common/mod.rs` (SplitMix64 `Rng` + `Arbitrary`), user/agent-owned `rust/tests/domain_pbt.rs`, and for `--spec rust` an autogenerated `rust/tests/spec_pbt.rs` whose parameter modes come from Charon's LLBC. `verleank pbt` runs `cargo test`; Lean `Plausible` / Hypothesis suites do not apply.
+  8. **Aeneas quirks at this revision:** `#setup_aeneas_simps` is deprecated and not emitted; a separately stated `<fn>_loop.body` lemma does not unify under `loop.spec_decr_nat`, so loop bodies are proved inline; `scalar_tac` treats products of variables as opaque. `--no-compile` has no effect on Rust `sync` (signatures come from Lean).
+* **Consequence:** Rust projects get the same zero-trust guarantees as Python/Lean-origin projects (locked statements, standard axioms only, sandboxed kernel replay) with Charon + Aeneas and the Aeneas Lean standard-library model reported explicitly as trusted translators in the TCB footprint. `--from python` / `--from lean` behaviour, manifests, and lock files are byte-for-byte unchanged (the `[rust]` manifest section and `rust_locked_decls` are only serialized for Rust projects). `rust/Cargo.lock` is not locked because the policy forbids build scripts/proc macros and Aeneas rejects unmodelled external crates. The showcase `projects/rust_isqrt` (loop, `&mut`, struct result) passes `verleank audit`.
+
 ---
+
+## ADR-031 — Soundness Audit of `pyspec` → Lean Lowering and the Lean → Python FFI
+
+* **Context:** An adversarial audit of `core/python/pyspec/` (checker, lowering, printer, FFI generator) and of `verleank audit` found programs that Stage 2 accepted but whose generated Lean meant something different from CPython, plus FFI gaps. Root causes:
+  1. **Name capture:** the printer emits bare names (`some`, `none`, `decide`, `id`, `true`, `min`, `toString`, helpers, `_<param>`, `_<v>_lo`/`_idx`/`_nat`, `__opt_<x>_<n>`, `<fn>_spec`, `res`), so user bindings, shadowed builtins, import aliases (`fmod as fdiv`) and forward references silently re-bound them; contract lambdas are bound positionally, so renamed or keyword-only lambda parameters captured the wrong variables.
+  2. **Unmodelled Python semantics:** `is` on non-`None` (identity), `~` on `bool` (bit-flip), `str(bool)` inside contracts, nested tuples (right-nested `×`), sum variants used as standalone types, non-default `@dataclass` keywords (`eq=False`), unguarded subscripts in contracts/`@spec` (`xs[-1]` wraps in Python, `xs[i]!` defaults in Lean), comprehension/match variables re-binding a guarded index.
+  3. **Stage 1 bypass:** `# type: ignore` comments and `ty` crashes (exit code 2) were not rejected.
+  4. **Implicit binders:** `@inductive` rules could refer to an undefined lowercase name and Lean auto-bound it.
+  5. **FFI:** `Option (Option T)` / `Option Unit` collapse to one Python `None`; two ADTs with a constructor of the same short name shadowed each other in the wrapper; list encoders accepted any iterable; the wrapper accepted dataclasses with the right class name but different fields; recursive decoders' fuel scaled with input size (C stack overflow on deep values); and `verleank audit` only hash-compared `dist/` against the agent-writable `locks.json`.
+* **Decision:**
+  1. Stage 2 (`checker.py`) enforces a name discipline: ASCII identifiers only; reserved pyspec, builtin and Lean-prelude names cannot be rebound anywhere; compiler-temporary name shapes are reserved; reserved names may only be imported from their defining module without aliasing; no forward references between top-level definitions; no unknown callees; locals cannot shadow module constants.
+  2. Contracts must be exactly `@requires(lambda <fn params>: …)` / `@ensures(lambda <fn params>, <result>: …)` with identical parameter names in order (only `label=` allowed as a keyword).
+  3. `is`/`is not` only against `None`; `~` only on `Prop`; `str()` in contracts only on `int`; contract and `@spec` subscripts follow the executable guard discipline (guards from `implies`, `and`, `or`, `range(len(xs))`, `len(ys) == e`); bounds are dropped when a comprehension, lambda or match pattern re-binds a guard variable.
+  4. Strict `@dataclass(frozen=True)` (one decorator, no bases or keywords, literal or `field(default_factory=list)` defaults); sum variants are not types; tuples whose last component is a tuple are rejected.
+  5. Suppression comments are banned outside `@oracle`; a `ty` crash fails closed.
+  6. Every generated Lean module starts with `set_option autoImplicit false`; `at`, `using`, `λ`, `Π`, `Σ` are added to the Lean keyword list.
+  7. FFI:
+     - nested `Option` and `Option Unit` are rejected at codegen time;
+     - Python class names must be unique across the ADT closure;
+     - list encoders require a `Sequence`;
+     - record and sum encoders check the exact dataclass field tuple;
+     - decoder fuel is capped at `FFI_MAX_ADT_DEPTH = 1000` nesting levels.
+  8. `verleank audit` re-derives `lean/FFIExports.lean`, the C shim, the Python wrapper and the `.so` from the audited sources and compares them byte for byte. For this, `link_extension_module` passes the shim and output paths relative to `cwd=out_dir`, so relinking is reproducible. The FFI binary PBT now also runs for Lean-origin projects.
+  9. `verleank audit` reports a **spec fingerprint**: a SHA-256 over the current contents of every locked file plus the locked Rust declarations. `--expect-fingerprint <sha256>` fails the audit on a mismatch. This is the human trust anchor that `locks.json` alone cannot provide.
+* **Consequence:**
+  - Specs that rebind reserved names, rename contract-lambda parameters, or rely on the rejected constructs must be rewritten; every bundled benchmark, `transpiler_core.py` and `projects/sat_solver` already comply. All confirmed repros are pinned in `tests/test_checker_soundness.py`.
+  - The regenerated `TranspilerCore.lean`, `GeneratedSpecs/*.lean` and `FFI/Transpiler.lean` carry the `autoImplicit` line and the depth cap.
+  - Known residual limits, none of which is a silent divergence:
+    - `while` loops are verified for partial correctness only. `repeatM` is a least fixpoint, so a terminating Python loop and the Lean loop provably agree; a non-terminating one has an unspecified Lean value about which only type-trivial facts are provable. Recursive functions, by contrast, must prove termination to compile.
+  - **`while` variant made optional (follow-up).** The proof model previously ran loops through `execMeasuredWhile`, which recursed on the variant and *left the loop* as soon as the measure failed to decrease. Python and the printed Lean keep looping, so with an unchecked bogus variant the model diverged from both. `PSWhile`/`LSWhile` now carry `variants : Array _` (empty when no `variant(...)` is written). The model is `execWhile`, defined with `Lean.Loop.forIn` (the combinator a printed `while ... do` elaborates to) and independent of the measure. `execWhile_unfold` proves the operational unfolding. The printer emits a plain `while cond do` when no variant is given; a given variant is still printed as a `decreasing` hint for `vcgen`.
+    - CPython's recursion and `int`→`str` digit limits raise on the Python side.
+    - FFI values nested deeper than 1000 levels are refused as a protocol error.
+    - Without a pinned fingerprint, the audit can only prove that the locks are consistent with themselves.
+
+## ADR-032 — Sandboxed Elaboration of Agent Lean Code in `verleank audit`
+
+* **Context:** Elaborating `Impl.lean` / `Proof.lean` / `SpecEquiv.lean` runs code the agent wrote (macros, `#eval`, initializers of imported modules), and `lake test` runs the compiled implementation. Only `lake comparator` was sandboxed. Every other audit step ran this code unsandboxed with the auditor's privileges:
+  - `lake build`;
+  - `#print axioms`;
+  - the build of the staged comparator workspace;
+  - `lake build Challenge Proof`;
+  - Plausible `lake test`;
+  - the FFI re-derivation build;
+  - the Rust project and stage builds.
+
+  The source-escape scanner is a text scan. Google's Anneal treats unsandboxed elaboration as tainting a result. Separately, the comparator staging copied every project file, so an agent-created `lakefile.lean` would have overridden the generated `lakefile.toml`.
+* **Decision:**
+  - `cli/verleank/lean_sandbox.py` runs `lake`/`lean` (the toolchain binaries directly, not the elan shim) under `bwrap` with this policy:
+    - `--unshare-all` (no network) and `--clearenv`;
+    - host filesystem read-only, `$HOME` and `/tmp` replaced by tmpfs;
+    - read-only re-binds of the toolchain, the workspace and its `path` dependencies;
+    - the only writable path is `<workspace>/.lake`, with `.lake/packages` re-mounted read-only.
+  - Two agent-free helper steps are allowed narrowly more:
+    - a missing `lake-manifest.json` is created by `lake env true` with a writable root, refused when a `lakefile.lean` exists;
+    - staged trusted packages are built (`lake build @pkg`) with writable packages before any agent module is built.
+  - Both audits add a `lean_sandbox` check and fail closed when `bwrap` cannot start a sandbox. `verleank audit --allow-unsandboxed` overrides this and reports `lean_sandbox` as skipped and `TAINTED`.
+  - Staging skips `lakefile.lean`.
+* **Consequence:**
+  - `verleank audit` now requires a working `bwrap` (already required by `lake comparator`).
+  - Outside the sandbox, agent code can no longer read credentials, use the network, see environment secrets, or modify locks, sources, `core/`, the Aeneas checkout or verleank itself.
+  - Remaining limits:
+    - Inside one workspace, agent code can still rewrite that workspace's own `.lake/build` outputs. A later step that trusts those outputs (`#print axioms`, which reads `Proof.olean`) relies on the comparator's independent kernel replay. Freezing trusted outputs (e.g. `Challenge.olean`) while agent modules build is a possible follow-up.
+    - Python Hypothesis PBT, which imports the compiled FFI `.so`, and Rust `cargo test` still run unsandboxed.
 
 <!-- Template for new entries:
 ## ADR-NNN: Short Title

@@ -1,6 +1,6 @@
 # STATUS.md — verleank Progress & Handoff State
 
-* **Active phase** Phases 1–4, Transpiler Slice 2, the native backend, and the CLI are complete. SAT Step 1 is ready to start.
+* **Active phase** Phases 1–4, Transpiler Slice 2, the native backend, the CLI, the optional Rust + Aeneas frontend (ADR-030), and the pyspec/FFI soundness audit (ADR-031) are complete. SAT Step 1 is ready to start.
 * **Pinned Toolchain:** `leanprover/lean4:v4.36.0` (commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Lake `5.0.0-src+611c117`)
 * **Pinned `Plausible`:** `leanprover-community/plausible` @ `v4.36.0` (`054b228ce0ac61d767c6e71ba73a24728f191b72`)
 * **Python Environment:** root `uv 0.12.21` (`pyproject.toml` + `uv.lock` -> `.venv`, Python 3.13.5, `ty 1.1.0`, `hypothesis 6.170.28`, `pytest 9.2.0`; no `mypy`/`pyright`)
@@ -196,7 +196,7 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 - `./scripts/verify_lean.sh` exited 0. Lake built 92 jobs, the independent kernel accepted the export with only `Classical.choice`, `propext`, and `Quot.sound`, and Plausible reported 37 passed and 0 failed.
 - `lean_verify` audited all seven new or edited 2B theorems with `trust: "standard"`, no nonstandard axioms, and no warnings.
 - The full offline `ty` check passed. The Python and agent suite reported 110 passed in 82.88s. CPython differential tests include decidable contract clauses, guarded ADT lookup, and five SAT oracle cases.
-- The verified subset requires a variant for `while` and rejects case guards, direct mutation of an iterated list, and executable calls to helpers inferred fallible by the checker.
+- The verified subset rejects case guards, direct mutation of an iterated list, and executable calls to helpers inferred fallible by the checker.
 
 ## Native transpiler backend
 
@@ -291,8 +291,62 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 - [x] Verified end-to-end scratch probes: `charon cargo --preset=aeneas` → `aeneas -backend lean -split-files -emit-json` → zero-network `packagesDir`/`lake-manifest.json` build (~21s) → `#print axioms` (`[propext, Classical.choice, Quot.sound]` on arithmetic, `&mut`, loops, slices) → `lake comparator` (~15s).
 - [x] Documented complete agent handoff plan in `docs/rust_aeneas_plan.md` (covering all 3 Rust+Aeneas modes inside `cli/verleank/` only, zero FFI, `core/` untouched, hardlink-staged `bwrap` `lake comparator`, and full anti-cheating verification plan).
 
+## Rust + Aeneas Frontend (ADR-030 — COMPLETE)
+
+- [x] **Two workflows, one pipeline (`verleank init --from rust`):** `--spec lean` (default; locked `lean/Spec.lean` over `Aeneas.Std` types; `--lock-impl` for verify-existing) and `--spec rust` (locked executable contracts in `rust/src/spec.rs`). Mode 3 of the plan (`--from lean --target rust`) was dropped at the user's request. `verleank ffi` rejects Rust projects; `--from python` / `--from lean` are unchanged.
+- [x] **Implementation (all inside `cli/verleank/`, `core/` untouched):** `aeneas.py` (toolchain resolution, Charon + Aeneas runner, `translation.json` / LLBC parsing, all-`path` Lake config, hardlink staging), `rust_scaffold.py` (`init` / `sync` / `translate`, Challenge + comparator + PBT scaffolds), `rust_audit.py` (zero-trust audit), Lean-`Environment` inspector + target analysis + locked-spec closure check in `analyze.py`, safe-Rust policy in `scanner.py`, dispatch in `scaffold.py` / `audit.py` / `pbt_runner.py` / `prompt_gen.py` / `ffi_cmd.py` / `cli.py` (new `translate` subcommand; `--spec`, `--lock-impl`, `--aeneas-dir`, `pbt --rust`).
+- [x] **Obligations are Aeneas total-correctness WP triples** (`<Ns>.<t> args ⦃ res => Spec.<t>_post args res ⦄`; nested triples for `--spec rust`), with signatures read from Lean's elaborated `Environment`.
+- [x] **Anti-cheat layers:** SHA-256 file locks; locked Lean declaration snapshots (`rust_locked_decls`) for everything generated from `types.rs` / `spec.rs`; `Environment`-level locked-spec closure check; safe-Rust policy + `-F unsafe-code`; byte-for-byte re-translation; from-scratch staged build + `#print axioms` + `bwrap` `lake comparator`; `cargo test` PBT.
+- [x] **Showcase `projects/rust_isqrt/`** (`isqrt` with a `while` loop, `isqrt_in_place(&mut u64)`, `isqrt_rem -> SqrtRem`): `verleank audit projects/rust_isqrt` PASS; `lean_verify` on `isqrt_correct`, `isqrt_in_place_correct`, `isqrt_rem_correct` → `[propext, Classical.choice, Quot.sound]`, no warnings.
+- [x] **Tests & docs:** `tests/test_rust_aeneas.py` (16 offline unit tests + 9 end-to-end tests covering both modes and tampering: edited translation, `unsafe` / `cfg` / `build.rs` / `.cargo/config`, weakened spec, `sorry` / `axiom`, leftover `todo!()`, inline `mod spec` shadowing, spec depending on agent code, `--lock-impl`), `docs/rust_aeneas_guide.md`, README §4, `AGENTS.md` §1, ADR-030.
+- **Known limitations:** verification targets must be monomorphic crate-root functions; `lean/Proof.lean` must be a single self-contained file; only what Aeneas models of `std` is usable (opaque templates are rejected); Charon + Aeneas and the Aeneas Lean standard-library model are trusted (reported in the TCB footprint); the Aeneas checkout must be built on the same pinned Lean toolchain.
+
 ---
+
+## pyspec / Lowering / FFI Soundness Audit (ADR-031 — COMPLETE)
+
+- [x] Adversarial audit of the Stage 2 checker, Python→Lean lowering and printer, and the Lean→Python FFI. Every confirmed divergence is now either rejected by Stage 2 (pinned in `tests/test_checker_soundness.py`) or fails closed in Lean (`set_option autoImplicit false` in every generated module).
+- [x] Checker rules added:
+  - name discipline: reserved, builtin and Lean-prelude names; temporary shapes; ASCII only; no import aliases of reserved names; no forward references; no unknown callees;
+  - strict contract-lambda binding;
+  - `is` only against `None`; `~` only on `Prop`; `str(int)` only in contracts;
+  - guarded contract and `@spec` subscripts;
+  - strict frozen dataclasses; no nested trailing tuples; sum variants are not types;
+  - suppression comments banned; a `ty` crash fails closed.
+- [x] FFI fixes:
+  - nested `Option` / `Option Unit` rejected;
+  - unique Python class names across the ADT closure;
+  - `Sequence`-only list encoders and exact dataclass field matching;
+  - decoder depth capped at 1000.
+- [x] `verleank audit`:
+  - re-derives `FFIExports.lean`, the shim, the wrapper and the `.so` byte for byte (`link_extension_module` is reproducible);
+  - runs FFI binary PBT for Lean-origin projects as well;
+  - reports a spec fingerprint, which can be pinned with `--expect-fingerprint`.
+- [x] Tamper test on `projects/sat_solver`: a wrapper edit plus a matching `locks.json` hash fails `ffi_binary_integrity`, and a wrong `--expect-fingerprint` fails `spec_fingerprint`.
+- [x] Regenerated `TranspilerCore.lean`, `FFI/Transpiler.lean`, `GeneratedSpecs/*.lean`; re-synced and re-built the FFI for `projects/sat_solver`.
+- Verification (2026-12-08):
+  - `./scripts/verify_lean.sh` exit 0 (core and examples kernel replay; `core_pbt` 20/20; `benchmark_pbt` 16/16).
+  - `lean_verify` on `TranspilerProof.transpile_func_preserves_semantics` and `TranspilerProof.lower_logic_decl_preserves_formulas` shows standard axioms only.
+  - `uv run verleank audit projects/sat_solver` PASS (fingerprint `fbca2e60…`).
+  - `uv run verleank audit projects/rust_isqrt` PASS (fingerprint `eee640c7…`).
+  - `ty` clean; `uv run pytest tests` 262 passed (full run 261 plus the re-run of the Rust E2E test after its check list was updated).
+- Known limits (not silent divergences):
+  - `while` loops are verified for partial correctness only (accepted design) and `variant(...)` is optional on them; recursive functions must prove termination to compile.
+  - CPython recursion and `int`→`str` digit limits raise on the Python side.
+  - Hardening ideas not done: `len(str)` lowering review, `Inhabited` for generated sums.
+
+## Sandboxed Audit Elaboration & Optional `while` Variant (ADR-031 follow-up, ADR-032 — COMPLETE)
+
+- [x] `while` loops: `variant(...)` is optional. `PSWhile`/`LSWhile` carry `variants`; the proof model `execWhile` is `Lean.Loop.forIn` (`execWhile_unfold` proves exact iteration). Plain `while cond do` is printed without a variant. `core_pbt` 21/21 includes the bogus-variant regression.
+- [x] `verleank audit` elaborates and runs agent Lean code only inside `bwrap` (`cli/verleank/lean_sandbox.py`, `lean_sandbox` check, `--allow-unsandboxed` → TAINTED). Staging ignores `lakefile.lean`. `tests/test_lean_sandbox.py` covers the policy and an escape attempt (home read, writes outside `.lake`, network, environment secrets).
+- Verification (2026-12-12):
+  - `./scripts/verify_lean.sh` exit 0 after the Lean changes.
+  - `lean_verify` on `execWhile_unfold`, `lower_stmt_preserves_semantics` and `transpile_func_preserves_semantics` shows standard axioms only.
+  - `uv run verleank audit` PASS for `projects/sat_solver` and `projects/rust_isqrt`, both sandboxed.
 
 ## Concrete Starting Task for Next Session
 
-Read `docs/rust_aeneas_plan.md` (and confirm the 4 design defaults in Section 3 with the user if needed), then implement the optional Rust + Aeneas frontend strictly inside `cli/verleank/`, `tests/test_rust_aeneas.py`, `docs/rust_aeneas_guide.md`, and `projects/rust_isqrt/`. Keep `core/` (`core/lean/` + `core/python/pyspec/`) 100% untouched.
+Nothing is committed yet: review the working tree, which holds the Rust frontend (ADR-030), the soundness audit (ADR-031) and the audit sandbox (ADR-032), and commit it in logical milestones. Then consider:
+1. Make `verleank sync` print the spec fingerprint, so users record it at spec-review time.
+2. Sandbox the remaining agent-code execution in the audit (Python Hypothesis PBT importing the FFI `.so`, Rust `cargo test`) and freeze trusted build outputs while agent modules build (ADR-032).
+3. Audit the remaining `ast_lower.py` paths flagged as hardening only: `len(str)`, string indexing, and `Inhabited` for sums.

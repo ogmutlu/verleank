@@ -2,6 +2,14 @@
 
 This document is the complete, self-contained design and implementation plan for adding an **optional Rust + Aeneas verification frontend** to `verleank`. It is ready for direct execution by the next agent session.
 
+> **Status: IMPLEMENTED (ADR-030).** This plan is kept as the historical design record. The user-facing documentation is [`docs/rust_aeneas_guide.md`](rust_aeneas_guide.md). Where the implementation differs from the text below, ADR-030 in [`DECISIONS.md`](../DECISIONS.md) is authoritative:
+>
+> - **Mode 3 (`--from lean --target rust`) was dropped** at the user's request; it duplicates `--from rust --spec lean`. There is no `--target` flag, and every "Mode 3" / `--target rust` passage below is obsolete.
+> - **Theorem statements are Aeneas WP triples** (`<Ns>.<t> args ⦃ res => … ⦄`), not `= .ok true` / `∃ r, … = .ok r` equations.
+> - **Lake reuse uses an all-`path` `lake-manifest.json`** (no `packagesDir` override, no git entries).
+> - **Code layout:** `cli/verleank/{aeneas,rust_scaffold,rust_audit}.py` plus Rust branches in `analyze.py`, `scanner.py`, `scaffold.py`, `audit.py`, `pbt_runner.py`, `prompt_gen.py`, `cli.py`.
+> - **Additional anti-cheat layers** beyond this plan: locked Lean declaration snapshots (`rust_locked_decls`) and an `Environment`-level locked-spec closure check.
+
 ---
 
 ## 1. Scope & Non-Negotiable Architecture Rules

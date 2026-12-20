@@ -28,7 +28,7 @@ import pytest
 
 from verleank.analyze import AnalysisError, analyze_lean_spec, analyze_python_spec
 from verleank.cli import main as cli_main
-from verleank.manifest import load_locks, load_manifest
+from verleank.manifest import LockState, load_locks, load_manifest, spec_fingerprint
 
 
 def test_cli_guide_and_python_mixed_spec_step0(
@@ -1314,3 +1314,19 @@ theorem eval_query_correct (q : Query) (_h_pre : Spec.eval_query_pre q) :
     assert by_name["spec_equiv_and_axioms"]["passed"] is True
     assert by_name["lake_comparator"]["passed"] is True
     assert by_name["ffi_binary_integrity"]["passed"] is True
+
+
+def test_spec_fingerprint_tracks_locked_contents_and_lock_set(tmp_path: Path) -> None:
+    """The fingerprint is the human trust anchor: it must change when a locked file or the lock set changes."""
+    (tmp_path / "spec.py").write_text("a\n", encoding="utf-8")
+    (tmp_path / "Spec.lean").write_text("b\n", encoding="utf-8")
+    locks = LockState(files={"spec.py": "x", "Spec.lean": "y"})
+    base = spec_fingerprint(tmp_path, locks)
+    assert base == spec_fingerprint(tmp_path, locks)
+    # Recorded lock hashes are irrelevant (agent-writable); only current contents count.
+    assert base == spec_fingerprint(tmp_path, LockState(files={"spec.py": "z", "Spec.lean": "w"}))
+    (tmp_path / "spec.py").write_text("a2\n", encoding="utf-8")
+    changed = spec_fingerprint(tmp_path, locks)
+    assert changed != base
+    assert spec_fingerprint(tmp_path, LockState(files={"Spec.lean": "y"})) != changed
+    assert spec_fingerprint(tmp_path, LockState(files=dict(locks.files), rust_locked_decls={"T": "h"})) != changed

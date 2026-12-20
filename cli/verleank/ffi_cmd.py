@@ -357,6 +357,50 @@ def _run_ffi_benchmarks(
     return results
 
 
+def project_ffi_module_spec(
+    proj_dir: Path, manifest: ProjectManifest, *, verified: bool
+) -> FFIModuleSpec:
+    """Deterministically derive the FFI module spec from `verleank.toml` + the project's Lean sources.
+
+    Shared by `verleank ffi` (build) and `verleank audit` (byte-for-byte re-derivation of `dist/`).
+    """
+    ffi_targets = [t for t in manifest.targets if t.ffi]
+    uses_lean_impl_ffi = any(t.impl == "lean" for t in ffi_targets)
+    uses_py_impl_ffi = any(t.impl == "python" for t in ffi_targets)
+    adts = _discover_project_adts(proj_dir, manifest, ffi_targets)
+    ffi_funcs = tuple(_target_to_ffi_func(t, manifest, adts, verified=verified) for t in ffi_targets)
+
+    lean_imports: list[str] = []
+
+    def _add_imp(mod: str) -> None:
+        if mod not in lean_imports:
+            lean_imports.append(mod)
+
+    if manifest.origin == "python" and manifest.has_types:
+        _add_imp("GeneratedTypes")
+    if uses_lean_impl_ffi:
+        _add_imp("Impl")
+    if uses_py_impl_ffi:
+        _add_imp("GeneratedSpec")
+    if manifest.origin == "lean" and adts:
+        _add_imp("Spec")
+    for fn in ffi_funcs:
+        for qual in (fn.pre_check_fn, fn.pre_assumption_fn, fn.sound_spec_fn, fn.sound_pre_bridge):
+            if qual and "." in qual:
+                _add_imp(qual.split(".", 1)[0])
+    if verified:
+        _add_imp("Proof")
+
+    mod_spec = FFIModuleSpec(
+        module_name=manifest.safe_pkg_name,
+        lean_module="FFIExports",
+        lean_imports=tuple(lean_imports),
+        funcs=ffi_funcs,
+        adts=adts,
+    )
+    return mod_spec
+
+
 def build_project_ffi(
     project_dir: Path,
     *,
@@ -368,6 +412,12 @@ def build_project_ffi(
     proj_dir = project_dir.resolve()
     manifest = load_manifest(proj_dir)
     lean_dir = proj_dir / "lean"
+
+    if manifest.is_rust_project:
+        raise FFIBuildError(
+            "`verleank ffi` does not apply to Rust + Aeneas projects: the verified artifact is the "
+            "safe Rust crate in `rust/` itself (consume it with cargo; no Lean FFI is generated)."
+        )
 
     ffi_targets = [t for t in manifest.targets if t.ffi]
     if not ffi_targets:
@@ -428,38 +478,8 @@ def build_project_ffi(
                 f"`lake build {' '.join(build_mods)}` failed before FFI export:\n{proc.stdout}\n{proc.stderr}"
             )
 
-    adts = _discover_project_adts(proj_dir, manifest, ffi_targets)
     verified = not allow_unverified
-    ffi_funcs = tuple(_target_to_ffi_func(t, manifest, adts, verified=verified) for t in ffi_targets)
-
-    lean_imports: list[str] = []
-
-    def _add_imp(mod: str) -> None:
-        if mod not in lean_imports:
-            lean_imports.append(mod)
-
-    if manifest.origin == "python" and manifest.has_types:
-        _add_imp("GeneratedTypes")
-    if uses_lean_impl_ffi:
-        _add_imp("Impl")
-    if uses_py_impl_ffi:
-        _add_imp("GeneratedSpec")
-    if manifest.origin == "lean" and adts:
-        _add_imp("Spec")
-    for fn in ffi_funcs:
-        for qual in (fn.pre_check_fn, fn.pre_assumption_fn, fn.sound_spec_fn, fn.sound_pre_bridge):
-            if qual and "." in qual:
-                _add_imp(qual.split(".", 1)[0])
-    if verified:
-        _add_imp("Proof")
-
-    mod_spec = FFIModuleSpec(
-        module_name=manifest.safe_pkg_name,
-        lean_module="FFIExports",
-        lean_imports=tuple(lean_imports),
-        funcs=ffi_funcs,
-        adts=adts,
-    )
+    mod_spec = project_ffi_module_spec(proj_dir, manifest, verified=verified)
 
     out_dir = proj_dir / "dist"
     built = build_shared_library(

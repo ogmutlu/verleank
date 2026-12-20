@@ -27,6 +27,11 @@ Read `PLAN.md`, `STATUS.md`, and `DECISIONS.md` before modifying any file. Every
   * Static type check (`ty`, Stage 1 & repo-wide): `uv run ty check --error-on-warning core/python/pyspec cli/verleank scripts tests`
   * Unit, checker, PBT, round-trip, differential, FFI & CLI suite: `uv run pytest -v tests`
   * Regenerate Lean specs & binary `FFI/Transpiler.lean` from `transpiler_core.py` & Python benchmarks: `uv run python scripts/generate_specs.py`
+* **Optional Rust + Aeneas frontend (`verleank init --from rust`; `cli/verleank/{aeneas,rust_scaffold,rust_audit}.py`, never `core/`):**
+  * Toolchain: a built Aeneas checkout on Lean `v4.36.0` (verified locally: sibling `../aeneas` @ `f23089f4`, Charon `0.1.336` at `<aeneas>/charon/bin/charon`), resolved via `--aeneas-dir` → `[rust].aeneas_dir` → `VERLEANK_AENEAS_DIR` / `AENEAS_HOME` → `aeneas` on `PATH` → sibling `../aeneas`. Never rebuild or modify the Aeneas checkout from `verleank`.
+  * Loop: `uv run verleank sync <dir>` → edit `rust/src/lib.rs` → `uv run verleank pbt <dir>` (`cargo test`, `-F unsafe-code`) → `uv run verleank translate <dir>` → prove `lean/Proof.lean` (`step*`, `scalar_tac`, `loop.spec_decr_nat`) → `uv run verleank audit <dir>`.
+  * `verleank audit` runs every step that elaborates or executes agent Lean code inside `bwrap` (`cli/verleank/lean_sandbox.py`); it refuses without a working `bwrap` unless `--allow-unsandboxed` (report marked TAINTED). Gate: `uv run pytest -v tests/test_lean_sandbox.py`.
+  * Gates: `uv run pytest -v tests/test_rust_aeneas.py` (offline unit tests always run; E2E tests skip without `cargo` + `lake` + `bwrap` + Aeneas) and `uv run verleank audit projects/rust_isqrt`.
 
 ### Lean 4.36.0 Toolchain Notes
 * **Do not switch toolchains with `elan`.** Pin `core/lean/lean-toolchain` and `examples/lean/lean-toolchain` to `leanprover/lean4:v4.36.0` and use the system-installed Lean 4.36.0.

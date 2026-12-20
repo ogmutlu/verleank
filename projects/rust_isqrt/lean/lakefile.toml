@@ -1,0 +1,20 @@
+name = "rust_isqrt"
+version = "0.1.0"
+defaultTargets = ["Proof"]
+
+[[require]]
+name = "aeneas"
+path = "../../../../aeneas/backends/lean"
+
+[[lean_lib]]
+name = "RustIsqrt"
+globs = ["RustIsqrt.+"]
+
+[[lean_lib]]
+name = "Spec"
+
+[[lean_lib]]
+name = "Challenge"
+
+[[lean_lib]]
+name = "Proof"

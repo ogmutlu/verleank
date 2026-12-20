@@ -24,6 +24,8 @@ Agent writes: Spec.lean (idiomatic), SpecEquiv.lean (↔), Impl.lean, Proof.lean
 Zero-trust gate: locks + re-transpile + escape scan + bwrap lake comparator + PBT + TCB report
 ```
 
+`verleank` can also verify **safe Rust** directly through Charon + Aeneas (`verleank init --from rust`): the Rust crate itself is the verified artifact, with no FFI and nothing from `core/` involved. See [§4](#4-rust--aeneas-workflow---from-rust) and the [Rust + Aeneas Guide](docs/rust_aeneas_guide.md).
+
 ---
 
 ## 1. Prerequisites & Setup
@@ -33,6 +35,7 @@ Required system tools:
 - **Bubblewrap (`bwrap`)** — used by Lean 4.36's `lake comparator` for sandboxed kernel replay.
 - **`uv`** — manages the Python 3.13+ environment (`ty`, `hypothesis`, `pytest`).
 - **C compiler (`cc`, `gcc`, or `clang`)** — required for `verleank ffi` and `--transpiler native`.
+- *(Optional, only for `--from rust`)* **`cargo`** and a built **[Aeneas](https://github.com/AeneasVerif/aeneas)** checkout (with its bundled Charon) pinned to Lean `v4.36.0` — see [docs/rust_aeneas_guide.md](docs/rust_aeneas_guide.md#1-prerequisites).
 
 Install the `verleank` CLI onto your `PATH` (editable, so repo edits take effect immediately) and build the Lean core & example libraries once:
 
@@ -192,11 +195,12 @@ verleank audit projects/tri_sum
 1. **SHA-256 locks** — `spec/spec.py`, `lean/GeneratedSpec.lean`, `lean/Challenge.lean`, and `lean/comparator.json` are untouched.
 2. **Deterministic re-transpilation** — re-running `pyspec.checker` + `py2lean` reproduces `lean/GeneratedSpec.lean` byte-for-byte.
 3. **Static source-escape scan** — rejects `sorry`, `admit`, custom `axiom`, `opaque`, `native_decide`, `unsafe`, `@[implemented_by]`, `@[extern]`, `@[csimp]`, `partial def`, `set_option debug.*`, `Lean.ofReduceBool`, and `Lean.trustCompiler`.
-4. **`lake build` + `#print axioms`** — confirms clean compilation and fast-fails on weakened `SpecEquiv` signatures or non-standard axioms.
+4. **Sandboxed `lake build` + `#print axioms`** — confirms clean compilation and fast-fails on weakened `SpecEquiv` signatures or non-standard axioms. Every step that elaborates or runs agent Lean code (builds, `#print axioms`, `lake test`) runs inside `bwrap`: no network, `$HOME` and `/tmp` hidden, empty environment, writes limited to the workspace's `.lake/` (dependency packages read-only). Without a working `bwrap` the audit refuses to run them; `--allow-unsandboxed` overrides this and marks the report `TAINTED`.
 5. **`bwrap`-sandboxed `lake comparator`** — independently replays `Challenge` vs. `Proof` through Lean's kernel inside Bubblewrap, verifying exact signatures and permitted axioms (`propext`, `Classical.choice`, `Quot.sound`) for `Spec.*`, `SpecEquiv.*_equiv`, `Impl.*`, and `*_correct` in a single pass.
 6. **PBT suites** — runs Lean `Plausible` and Python Hypothesis tests.
-7. **FFI binary integrity** (if `dist/` was built) — checks `.so` matches the audited `Impl.lean` hash, `ty check` passes on the wrapper, and binary PBT passes.
-8. **TCB Footprint Report** — prints the exact files, line counts, `SpecCore` predicates, and Lean axioms you actually trust.
+7. **FFI binary integrity** (if `dist/` was built) — re-derives `lean/FFIExports.lean`, the C shim, the Python wrapper and the `.so` (relinked from the freshly built Lean) and requires each to match the shipped artifact byte-for-byte; `ty check` passes on the wrapper, and binary PBT passes.
+8. **Spec fingerprint** — prints a SHA-256 over the current contents of every locked file. `.verleank/locks.json` lives in the project, so an agent could re-lock a changed spec; record the fingerprint once after reviewing the spec and pass it as `--expect-fingerprint <sha256>` to pin it.
+9. **TCB Footprint Report** — prints the exact files, line counts, `SpecCore` predicates, and Lean axioms you actually trust.
 
 ---
 
@@ -216,21 +220,55 @@ verleank audit projects/my_algo
 
 ---
 
-## 4. CLI Reference
+## 4. Rust + Aeneas Workflow (`--from rust`)
+
+Verify a safe Rust crate directly. [Charon](https://github.com/AeneasVerif/charon) + [Aeneas](https://github.com/AeneasVerif/aeneas) translate the crate into a pure Lean 4 model (`lean/<Crate>/{Types,Funs}.lean`); the proof is about that model, and the compiled artifact is the Rust crate itself — no FFI, no `SpecCore`, no `pyspec`.
+
+```bash
+# Lean specification (default): you write lean/Spec.lean over Aeneas machine types
+verleank init projects/my_crate --from rust
+# Rust specification: you write executable contracts in rust/src/spec.rs
+verleank init projects/my_crate --from rust --spec rust
+# Verify existing code: lock every file under rust/src/ and only write the proof
+verleank init projects/my_crate --from rust --lock-impl
+
+verleank sync projects/my_crate          # Charon + Aeneas, locked Challenge.lean, PBT scaffolds, prompt
+verleank prompt projects/my_crate --copy # agent writes rust/src/lib.rs + lean/Proof.lean
+verleank pbt projects/my_crate           # dependency-free `cargo test` property tests
+verleank translate projects/my_crate     # refresh the Lean model after every Rust edit
+verleank audit projects/my_crate
+```
+
+| | `--spec lean` (default) | `--spec rust` |
+|---|---|---|
+| You write (locked) | `lean/Spec.lean`: `def <t>_post (args) (res) : Prop`, optional `<t>_pre` | `rust/src/spec.rs`: `fn <t>_post(args, res: &R) -> bool`, `fn <t>_spec(args) -> R`, optional `<t>_pre` |
+| Obligation | `<Crate>.<t> args ⦃ res => Spec.<t>_post args res ⦄` | `<Crate>.<t> args ⦃ res => <Crate>.spec.<t>_post args res ⦃ holds => holds = true ⦄ ⦄` |
+| Shared types (locked) | `rust/src/types.rs` | `rust/src/types.rs` |
+
+`f args ⦃ res => P res ⦄` is Aeneas's total-correctness triple: the Rust function terminates without panicking or overflowing and its result satisfies `P`.
+
+`verleank audit` for Rust projects checks the SHA-256 locks, a **safe-Rust policy** (no `unsafe`, raw pointers, `extern`, `build.rs`, proc macros, `.cargo/config*`, or conditional compilation other than `#[cfg(test)]`; `cargo check` with `-F unsafe-code`), **byte-for-byte re-translation** of the crate (including locked snapshots of every Lean declaration generated from `types.rs` / `spec.rs`), the Lean source-escape scan, `#print axioms`, that the locked specification never depends on agent-editable Rust, the `bwrap`-sandboxed `lake comparator` in a workspace rebuilt from scratch, and `cargo test`. Charon + Aeneas are reported as trusted translators in the TCB footprint.
+
+The complete worked example is [`projects/rust_isqrt/`](projects/rust_isqrt); details, proof idioms, and limitations are in [docs/rust_aeneas_guide.md](docs/rust_aeneas_guide.md).
+
+---
+
+## 5. CLI Reference
 
 | Command | Description | Key Flags |
 |---|---|---|
-| `verleank init <dir>` | Create a new project workspace | `--from {python,lean}`, `--name NAME`, `--transpiler {python,native}`, `--direct`, `--force` |
-| `verleank sync [dir]` | Check spec, generate & lock Lean artifacts, scaffolds, and prompt | `--transpiler {python,native}`, `--no-compile`, `--no-stage1` |
-| `verleank pbt [dir]` | Run Hypothesis / Plausible / FFI PBT | `--python`, `--lean`, `--ffi` |
+| `verleank init <dir>` | Create a new project workspace | `--from {python,lean,rust}`, `--name NAME`, `--transpiler {python,native}`, `--direct`, `--force`; Rust only: `--spec {lean,rust}`, `--lock-impl`, `--aeneas-dir PATH` |
+| `verleank sync [dir]` | Check spec, generate & lock Lean artifacts, scaffolds, and prompt | `--transpiler {python,native}`, `--no-compile`, `--no-stage1`, `--aeneas-dir PATH` |
+| `verleank translate [dir]` | Rust projects: re-run Charon + Aeneas after a Rust edit and check the result against the locks | `--aeneas-dir PATH`, `--no-compile` |
+| `verleank pbt [dir]` | Run Hypothesis / Plausible / FFI PBT (Rust projects: `cargo test`) | `--python`, `--lean`, `--ffi`, `--rust` |
 | `verleank prompt [dir]` | Refresh and display/copy `prompts/agent_task.md` | `--print`, `--copy` |
-| `verleank ffi [dir]` | Compile verified Lean `Impl` to `.so` + typed Python wrapper | `--bench`, `--allow-unverified`, `--no-pbt` |
-| `verleank audit [dir]` | Run full zero-trust audit & TCB footprint report | `--json`, `--skip-pbt`, `--transpiler {python,native}`, `--no-stage1` |
+| `verleank ffi [dir]` | Compile verified Lean `Impl` to `.so` + typed Python wrapper (not applicable to Rust projects) | `--bench`, `--allow-unverified`, `--no-pbt` |
+| `verleank audit [dir]` | Run full zero-trust audit & TCB footprint report | `--json`, `--skip-pbt`, `--transpiler {python,native}`, `--no-stage1`, `--aeneas-dir PATH`, `--expect-fingerprint SHA256`, `--allow-unsandboxed` |
 | `verleank guide` | Print the Spec Writing Guide (`docs/spec_guide.md`) | — |
 
 ---
 
-## 5. Project Layout & Ownership
+## 6. Project Layout & Ownership
 
 ```text
 projects/<name>/
@@ -262,9 +300,11 @@ projects/<name>/
     └── Sandbox.lean           # Auto-generated Lean `#eval` playground importing verified `Impl`
 ```
 
+Rust + Aeneas projects (`--from rust`) use a different layout (`rust/` crate + `lean/<Crate>/` generated model + `lean/Proof.lean`); see [docs/rust_aeneas_guide.md](docs/rust_aeneas_guide.md#3-project-layout--ownership).
+
 ---
 
-## 6. Repository Structure & Developer Checks
+## 7. Repository Structure & Developer Checks
 
 The repository strictly separates the **Trusted Computing Base (`core/`)** from untrusted workflow utilities (`cli/`), example benchmarks (`examples/`), and test suites (`tests/`):
 
@@ -278,17 +318,20 @@ The repository strictly separates the **Trusted Computing Base (`core/`)** from 
 │   │   ├── TranspilerProof.lean # Kernel-verified big-step semantic preservation proof
 │   │   └── Tests/CorePBT.lean   # Plausible PBT for SpecCore + TranspilerCore
 │   └── python/pyspec/         # Pure total immutable Python DSL, 2-stage checker, transpiler & FFI codegen
-├── cli/verleank/              # Project workflow CLI (`init`, `sync`, `pbt`, `prompt`, `ffi`, `audit`, `guide`)
+├── cli/verleank/              # Project workflow CLI (`init`, `sync`, `translate`, `pbt`, `prompt`, `ffi`, `audit`, `guide`)
+│   └── aeneas.py, rust_scaffold.py, rust_audit.py   # Optional Rust + Aeneas frontend (never touches `core/`)
 ├── examples/                  # === EXAMPLE BENCHMARKS (outside TCB) ===
 │   ├── lean/                  # Lean package `verleank_examples` (`require verleank`)
 │   │   ├── Benchmarks/        # 6 verified benchmarks, `PyRoundtrip.lean` & `FFIExports.lean`
 │   │   ├── GeneratedSpecs/    # Auto-generated Lean specs for the 6 Python benchmarks
 │   │   └── Tests/BenchmarkPBT.lean
 │   └── python/benchmarks/     # 6 reference Python benchmark specs + `ffi_spec.py`
-├── tests/                     # Checker, PBT, round-trip, differential, self-host, FFI & CLI suites
+├── projects/                  # Showcase projects (`sat_solver`, `rust_isqrt`, ...)
+├── tests/                     # Checker, PBT, round-trip, differential, self-host, FFI, CLI & Rust + Aeneas suites
 ├── docs/
 │   ├── pyspec_subset.md       # Exact normative Python subset & 1-to-1 Lean 4 translation reference
 │   ├── spec_guide.md          # Practical Spec Writing Guide
+│   ├── rust_aeneas_guide.md   # Rust + Aeneas workflow, proof idioms & trust model
 │   └── lean_style_guide.md    # Lean 4.36.0 performance & `vcgen` / `grind` style guide
 └── scripts/
     ├── verify_lean.sh         # core/lean & examples/lean build, kernel check & Plausible PBT
@@ -311,6 +354,7 @@ uv run pytest -v tests
 Further reading:
 - [Exact `pyspec` Python Subset Specification](docs/pyspec_subset.md)
 - [Spec Writing Guide](docs/spec_guide.md)
+- [Rust + Aeneas Guide](docs/rust_aeneas_guide.md)
 - [Lean 4.36.0 Performance & Verification Style Guide](docs/lean_style_guide.md)
 - [Engineering & Verification Contract](AGENTS.md)
 - [Architecture Decision Log](DECISIONS.md)

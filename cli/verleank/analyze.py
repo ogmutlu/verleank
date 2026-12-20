@@ -14,6 +14,7 @@ import json
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -903,3 +904,461 @@ def analyze_lean_spec(
         lean_pkg_name=existing_manifest.lean_pkg_name if existing_manifest else "",
     )
     return AnalysisResult(manifest=manifest)
+
+
+# ---------------------------------------------------------------------------
+# Rust + Aeneas projects: exact signatures and dependency closures from Lean's `Environment`
+# ---------------------------------------------------------------------------
+
+_RUST_ENV_INSPECTOR_PREFIX = "VERLEANK_RUST_ENV_JSON:"
+_RUST_ENV_INSPECTOR_FILE = "_verleankInspectRust.lean"
+_RUST_ENV_INSPECTOR_TEMPLATE = """import Lean
+{imports}
+
+open Aeneas Aeneas.Std Result
+
+open Lean Meta in
+private def verleankPP (e : Expr) : MetaM String := do
+  let fmt ← withOptions (fun o => o.set `pp.unicode.fun true |>.set `pp.mvars false) do
+    ppExpr e
+  let parts := (fmt.pretty 100000).splitOn "\\n" |>.map (fun s => s.trimAscii.toString)
+  pure (" ".intercalate (parts.filter (fun s => !s.isEmpty)))
+
+open Lean Meta in
+#eval show MetaM Unit from do
+  let env ← getEnv
+  let nsMods : Array Name := #[{ns_modules}]
+  let scanMods : Array Name := nsMods ++ #[{extra_modules}]
+  let nsIdxs := nsMods.filterMap fun m => env.getModuleIdx? m
+  let inNs (c : Name) : Bool :=
+    match env.getModuleIdxFor? c with
+    | some idx => nsIdxs.contains idx
+    | none => false
+  let mut items : Array Json := #[]
+  for modName in scanMods do
+    let some modIdx := env.getModuleIdx? modName | continue
+    for n in env.header.moduleData[modIdx.toNat]!.constNames do
+      let some cinfo := env.find? n | continue
+      let isThm := cinfo matches .thmInfo _
+      let mut used := cinfo.type.getUsedConstants
+      if !isThm then
+        if let some v := cinfo.value? (allowOpaque := true) then
+          used := used ++ v.getUsedConstants
+      -- Dependencies on translated constants. Auxiliary proofs (`_proof_n`, irrelevant by proof
+      -- irrelevance) are dropped and match compilers (canonical for their signature, shared between
+      -- definitions by Lean's matcher cache) are looked through, so only semantic content remains.
+      let mut deps : Array String := #[]
+      let mut work : Array Name := used
+      let mut seen : NameSet := {}
+      let mut fuel : Nat := 200000
+      while fuel > 0 && !work.isEmpty do
+        fuel := fuel - 1
+        let c := work.back!
+        work := work.pop
+        if c == n || seen.contains c then continue
+        seen := seen.insert c
+        if !inNs c then continue
+        match env.find? c with
+        | none => continue
+        | some (.thmInfo _) => continue
+        | some ci =>
+          if isMatcherCore env c then
+            work := work ++ ci.type.getUsedConstants
+            if let some v := ci.value? (allowOpaque := true) then
+              work := work ++ v.getUsedConstants
+          else
+            deps := deps.push (privateToUserName c).toString
+      if fuel == 0 then
+        throwError "verleank: dependency traversal of {n} did not terminate"
+      let kind :=
+        match cinfo with
+        | .defnInfo _ => "def"
+        | .thmInfo _ => "theorem"
+        | .inductInfo _ => "inductive"
+        | .ctorInfo _ => "ctor"
+        | .axiomInfo _ => "axiom"
+        | .opaqueInfo _ => "opaque"
+        | _ => "other"
+      let mut fields : List (String × Json) := [
+        ("name", Json.str (privateToUserName n).toString),
+        ("module", Json.str modName.toString),
+        ("kind", Json.str kind),
+        ("deps", Json.arr (deps.map Json.str))]
+      if kind == "def" && !n.isInternalDetail then
+        let sig ← forallTelescope cinfo.type fun fvars retTy => do
+          let mut ps : Array Json := #[]
+          for fv in fvars do
+            let ldecl ← fv.fvarId!.getDecl
+            let tyStr ← verleankPP ldecl.type
+            ps := ps.push (Json.arr #[
+              Json.str ldecl.userName.toString,
+              Json.str tyStr,
+              Json.bool ldecl.binderInfo.isExplicit])
+          let retStr ← verleankPP retTy
+          let inner ←
+            if retTy.isAppOfArity ``Aeneas.Std.Result 1 then
+              pure (Json.str (← verleankPP retTy.appArg!))
+            else
+              pure Json.null
+          pure [("params", Json.arr ps), ("ret", Json.str retStr), ("result_inner", inner),
+                ("is_prop", Json.bool retTy.isProp)]
+        fields := fields ++ sig
+      items := items.push (Json.mkObj fields)
+  IO.println ("VERLEANK_RUST_ENV_JSON:" ++ (Json.arr items).compress)
+"""
+
+
+@dataclass(frozen=True)
+class RustEnvDecl:
+    """One constant of the translated crate / locked spec, as elaborated by Lean."""
+
+    name: str
+    module: str
+    kind: str
+    deps: tuple[str, ...] = ()
+    params: tuple[tuple[str, str, bool], ...] = ()  # (binder name, pretty type, is explicit)
+    ret: str = ""
+    result_inner: str | None = None  # `T` when the declaration returns `Result T`
+    is_prop: bool = False
+    has_signature: bool = False
+
+    @property
+    def explicit_param_types(self) -> list[str]:
+        return [ty for _, ty, explicit in self.params if explicit]
+
+    @property
+    def is_generic(self) -> bool:
+        return any(not explicit for _, _, explicit in self.params)
+
+
+def render_rust_env_inspector(namespace: str, *, with_spec: bool, with_challenge: bool) -> str:
+    """Render the Lean script that dumps signatures + dependency edges as one JSON line."""
+    imports = [f"import {namespace}.Types", f"import {namespace}.Funs"]
+    extra: list[str] = []
+    if with_spec:
+        imports.append("import Spec")
+        extra.append("`Spec")
+    if with_challenge:
+        imports.append("import Challenge")
+        extra.append("`Challenge")
+    return (
+        _RUST_ENV_INSPECTOR_TEMPLATE.replace("{imports}", "\n".join(imports))
+        .replace("{ns_modules}", f"`{namespace}.Types, `{namespace}.Funs")
+        .replace("{extra_modules}", ", ".join(extra))
+    )
+
+
+def parse_rust_env_payload(stdout: str) -> list[RustEnvDecl] | None:
+    """Parse the inspector's `VERLEANK_RUST_ENV_JSON:` line (None if absent)."""
+    payload = next(
+        (
+            ln[len(_RUST_ENV_INSPECTOR_PREFIX) :].strip()
+            for ln in stdout.splitlines()
+            if ln.startswith(_RUST_ENV_INSPECTOR_PREFIX)
+        ),
+        None,
+    )
+    if payload is None:
+        return None
+    decls: list[RustEnvDecl] = []
+    for item in json.loads(payload):
+        has_sig = "params" in item
+        inner = item.get("result_inner")
+        decls.append(
+            RustEnvDecl(
+                name=str(item["name"]),
+                module=str(item["module"]),
+                kind=str(item["kind"]),
+                deps=tuple(str(d) for d in item.get("deps", [])),
+                params=tuple(
+                    (str(p[0]), " ".join(str(p[1]).split()), bool(p[2])) for p in item.get("params", [])
+                ),
+                ret=" ".join(str(item.get("ret", "")).split()),
+                result_inner=" ".join(str(inner).split()) if isinstance(inner, str) else None,
+                is_prop=bool(item.get("is_prop", False)),
+                has_signature=has_sig,
+            )
+        )
+    return decls
+
+
+def inspect_rust_lean_env(
+    lean_dir: Path,
+    namespace: str,
+    *,
+    with_spec: bool,
+    with_challenge: bool = False,
+    timeout_s: float = 300.0,
+) -> list[RustEnvDecl]:
+    """Build the translated crate (+ `Spec` / `Challenge`) and dump its elaborated environment."""
+    lake_bin = shutil.which("lake")
+    if lake_bin is None:
+        raise AnalysisError("`lake` executable not found on PATH (required for Rust + Aeneas projects).")
+    build_targets = [namespace, *(["Spec"] if with_spec else []), *(["Challenge"] if with_challenge else [])]
+    build_proc = subprocess.run(
+        [lake_bin, "build", *build_targets],
+        cwd=lean_dir,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    if build_proc.returncode != 0:
+        details = (build_proc.stdout + "\n" + build_proc.stderr).strip()
+        raise AnalysisError(f"`lake build {' '.join(build_targets)}` failed in {lean_dir}:\n{details}")
+
+    inspector_path = lean_dir / _RUST_ENV_INSPECTOR_FILE
+    inspector_path.write_text(
+        render_rust_env_inspector(namespace, with_spec=with_spec, with_challenge=with_challenge),
+        encoding="utf-8",
+    )
+    try:
+        proc = subprocess.run(
+            [lake_bin, "env", "lean", str(inspector_path)],
+            cwd=lean_dir,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    finally:
+        inspector_path.unlink(missing_ok=True)
+    decls = parse_rust_env_payload(proc.stdout) if proc.returncode == 0 else None
+    if decls is None:
+        details = (proc.stdout + "\n" + proc.stderr).strip()
+        raise AnalysisError(f"Lean environment inspection failed in {lean_dir}:\n{details}")
+    return decls
+
+
+_RUST_BINDER_RESERVED: frozenset[str] = frozenset({"res", "expected", "holds", "h_pre"})
+
+
+def _rust_binder_names(params: tuple[tuple[str, str, bool], ...]) -> list[tuple[str, str]]:
+    """Sanitized, pairwise-distinct `(binder, type)` pairs for the Challenge theorem."""
+    out: list[tuple[str, str]] = []
+    used: set[str] = set(_RUST_BINDER_RESERVED)
+    for idx, (raw, ty, _explicit) in enumerate(params):
+        name = _sanitize_lean_param_name(raw, idx)
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*", name) or name == "_":
+            name = f"arg{idx}"
+        base = name
+        suffix = 1
+        while name in used:
+            name = f"{base}_{suffix}"
+            suffix += 1
+        used.add(name)
+        out.append((name, ty))
+    return out
+
+
+def _sig_text(decl: RustEnvDecl) -> str:
+    binders = " ".join(f"({n} : {t})" for n, t, explicit in decl.params if explicit)
+    return f"{decl.name} {binders} : {decl.ret}".replace("  ", " ")
+
+
+def analyze_rust_project(
+    env_decls: list[RustEnvDecl],
+    existing_manifest: ProjectManifest,
+    *,
+    namespace: str,
+    crate_name: str,
+    root_functions: list[str],
+    rust_type_of: Callable[[str], str | None],
+) -> AnalysisResult:
+    """Match locked contracts with translated Rust functions and classify every target.
+
+    `--spec lean` : `Spec.<t>_post` (+ optional `Spec.<t>_pre`) in `lean/Spec.lean`.
+    `--spec rust` : `spec::<t>_post` / `spec::<t>_spec` (+ optional `spec::<t>_pre`) in
+                    `rust/src/spec.rs`, translated to `<Namespace>.spec.<t>_*`.
+    The verified implementation is always the crate-root function `<Namespace>.<t>`.
+    """
+    spec_source = existing_manifest.effective_spec_source
+    by_name = {d.name: d for d in env_decls if d.has_signature}
+    spec_prefix = f"{namespace}.spec." if spec_source == "rust" else "Spec."
+    spec_file = "rust/src/spec.rs" if spec_source == "rust" else "lean/Spec.lean"
+    contract_names = [d.name[len(spec_prefix) :] for d in env_decls if d.has_signature and d.name.startswith(spec_prefix)]
+    contract_set = set(contract_names)
+
+    target_names: list[str] = []
+    for short in contract_names:
+        for suffix in ("_post", "_spec") if spec_source == "rust" else ("_post",):
+            if short.endswith(suffix) and "." not in short:
+                tname = short[: -len(suffix)]
+                if tname and tname not in target_names:
+                    target_names.append(tname)
+    for short in contract_names:
+        if short.endswith("_pre") and "." not in short and short[: -len("_pre")] not in target_names:
+            expected = "`_post`" if spec_source == "lean" else "`_post` or `_spec`"
+            raise AnalysisError(
+                f"`{spec_prefix}{short}` in `{spec_file}` has no matching {expected} contract "
+                f"for target `{short[: -len('_pre')]}`."
+            )
+    if not target_names:
+        hint = (
+            "`def <target>_post (args...) (res : T) : Prop` inside `namespace Spec`"
+            if spec_source == "lean"
+            else "`pub fn <target>_post(args..., res: &T) -> bool` or `pub fn <target>_spec(args...) -> T`"
+        )
+        raise AnalysisError(f"No verification targets found in `{spec_file}`: declare {hint}.")
+
+    target_names.sort()  # stable, toolchain-independent order for `Challenge.lean`
+    root_set = set(root_functions)
+    targets: list[TargetSpec] = []
+    for tname in target_names:
+        fn = by_name.get(f"{namespace}.{tname}")
+        if fn is None or tname not in root_set:
+            raise AnalysisError(
+                f"Contract for `{tname}` in `{spec_file}` has no matching crate-root function "
+                f"`pub fn {tname}(...)` in `rust/src/lib.rs` (translated name `{namespace}.{tname}`)."
+            )
+        if fn.is_generic:
+            raise AnalysisError(
+                f"Target `{tname}` is generic; verification targets must be monomorphic "
+                "(wrap the generic function in a concrete entry point)."
+            )
+        if fn.result_inner is None:
+            raise AnalysisError(
+                f"`{namespace}.{tname}` does not return `Result _` (unexpected Aeneas translation: `{_sig_text(fn)}`)."
+            )
+        fn_types = fn.explicit_param_types
+        ret_inner = fn.result_inner
+
+        pre = by_name.get(f"{spec_prefix}{tname}_pre") if f"{tname}_pre" in contract_set else None
+        post = by_name.get(f"{spec_prefix}{tname}_post") if f"{tname}_post" in contract_set else None
+        ref = (
+            by_name.get(f"{spec_prefix}{tname}_spec")
+            if spec_source == "rust" and f"{tname}_spec" in contract_set
+            else None
+        )
+
+        def _mismatch(decl: RustEnvDecl, expected: str) -> AnalysisError:
+            return AnalysisError(
+                f"Signature mismatch for target `{tname}`:\n"
+                f"  implementation: {_sig_text(fn)}\n"
+                f"  contract:       {_sig_text(decl)}\n"
+                f"  expected `{decl.name}` to have shape {expected}."
+            )
+
+        fn_shape = " ".join(f"({t})" for t in fn_types)
+        if spec_source == "lean":
+            if pre is not None and (pre.is_generic or pre.explicit_param_types != fn_types or not pre.is_prop):
+                raise _mismatch(pre, f"`{fn_shape} : Prop`")
+            if post is not None and (
+                post.is_generic or post.explicit_param_types != [*fn_types, ret_inner] or not post.is_prop
+            ):
+                raise _mismatch(post, f"`{fn_shape} (res : {ret_inner}) : Prop`")
+        else:
+            if pre is not None and (
+                pre.is_generic or pre.explicit_param_types != fn_types or pre.result_inner != "Bool"
+            ):
+                raise _mismatch(pre, f"`{fn_shape} : Result Bool`")
+            if post is not None and (
+                post.is_generic
+                or post.explicit_param_types != [*fn_types, ret_inner]
+                or post.result_inner != "Bool"
+            ):
+                raise _mismatch(post, f"`{fn_shape} (res : {ret_inner}) : Result Bool`")
+            if ref is not None and (
+                ref.is_generic or ref.explicit_param_types != fn_types or ref.result_inner != ret_inner
+            ):
+                raise _mismatch(ref, f"`{fn_shape} : Result ({ret_inner})`")
+
+        lean_params = _rust_binder_names(tuple(p for p in fn.params if p[2]))
+        contract: ContractKind = (
+            "prop" if spec_source == "lean" else ("bool" if post is not None else "none")
+        )
+        targets.append(
+            TargetSpec(
+                name=tname,
+                body="executable" if ref is not None else "stub",
+                contract=contract,
+                params=[(n, rust_type_of(ty) or ty) for n, ty in lean_params],
+                ret_type=rust_type_of(ret_inner) or ret_inner,
+                lean_params=lean_params,
+                lean_ret_type=ret_inner,
+                impl="rust",
+                ffi=False,
+                has_pre=pre is not None,
+                pre_decidable=spec_source == "rust",
+                has_post=post is not None,
+            )
+        )
+
+    reserved = {f"{t}{s}" for t in target_names for s in ("_pre", "_post", "_spec")}
+    specs = [short for short in contract_names if short not in reserved and "." not in short]
+    manifest = ProjectManifest(
+        name=existing_manifest.name,
+        origin="rust",
+        idiomatic_spec=False,
+        targets=targets,
+        specs=specs,
+        lean_pkg_name=existing_manifest.lean_pkg_name,
+        spec_source=spec_source,
+        rust_crate_name=crate_name,
+        rust_namespace=namespace,
+        lock_impl=existing_manifest.lock_impl,
+        aeneas_dir=existing_manifest.aeneas_dir,
+    )
+    return AnalysisResult(manifest=manifest)
+
+
+def check_locked_spec_closure(
+    env_decls: list[RustEnvDecl],
+    *,
+    namespace: str,
+    decl_sources: dict[str, tuple[str, str]],
+    locked_sources: tuple[str, ...],
+    target_names: list[str],
+    with_challenge: bool,
+) -> list[str]:
+    """Ensure nothing the locked spec means depends on agent-editable Rust code.
+
+    Every constant that belongs to the locked spec — declarations translated from locked Rust
+    sources, everything in `lean/Spec.lean`, and (when requested) the statement of each locked
+    `Challenge` theorem — may reference translated constants only if they are themselves owned by
+    a locked Rust source. The sole exception is a Challenge theorem naming its target function.
+    Ownership is decided on Lean's elaborated `Environment`, so name shadowing cannot fool it.
+    """
+    # Local import: `verleank.aeneas` is only needed for Rust projects.
+    from verleank.aeneas import owning_declaration
+
+    ns_modules = {f"{namespace}.Types", f"{namespace}.Funs"}
+
+    def owner_source(const: str) -> str | None:
+        owner = owning_declaration(const, decl_sources)
+        return decl_sources[owner][0] if owner is not None else None
+
+    target_consts = {f"{namespace}.{t}" for t in target_names}
+    errors: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for decl in env_decls:
+        allowed_extra: set[str] = set()
+        if decl.module in ns_modules:
+            if owner_source(decl.name) not in locked_sources:
+                continue
+            origin = f"locked `rust/{owner_source(decl.name)}`"
+        elif decl.module == "Spec":
+            origin = "locked `lean/Spec.lean`"
+        elif decl.module == "Challenge" and with_challenge:
+            if decl.kind != "theorem":
+                continue
+            origin = "locked `lean/Challenge.lean`"
+            allowed_extra = target_consts
+        else:
+            continue
+        for dep in decl.deps:
+            if dep in allowed_extra:
+                continue
+            src = owner_source(dep)
+            if src in locked_sources:
+                continue
+            key = (decl.name, dep)
+            if key in seen:
+                continue
+            seen.add(key)
+            where = f"`rust/{src}`" if src is not None and src != "" else "an unlocked translated declaration"
+            errors.append(
+                f"`{decl.name}` ({origin}) depends on `{dep}` from {where}, which is not locked. "
+                "Move everything a specification relies on into `rust/src/types.rs` / `rust/src/spec.rs`."
+            )
+    return errors

@@ -18,6 +18,7 @@ from verleank.manifest import (
     LockState,
     OriginKind,
     ProjectManifest,
+    SpecSource,
     TargetSpec,
     TranspilerMode,
     load_manifest,
@@ -1181,8 +1182,25 @@ def init_project(
     transpiler: TranspilerMode = "python",
     force: bool = False,
     repo_lean_dir: Path = REPO_LEAN_DIR,
+    spec_source: SpecSource | None = None,
+    lock_impl: bool = False,
+    aeneas_dir: str | None = None,
 ) -> ProjectManifest:
     """Create a fresh verleank project workspace with clean ownership layout."""
+    if origin == "rust":
+        # Optional Rust + Aeneas frontend (lazy import keeps Python/Lean workflows independent).
+        from verleank.rust_scaffold import init_rust_project
+
+        return init_rust_project(
+            project_dir,
+            name=name,
+            spec_source=spec_source if spec_source is not None else "lean",
+            lock_impl=lock_impl,
+            aeneas_dir=aeneas_dir,
+            force=force,
+        )
+    if spec_source is not None or lock_impl or aeneas_dir is not None:
+        raise ValueError("`--spec`, `--lock-impl`, and `--aeneas-dir` require `--from rust`.")
     proj_dir = project_dir.resolve()
     if manifest_path(proj_dir).exists() and not force:
         raise FileExistsError(
@@ -1233,10 +1251,17 @@ def sync_project(
     compile_lean: bool = True,
     transpiler: TranspilerMode | None = None,
     repo_lean_dir: Path = REPO_LEAN_DIR,
+    aeneas_dir: str | None = None,
 ) -> SyncReport:
     """Analyze user spec, generate locked Lean spec/challenge, PBT scaffolds, locks & prompt."""
     proj_dir = project_dir.resolve()
     existing = load_manifest(proj_dir)
+    if existing.is_rust_project:
+        from verleank.rust_scaffold import sync_rust_project
+
+        return sync_rust_project(proj_dir, aeneas_dir=aeneas_dir)
+    if aeneas_dir is not None:
+        raise ValueError("`--aeneas-dir` only applies to Rust + Aeneas projects (`--from rust`).")
     lean_dir = proj_dir / "lean"
     transpiler_mode: TranspilerMode = transpiler if transpiler is not None else existing.transpiler
 

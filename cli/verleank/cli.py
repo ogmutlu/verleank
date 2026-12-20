@@ -1,12 +1,14 @@
-"""Command-line interface for `verleank` verified Python/Lean projects.
+"""Command-line interface for `verleank` verified Python/Lean/Rust projects.
 
 Commands:
-  verleank init <dir> [--from python|lean] [--name NAME] [--direct] [--force]
+  verleank init <dir> [--from python|lean|rust] [--name NAME] [--direct] [--force]
+                      [--spec lean|rust] [--lock-impl] [--aeneas-dir PATH]   (Rust + Aeneas only)
   verleank sync [dir] [--no-compile]
-  verleank pbt [dir] [--python] [--lean] [--ffi]
+  verleank translate [dir]                                                  (Rust + Aeneas only)
+  verleank pbt [dir] [--python] [--lean] [--ffi] [--rust]
   verleank prompt [dir] [--print | --copy]
   verleank ffi [dir] [--bench] [--allow-unverified] [--no-pbt]
-  verleank audit [dir] [--json] [--skip-pbt]
+  verleank audit [dir] [--json] [--skip-pbt] [--expect-fingerprint SHA256] [--allow-unsandboxed]
   verleank guide
 """
 
@@ -19,9 +21,9 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from verleank.audit import audit_project, format_audit_json
+from verleank.audit import audit_project, check_spec_fingerprint, format_audit_json
 from verleank.ffi_cmd import build_project_ffi
-from verleank.manifest import OriginKind, TargetSpec, TranspilerMode, load_manifest
+from verleank.manifest import OriginKind, SpecSource, TargetSpec, TranspilerMode, load_manifest
 from verleank.pbt_runner import run_pbt
 from verleank.prompt_gen import write_agent_prompt
 from verleank.scaffold import REPO_ROOT, init_project, sync_project
@@ -31,6 +33,12 @@ SPEC_GUIDE_PATH = REPO_ROOT / "docs" / "spec_guide.md"
 
 def _pbt_plan_line(t: TargetSpec, origin: OriginKind) -> str:
     ora = t.effective_oracle
+    if origin == "rust":
+        if t.contract == "bool":
+            return f"`cargo test` fuzzes `{t.name}` against executable `spec::{t.name}_post` (`rust/tests/spec_pbt.rs`)"
+        if t.body == "executable":
+            return f"`cargo test` fuzzes `{t.name}` against reference `spec::{t.name}_spec` (`rust/tests/spec_pbt.rs`)"
+        return "Lean `Prop` contract (write executable properties in `rust/tests/domain_pbt.rs`)"
     if origin == "lean":
         if ora is not None and t.body == "executable":
             return f"Lean Plausible refines `{t.name}_spec`"
@@ -65,8 +73,40 @@ def _pbt_plan_line(t: TargetSpec, origin: OriginKind) -> str:
     return "Proof-only `Prop` (no executable body or `@oracle`; add `@oracle` for PBT)"
 
 
+def _cmd_init_rust(args: argparse.Namespace) -> int:
+    proj_dir = Path(args.dir)
+    if args.direct or args.transpiler != "python":
+        raise ValueError("`--direct` and `--transpiler` do not apply to `--from rust` projects.")
+    spec_source: SpecSource = "rust" if args.spec == "rust" else "lean"
+    manifest = init_project(
+        proj_dir,
+        origin="rust",
+        name=args.name,
+        force=args.force,
+        spec_source=spec_source,
+        lock_impl=args.lock_impl,
+        aeneas_dir=args.aeneas_dir,
+    )
+    print(
+        f"Initialized verleank project `{manifest.name}` (rust, mode: {manifest.mode_summary}) "
+        f"at {proj_dir.resolve()}"
+    )
+    spec_file = proj_dir / "rust" / "src" / "spec.rs" if spec_source == "rust" else proj_dir / "lean" / "Spec.lean"
+    print(f"  1. Edit your specification: {spec_file}")
+    print(f"     (shared types: {proj_dir / 'rust' / 'src' / 'types.rs'}; signatures: {proj_dir / 'rust' / 'src' / 'lib.rs'})")
+    print(f"  2. Run: verleank sync {proj_dir}")
+    print(f"  3. Hand prompt to your agent: verleank prompt {proj_dir} --copy")
+    print(f"  4. After editing Rust: verleank translate {proj_dir} && verleank pbt {proj_dir}")
+    print(f"  5. Verify everything: verleank audit {proj_dir}")
+    return 0
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     proj_dir = Path(args.dir)
+    if args.origin == "rust":
+        return _cmd_init_rust(args)
+    if args.spec is not None or args.lock_impl or args.aeneas_dir is not None:
+        raise ValueError("`--spec`, `--lock-impl`, and `--aeneas-dir` require `--from rust`.")
     origin: OriginKind = "lean" if args.origin == "lean" else "python"
     transpiler_mode: TranspilerMode = "native" if args.transpiler == "native" else "python"
     idiomatic = False if args.direct else (origin == "python")
@@ -102,6 +142,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         run_stage1=not args.no_stage1,
         compile_lean=not args.no_compile,
         transpiler=transpiler_opt,
+        aeneas_dir=args.aeneas_dir,
     )
     m = report.manifest
     trans_suffix = f", transpiler: {m.transpiler}" if m.origin == "python" else ""
@@ -109,7 +150,11 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     for t in m.targets:
         print(f"  Target: {t.name}")
         print(f"    body:     {t.body}")
-        impl_note = " (verify transpiled Python body directly)" if t.impl == "python" else ""
+        impl_note = (
+            " (verify transpiled Python body directly)"
+            if t.impl == "python"
+            else (f" (safe Rust `{m.rust_crate_name}::{t.name}` via Charon + Aeneas)" if t.impl == "rust" else "")
+        )
         print(f"    impl:     {t.impl}{impl_note}")
         reason_suffix = f" ({t.contract_reason})" if t.contract_reason else ""
         print(f"    contract: {t.contract}{reason_suffix}")
@@ -119,6 +164,8 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             print(f"    hint:     {t.prop_tip}")
         if t.oracle is not None:
             ora_display = f"{t.oracle} (Python-only)"
+        elif t.impl == "rust":
+            ora_display = f"spec::{t.name}_spec" if t.body == "executable" else "none"
         else:
             ora_display = "self" if t.body == "executable" else "none"
         print(f"    oracle:   {ora_display}")
@@ -133,9 +180,30 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_translate(args: argparse.Namespace) -> int:
+    # Lazy import keeps the optional Rust + Aeneas frontend out of Python/Lean workflows.
+    from verleank.rust_scaffold import translate_project
+
+    proj_dir = Path(args.dir)
+    outcome = translate_project(proj_dir, aeneas_dir=args.aeneas_dir, check_challenge=not args.no_compile)
+    m = outcome.manifest
+    print(
+        f"Translated `{m.rust_crate_name}` -> lean/{m.rust_namespace}/ "
+        f"(Charon {outcome.charon_version}, Aeneas {outcome.aeneas_version})"
+    )
+    print(f"  Functions: {', '.join(outcome.functions) if outcome.functions else '(none)'}")
+    for note in outcome.notes:
+        print(f"  Note: {note}")
+    for err in outcome.errors:
+        print(f"  ERROR: {err}")
+    if outcome.passed:
+        print("  Locked specification and target signatures unchanged.")
+    return 0 if outcome.passed else 1
+
+
 def _cmd_pbt(args: argparse.Namespace) -> int:
     proj_dir = Path(args.dir)
-    report = run_pbt(proj_dir, python=args.python, lean=args.lean, ffi=args.ffi)
+    report = run_pbt(proj_dir, python=args.python, lean=args.lean, ffi=args.ffi, rust=args.rust)
     for o in report.outcomes:
         tag = "SKIP" if o.skipped else ("PASS" if o.passed else "FAIL")
         print(f"[{tag}] pbt ({o.kind}): {o.summary}")
@@ -208,7 +276,10 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         skip_pbt=args.skip_pbt,
         run_stage1=not args.no_stage1,
         transpiler=transpiler_opt,
+        aeneas_dir=args.aeneas_dir,
+        allow_unsandboxed=args.allow_unsandboxed,
     )
+    check_spec_fingerprint(report, proj_dir, args.expect_fingerprint)
     if args.json:
         print(format_audit_json(report), end="")
     else:
@@ -227,13 +298,13 @@ def _cmd_guide(_args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="verleank",
-        description="Verified Python/Lean specification, PBT, FFI, and audit CLI.",
+        description="Verified Python/Lean/Rust specification, PBT, FFI, and audit CLI.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="Create a new verleank project directory")
     p_init.add_argument("dir", help="Path to new project directory")
-    p_init.add_argument("--from", dest="origin", choices=["python", "lean"], default="python")
+    p_init.add_argument("--from", dest="origin", choices=["python", "lean", "rust"], default="python")
     p_init.add_argument("--name", default=None, help="Optional project name (defaults to folder name)")
     p_init.add_argument(
         "--direct",
@@ -247,6 +318,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Transpiler lowering backend: `python` (default) or `native` (compiled Lean TranspilerCore .so)",
     )
     p_init.add_argument("--force", action="store_true", help="Overwrite an existing project manifest")
+    p_init.add_argument(
+        "--spec",
+        choices=["lean", "rust"],
+        default=None,
+        help="`--from rust` only: write the locked spec in Lean (`lean/Spec.lean`, default) or Rust (`rust/src/spec.rs`)",
+    )
+    p_init.add_argument(
+        "--lock-impl",
+        action="store_true",
+        help="`--from rust` only: verify an existing Rust implementation (locks all of `rust/src/`)",
+    )
+    p_init.add_argument(
+        "--aeneas-dir",
+        default=None,
+        help="`--from rust` only: path to a built Aeneas checkout (recorded in `verleank.toml`)",
+    )
     p_init.set_defaults(func=_cmd_init)
 
     p_sync = sub.add_parser(
@@ -262,13 +349,26 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override transpiler backend (`python` or `native` Lean-compiled `.so`)",
     )
+    p_sync.add_argument("--aeneas-dir", default=None, help="Rust projects: path to a built Aeneas checkout")
     p_sync.set_defaults(func=_cmd_sync)
 
-    p_pbt = sub.add_parser("pbt", help="Run Hypothesis (Python), Plausible (Lean), and/or FFI PBT")
+    p_translate = sub.add_parser(
+        "translate",
+        help="Rust projects: re-run Charon + Aeneas on `rust/` and refresh `lean/<Crate>/`",
+    )
+    p_translate.add_argument("dir", nargs="?", default=".", help="Project directory (default: .)")
+    p_translate.add_argument("--aeneas-dir", default=None, help="Path to a built Aeneas checkout")
+    p_translate.add_argument(
+        "--no-compile", action="store_true", help="Skip re-checking `lean/Challenge.lean` with `lake build`"
+    )
+    p_translate.set_defaults(func=_cmd_translate)
+
+    p_pbt = sub.add_parser("pbt", help="Run Hypothesis (Python), Plausible (Lean), FFI, and/or cargo (Rust) PBT")
     p_pbt.add_argument("dir", nargs="?", default=".", help="Project directory (default: .)")
     p_pbt.add_argument("--python", action="store_true", help="Run Python Hypothesis spec PBT")
     p_pbt.add_argument("--lean", action="store_true", help="Run Lean Plausible PBT (`lake test`)")
     p_pbt.add_argument("--ffi", action="store_true", help="Run Python Hypothesis FFI binary PBT")
+    p_pbt.add_argument("--rust", action="store_true", help="Run Rust property tests (`cargo test`; Rust projects)")
     p_pbt.set_defaults(func=_cmd_pbt)
 
     p_prompt = sub.add_parser("prompt", help="Generate and print/copy the manual agent task prompt")
@@ -298,6 +398,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["python", "native"],
         default=None,
         help="Override transpiler backend for re-transpile determinism check (`python` or `native`)",
+    )
+    p_audit.add_argument("--aeneas-dir", default=None, help="Rust projects: path to a built Aeneas checkout")
+    p_audit.add_argument(
+        "--allow-unsandboxed",
+        action="store_true",
+        help="Run agent Lean code without the `bwrap` sandbox if it is unavailable (audit marked TAINTED)",
+    )
+    p_audit.add_argument(
+        "--expect-fingerprint",
+        default=None,
+        metavar="SHA256",
+        help="Fail unless the locked spec matches this human-recorded fingerprint (printed by every audit)",
     )
     p_audit.set_defaults(func=_cmd_audit)
 

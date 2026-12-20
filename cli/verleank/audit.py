@@ -34,9 +34,11 @@ from verleank.manifest import (
     ffi_source_hash,
     load_locks,
     load_manifest,
+    spec_fingerprint,
     verify_ffi_artifact_locks,
     verify_locks,
 )
+from verleank.lean_sandbox import LeanRunner, LeanSandboxError, make_lean_runner
 from verleank.pbt_runner import run_lean_pbt, run_python_pbt
 from verleank.scaffold import (
     PLACEHOLDER_MARKER,
@@ -97,6 +99,8 @@ class TCBFootprint:
     untrusted_verified_files: list[str] = field(default_factory=list)
     axioms_used: list[str] = field(default_factory=list)
     ffi_preconditions: list[tuple[str, str]] = field(default_factory=list)
+    # Rust + Aeneas only: external translators whose Rust -> Lean model is trusted (name, version)
+    trusted_toolchain: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -113,6 +117,14 @@ class AuditReport:
         return all(c.passed or c.skipped for c in self.checks)
 
     def to_dict(self) -> dict[str, Any]:
+        payload = self._base_dict()
+        if self.tcb.trusted_toolchain:
+            payload["tcb"]["trusted_toolchain"] = [
+                {"name": name, "version": version} for name, version in self.tcb.trusted_toolchain
+            ]
+        return payload
+
+    def _base_dict(self) -> dict[str, Any]:
         return {
             "project": self.project_name,
             "origin": self.origin,
@@ -179,6 +191,9 @@ class AuditReport:
         if self.tcb.spec_relations:
             rel_summary = ", ".join(f"{tgt} ({rel})" for tgt, rel in self.tcb.spec_relations)
             lines.append(f"  - Spec.lean contract relation: {rel_summary}")
+        if self.tcb.trusted_toolchain:
+            tools = ", ".join(f"{name} {version}".strip() for name, version in self.tcb.trusted_toolchain)
+            lines.append(f"  - Trusted Rust → Lean translation: {tools}")
         if self.tcb.axioms_used:
             lines.append(f"  - Lean axioms used: {', '.join(self.tcb.axioms_used)}")
         if self.tcb.ffi_preconditions:
@@ -286,10 +301,44 @@ def _stage_verleank_dep(src_lean_dir: Path, dst_pkg_dir: Path, *, include_plausi
     )
 
 
+def lean_sandbox_check(runner: LeanRunner) -> AuditCheck:
+    """Report whether agent Lean code was elaborated and executed inside the `bwrap` sandbox."""
+    if runner.sandboxed:
+        return AuditCheck(
+            name="lean_sandbox",
+            passed=True,
+            summary=(
+                "Agent Lean code is elaborated and run only inside `bwrap`: no network, `$HOME` and "
+                "`/tmp` hidden, empty environment, writes limited to the workspace's `.lake/`."
+            ),
+        )
+    return AuditCheck(
+        name="lean_sandbox",
+        passed=True,
+        skipped=True,
+        summary=(
+            "TAINTED: `--allow-unsandboxed` ran agent Lean code (elaboration, `lake test`) without a "
+            "sandbox, with this user's privileges. Do not rely on this audit."
+        ),
+    )
+
+
+def lean_sandbox_failure(exc: LeanSandboxError) -> AuditCheck:
+    return AuditCheck(
+        name="lean_sandbox",
+        passed=False,
+        summary=(
+            "Cannot sandbox Lean elaboration; refusing to run agent Lean code. Install `bwrap` / enable "
+            "unprivileged user namespaces, or pass `--allow-unsandboxed` (result marked TAINTED)."
+        ),
+        details=str(exc),
+    )
+
+
 @contextlib.contextmanager
 def _bwrap_audit_workspace(
     lean_dir: Path,
-    lake_bin: str,
+    runner: LeanRunner,
     *,
     extra_targets: list[str],
     timeout_s: float,
@@ -320,6 +369,8 @@ def _bwrap_audit_workspace(
             "DomainPBT.lean",
             "Sandbox.lean",
             "FFIExports.lean",
+            # A `lakefile.lean` would take precedence over the generated `lakefile.toml`.
+            "lakefile.lean",
             "_verleankAuditCheck.lean",
             "_verleankInspectSpec.lean",
         }
@@ -359,6 +410,7 @@ def _bwrap_audit_workspace(
         ]
 
         ext_map = dict(ext_reqs)
+        staged_packages: list[str] = []
         for req in raw_cfg.get("require", []):
             if not isinstance(req, dict) or not isinstance(req.get("name"), str):
                 continue
@@ -372,6 +424,7 @@ def _bwrap_audit_workspace(
                     _stage_verleank_dep(dep_src, dep_dst, include_plausible=needs_plausible)
                 else:
                     _copy_if_exists(dep_src, dep_dst)
+                staged_packages.append(rname)
                 lines.extend(["", "[[require]]", f'name = "{rname}"', f'path = ".lake/packages/{rname}"'])
             elif isinstance(req.get("path"), str):
                 lines.extend(["", "[[require]]", f'name = "{rname}"', f'path = "{req["path"]}"'])
@@ -390,14 +443,14 @@ def _bwrap_audit_workspace(
         for t in [*default_targets, *extra_targets]:
             if t not in build_targets:
                 build_targets.append(t)
-        prep = subprocess.run(
-            [lake_bin, "build", *build_targets],
-            cwd=stage_dir,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
+        # Trusted staged packages first (their `.lake` is writable only in this agent-free step) ...
+        if staged_packages:
+            deps = runner.build_dependencies(staged_packages, cwd=stage_dir, timeout_s=timeout_s)
+            if deps.returncode != 0:
+                yield stage_dir, (deps.stdout + "\n" + deps.stderr).strip()
+                return
+        # ... then the agent's modules, with `.lake/packages` read-only.
+        prep = runner.run(["lake", "build", *build_targets], cwd=stage_dir, timeout_s=timeout_s)
         if prep.returncode != 0:
             yield stage_dir, (prep.stdout + "\n" + prep.stderr).strip()
             return
@@ -509,10 +562,25 @@ def audit_project(
     run_stage1: bool = True,
     transpiler: TranspilerMode | None = None,
     timeout_s: float = 240.0,
+    aeneas_dir: str | None = None,
+    allow_unsandboxed: bool = False,
 ) -> AuditReport:
     """Run all seven zero-trust audit checks on a verleank project."""
     proj_dir = project_dir.resolve()
     manifest = load_manifest(proj_dir)
+    if manifest.is_rust_project:
+        # Optional Rust + Aeneas frontend (lazy import keeps Python/Lean audits independent).
+        from verleank.rust_audit import audit_rust_project
+
+        return audit_rust_project(
+            proj_dir,
+            skip_pbt=skip_pbt,
+            aeneas_dir=aeneas_dir,
+            timeout_s=max(timeout_s, 900.0),
+            allow_unsandboxed=allow_unsandboxed,
+        )
+    if aeneas_dir is not None:
+        raise ValueError("`--aeneas-dir` only applies to Rust + Aeneas projects (`--from rust`).")
     transpiler_mode: TranspilerMode = transpiler if transpiler is not None else manifest.transpiler
     lean_dir = proj_dir / "lean"
     report = AuditReport(project_name=manifest.name, origin=manifest.origin)
@@ -751,16 +819,16 @@ def audit_project(
         )
         return report
 
+    try:
+        runner = make_lean_runner(lean_dir, allow_unsandboxed=allow_unsandboxed)
+    except LeanSandboxError as exc:
+        report.checks.append(lean_sandbox_failure(exc))
+        return report
+    report.checks.append(lean_sandbox_check(runner))
+
     # 4a: lake build (defaultTargets)
     has_ffi_exports = (lean_dir / "FFIExports.lean").exists()
-    build_proc = subprocess.run(
-        [lake_bin, "build"],
-        cwd=lean_dir,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-    )
+    build_proc = runner.run(["lake", "build"], cwd=lean_dir, timeout_s=timeout_s)
     if build_proc.returncode != 0:
         report.checks.append(
             AuditCheck(
@@ -777,14 +845,7 @@ def audit_project(
 
     # 4b: SpecEquiv biconditional signature check + FFIExports soundness build + `#print axioms`
     if has_ffi_exports:
-        ffi_build_proc = subprocess.run(
-            [lake_bin, "build", "FFIExports"],
-            cwd=lean_dir,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
+        ffi_build_proc = runner.run(["lake", "build", "FFIExports"], cwd=lean_dir, timeout_s=timeout_s)
         if ffi_build_proc.returncode != 0:
             report.checks.append(
                 AuditCheck(
@@ -802,14 +863,7 @@ def audit_project(
     tmp_audit = lean_dir / "_verleankAuditCheck.lean"
     tmp_audit.write_text(audit_src, encoding="utf-8")
     try:
-        ax_proc = subprocess.run(
-            [lake_bin, "env", "lean", str(tmp_audit)],
-            cwd=lean_dir,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
+        ax_proc = runner.run(["lake", "env", "lean", str(tmp_audit)], cwd=lean_dir, timeout_s=timeout_s)
     finally:
         tmp_audit.unlink(missing_ok=True)
 
@@ -911,7 +965,7 @@ def audit_project(
     else:
         with _bwrap_audit_workspace(
             lean_dir,
-            lake_bin,
+            runner,
             extra_targets=["Challenge", "Proof"],
             timeout_s=timeout_s,
         ) as (audit_lean_dir, stage_err):
@@ -928,13 +982,8 @@ def audit_project(
                 chal_ok = True
                 chal_err = ""
                 if audit_lean_dir == lean_dir:
-                    b_chal = subprocess.run(
-                        [lake_bin, "build", "Challenge", "Proof"],
-                        cwd=audit_lean_dir,
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout_s,
-                        check=False,
+                    b_chal = runner.run(
+                        ["lake", "build", "Challenge", "Proof"], cwd=audit_lean_dir, timeout_s=timeout_s
                     )
                     chal_ok = b_chal.returncode == 0
                     chal_err = (b_chal.stdout + "\n" + b_chal.stderr).strip()
@@ -978,7 +1027,7 @@ def audit_project(
             AuditCheck(name="pbt_suites", passed=True, skipped=True, summary="Skipped via `--skip-pbt`.")
         )
     else:
-        lean_pbt = run_lean_pbt(proj_dir, timeout_s=timeout_s)
+        lean_pbt = run_lean_pbt(proj_dir, timeout_s=timeout_s, runner=runner)
         report.checks.append(
             AuditCheck(
                 name="lean_plausible_pbt",
@@ -1025,6 +1074,20 @@ def audit_project(
                     details="\n".join(artifact_errs),
                 )
             )
+        elif rederive_errs := _rederive_ffi_artifacts(
+            proj_dir, manifest, lean_dir, runner=runner, timeout_s=timeout_s
+        ):
+            report.checks.append(
+                AuditCheck(
+                    name="ffi_binary_integrity",
+                    passed=False,
+                    summary=(
+                        f"FFI artifacts are not reproducible from the audited sources "
+                        f"({len(rederive_errs)} error(s)). Re-run `verleank ffi`."
+                    ),
+                    details="\n".join(rederive_errs),
+                )
+            )
         else:
             # Verify generated Python wrapper passes `ty --error-on-warning`
             venv_ty = Path(sys.executable).parent / "ty"
@@ -1049,7 +1112,7 @@ def audit_project(
 
             ffi_pbt = (
                 run_python_pbt(proj_dir, ffi_only=True, timeout_s=timeout_s)
-                if (not skip_pbt and manifest.origin == "python")
+                if not skip_pbt
                 else None
             )
             pbt_ok = ffi_pbt is None or ffi_pbt.passed or ffi_pbt.skipped
@@ -1058,7 +1121,7 @@ def audit_project(
                     name="ffi_binary_integrity",
                     passed=ty_ok and pbt_ok,
                     summary=(
-                        "FFI `.so` matches audited `Impl.lean`, wrapper passes `ty`, and binary PBT passed."
+                        "FFI `.so`, shim, wrapper and exports re-derived byte-for-byte from the audited sources; wrapper passes `ty`; binary PBT passed."
                         if (ty_ok and pbt_ok)
                         else "FFI wrapper type-check or binary PBT failed."
                     ),
@@ -1076,6 +1139,109 @@ def audit_project(
         )
 
     return report
+
+
+def _rederive_ffi_artifacts(
+    proj_dir: Path, manifest: ProjectManifest, lean_dir: Path, *, runner: LeanRunner, timeout_s: float
+) -> list[str]:
+    """Re-derive every `dist/` FFI artifact from the audited sources and compare byte-for-byte.
+
+    `locks.json` is writable by the agent, so hash-matching `dist/` against it alone proves nothing.
+    Instead the audit regenerates `FFIExports.lean`, the C shim and the Python wrapper from
+    `verleank.toml` + the project's Lean sources (in verified mode), rebuilds `FFIExports`, relinks the
+    extension into a fresh directory, and requires all four artifacts to be identical.
+    """
+    from pyspec.ffi_gen import (  # local import: keeps audit importable without a C toolchain
+        FFIBuildError,
+        generate_lean_exports,
+        generate_python_wrapper,
+        link_extension_module,
+    )
+    from verleank.ffi_cmd import project_ffi_module_spec
+
+    errs: list[str] = []
+    try:
+        spec = project_ffi_module_spec(proj_dir, manifest, verified=True)
+    except Exception as exc:  # noqa: BLE001 - any derivation failure must fail the audit closed
+        return [f"could not re-derive the FFI module spec: {exc}"]
+
+    exports_path = lean_dir / "FFIExports.lean"
+    expected_exports = generate_lean_exports(spec)
+    if not exports_path.exists() or exports_path.read_text(encoding="utf-8") != expected_exports:
+        errs.append(
+            "lean/FFIExports.lean differs from the verified-mode export module re-derived from "
+            "`verleank.toml` (tampered, stale, or built with `--allow-unverified`)."
+        )
+        return errs
+
+    proc = runner.run(["lake", "build", spec.lean_module], cwd=lean_dir, timeout_s=timeout_s)
+    if proc.returncode != 0:
+        return [f"`lake build {spec.lean_module}` failed:\n{proc.stdout}\n{proc.stderr}"]
+
+    dist = proj_dir / "dist"
+    with tempfile.TemporaryDirectory(prefix="verleank-ffi-audit-") as tmp:
+        try:
+            so_path, shim_path, _ = link_extension_module(
+                spec, Path(tmp), lean_project_dir=lean_dir, timeout_s=timeout_s
+            )
+        except FFIBuildError as exc:
+            return [f"re-linking the FFI extension failed: {exc}"]
+        for fresh, label in ((shim_path, "C shim"), (so_path, "compiled extension")):
+            shipped = dist / fresh.name
+            if not shipped.exists() or shipped.read_bytes() != fresh.read_bytes():
+                errs.append(
+                    f"dist/{fresh.name} ({label}) differs from the artifact re-derived from the audited "
+                    "Lean sources. Re-run `verleank ffi`."
+                )
+        wrapper = dist / f"{spec.module_name}_ffi.py"
+        expected_wrapper = generate_python_wrapper(spec, so_path.name)
+        if not wrapper.exists() or wrapper.read_text(encoding="utf-8") != expected_wrapper:
+            errs.append(
+                f"dist/{wrapper.name} (Python wrapper) differs from the re-derived wrapper. Re-run `verleank ffi`."
+            )
+    return errs
+
+
+def check_spec_fingerprint(report: AuditReport, project_dir: Path, expected: str | None) -> None:
+    """Append the `spec_fingerprint` check: the human trust anchor independent of `locks.json`."""
+    proj_dir = project_dir.resolve()
+    try:
+        locks = load_locks(proj_dir)
+    except FileNotFoundError:
+        report.checks.append(
+            AuditCheck(
+                name="spec_fingerprint",
+                passed=False,
+                summary="No `.verleank/locks.json`; nothing to fingerprint.",
+            )
+        )
+        return
+    actual = spec_fingerprint(proj_dir, locks)
+    if expected is None:
+        report.checks.append(
+            AuditCheck(
+                name="spec_fingerprint",
+                passed=True,
+                skipped=True,
+                summary=(
+                    f"Spec fingerprint {actual}. Not pinned: `locks.json` is agent-writable, so record this "
+                    "value after reviewing the spec and re-run with `--expect-fingerprint`."
+                ),
+            )
+        )
+        return
+    ok = actual == expected.strip().lower()
+    report.checks.append(
+        AuditCheck(
+            name="spec_fingerprint",
+            passed=ok,
+            summary=(
+                f"Spec fingerprint {actual} matches the pinned value."
+                if ok
+                else f"Spec fingerprint {actual} does NOT match the pinned {expected.strip()} (spec or locks changed)."
+            ),
+        )
+    )
 
 
 def format_audit_json(report: AuditReport) -> str:
