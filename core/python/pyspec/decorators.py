@@ -205,5 +205,8 @@ def strategy(**param_strategies: object) -> Callable[[Callable[P, R]], Callable[
 
 
 def variant(measure: int) -> None:
-    """Termination measure hint for recursive functions and `while` loops (no-op at runtime)."""
+    """Optional termination measure for recursive functions (`termination_by`) and `while` loops (a `vcgen` hint).
+
+    No-op at runtime.
+    """
     _ = measure

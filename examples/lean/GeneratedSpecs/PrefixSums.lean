@@ -4,6 +4,8 @@ import SpecCore
 Benchmark 4 (Python spec): Prefix sums and sliding-window maximum sum via `pyspec.predicates`.
 -/
 
+set_option autoImplicit false
+
 namespace GeneratedSpecs.PrefixSums
 
 open SpecCore

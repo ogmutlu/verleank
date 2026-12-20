@@ -53,7 +53,9 @@ from pyspec.ffi_gen import (
     build_shared_library,
     generate_c_shim,
     generate_lean_exports,
+    FFIBuildError,
     generate_python_wrapper,
+    parse_ffi_type,
 )
 from verleank.pbt import check_compiled_binary, check_differential
 
@@ -880,3 +882,19 @@ end AdtImpl
     bound_res = mod.eval_expr(Lit(42))
     assert type(bound_res) is Ok
     assert bound_res == Ok(42, ["lit"])
+
+
+@pytest.mark.parametrize("raw", ["Option (Option Int)", "Optional[Optional[int]]", "Option Unit"])
+def test_ffi_rejects_option_types_python_none_cannot_separate(raw: str) -> None:
+    """`none` vs `some none` both map to Python `None`; such types must be refused at codegen time."""
+    with pytest.raises(FFIBuildError):
+        parse_ffi_type(raw)
+
+
+def test_ffi_rejects_python_class_name_collisions_across_adts() -> None:
+    a = FFIAdtSpec("A", True, (FFICtorSpec("Leaf", (("v", "int"),)), FFICtorSpec("Two", (("x", "int"),))))
+    b = FFIAdtSpec("B", True, (FFICtorSpec("Leaf", (("w", "int"),)),))
+    fn = FFIFuncSpec("f", "F.f", (("a", "A"), ("b", "B")), "int")
+    spec = FFIModuleSpec(module_name="m", lean_module="X", lean_imports=(), funcs=(fn,), adts=(a, b))
+    with pytest.raises(FFIBuildError, match="Leaf"):
+        generate_python_wrapper(spec, "m.so")

@@ -4,6 +4,8 @@ import SpecCore
 Benchmark 1 (Python spec): Floor integer square root contract.
 -/
 
+set_option autoImplicit false
+
 namespace GeneratedSpecs.ISqrt
 
 open SpecCore

@@ -519,8 +519,10 @@ class PSMatch:
 
 @dataclass(frozen=True)
 class PSWhile:
+    """`while cond:` loop; `variants` holds the optional `variant(...)` measure (a proof hint only)."""
+
     cond: PyExpr
-    measure: PyExpr
+    variants: list[PyExpr]
     body: list[PyStmt]
 
 
@@ -916,8 +918,10 @@ class LSMatch:
 
 @dataclass(frozen=True)
 class LSWhile:
+    """`while cond do` loop; a present variant is printed as `decreasing` for `vcgen`."""
+
     cond: LeanExpr
-    measure: LeanExpr
+    variants: list[LeanExpr]
     body: list[LeanStmt]
 
 
@@ -1085,8 +1089,12 @@ def lower_stmt(s: PyStmt) -> LeanStmt:
                 lower_expr(subject),
                 [(arm[0], [lower_stmt(bs) for bs in arm[1]]) for arm in arms],
             )
-        case PSWhile(cond, measure, body):
-            return LSWhile(lower_expr(cond), lower_expr(measure), [lower_stmt(bs) for bs in body])
+        case PSWhile(cond, variants, body):
+            return LSWhile(
+                lower_expr(cond),
+                [lower_expr(measure) for measure in variants],
+                [lower_stmt(bs) for bs in body],
+            )
         case PSReturn(val):
             return LSReturn(lower_expr(val))
 

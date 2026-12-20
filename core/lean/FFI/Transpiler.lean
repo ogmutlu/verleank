@@ -34,7 +34,7 @@ def dec_PyType_go : Nat → FFI.Codec.Cursor → Option (TranspilerCore.PyType �
       none
 
 def dec_PyType (c : FFI.Codec.Cursor) : Option (TranspilerCore.PyType × FFI.Codec.Cursor) :=
-  dec_PyType_go (c.buf.size - c.pos + 1) c
+  dec_PyType_go (min (c.buf.size - c.pos + 1) 1000) c
 
 def dec_PyParam (c : FFI.Codec.Cursor) : Option (TranspilerCore.PyParam × FFI.Codec.Cursor) := do
   let (f0, c) ← FFI.Codec.decString c
@@ -210,7 +210,7 @@ def dec_PyExpr_go : Nat → FFI.Codec.Cursor → Option (TranspilerCore.PyExpr �
       none
 
 def dec_PyExpr (c : FFI.Codec.Cursor) : Option (TranspilerCore.PyExpr × FFI.Codec.Cursor) :=
-  dec_PyExpr_go (c.buf.size - c.pos + 1) c
+  dec_PyExpr_go (min (c.buf.size - c.pos + 1) 1000) c
 
 def dec_PyPattern_go : Nat → FFI.Codec.Cursor → Option (TranspilerCore.PyPattern × FFI.Codec.Cursor)
   | 0, _ => none
@@ -247,7 +247,7 @@ def dec_PyPattern_go : Nat → FFI.Codec.Cursor → Option (TranspilerCore.PyPat
       none
 
 def dec_PyPattern (c : FFI.Codec.Cursor) : Option (TranspilerCore.PyPattern × FFI.Codec.Cursor) :=
-  dec_PyPattern_go (c.buf.size - c.pos + 1) c
+  dec_PyPattern_go (min (c.buf.size - c.pos + 1) 1000) c
 
 def dec_PyStmt_go : Nat → FFI.Codec.Cursor → Option (TranspilerCore.PyStmt × FFI.Codec.Cursor)
   | 0, _ => none
@@ -279,7 +279,7 @@ def dec_PyStmt_go : Nat → FFI.Codec.Cursor → Option (TranspilerCore.PyStmt �
       pure (TranspilerCore.PyStmt.PSMatch f0 f1, c)
     else if tag == 5 then
       let (f0, c) ← dec_PyExpr c
-      let (f1, c) ← dec_PyExpr c
+      let (f1, c) ← (FFI.Codec.decArray dec_PyExpr) c
       let (f2, c) ← (FFI.Codec.decArray (dec_PyStmt_go fuel)) c
       pure (TranspilerCore.PyStmt.PSWhile f0 f1 f2, c)
     else if tag == 6 then
@@ -289,7 +289,7 @@ def dec_PyStmt_go : Nat → FFI.Codec.Cursor → Option (TranspilerCore.PyStmt �
       none
 
 def dec_PyStmt (c : FFI.Codec.Cursor) : Option (TranspilerCore.PyStmt × FFI.Codec.Cursor) :=
-  dec_PyStmt_go (c.buf.size - c.pos + 1) c
+  dec_PyStmt_go (min (c.buf.size - c.pos + 1) 1000) c
 
 def dec_PyFunc (c : FFI.Codec.Cursor) : Option (TranspilerCore.PyFunc × FFI.Codec.Cursor) := do
   let (f0, c) ← FFI.Codec.decString c
@@ -357,7 +357,7 @@ def dec_LogicExpr_go : Nat → FFI.Codec.Cursor → Option (TranspilerCore.Logic
       none
 
 def dec_LogicExpr (c : FFI.Codec.Cursor) : Option (TranspilerCore.LogicExpr × FFI.Codec.Cursor) :=
-  dec_LogicExpr_go (c.buf.size - c.pos + 1) c
+  dec_LogicExpr_go (min (c.buf.size - c.pos + 1) 1000) c
 
 def dec_PyLogicRule (c : FFI.Codec.Cursor) : Option (TranspilerCore.PyLogicRule × FFI.Codec.Cursor) := do
   let (f0, c) ← FFI.Codec.decString c
@@ -635,7 +635,7 @@ def enc_LeanStmt (acc : ByteArray) (v : TranspilerCore.LeanStmt) : ByteArray :=
   | .LSWhile f0 f1 f2 =>
     let acc := acc.push 5
     let acc := enc_LeanExpr acc f0
-    let acc := enc_LeanExpr acc f1
+    let acc := (FFI.Codec.encArray enc_LeanExpr) acc f1
     (f2).attach.foldl (fun acc ⟨_x0, _hx0⟩ =>
       have _ : sizeOf _x0 < sizeOf (f2) := Array.sizeOf_lt_of_mem _hx0
       enc_LeanStmt acc _x0) (FFI.Codec.encU32 acc (f2).size)

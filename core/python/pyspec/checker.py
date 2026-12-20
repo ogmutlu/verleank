@@ -37,7 +37,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 from dataclasses import dataclass, field
+from io import StringIO
 from pathlib import Path
 
 BANNED_CALLS: frozenset[str] = frozenset(
@@ -91,6 +93,127 @@ MUTATING_METHODS: frozenset[str] = frozenset(
 PYSPEC_DECORATORS: frozenset[str] = frozenset(
     {"requires", "ensures", "spec", "inductive", "rule", "lean_spec", "strategy", "target", "oracle"}
 )
+
+_PYSPEC_MODULES: frozenset[str] = frozenset(
+    {"pyspec", "pyspec.predicates", "pyspec.logic", "pyspec.decorators"}
+)
+
+# Names exported by `pyspec` that the lowering gives a fixed meaning.
+PYSPEC_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        *PYSPEC_DECORATORS,
+        "variant",
+        "Prop",
+        "PropLike",
+        "forall",
+        "exists",
+        "implies",
+        "iff",
+        "safe_div",
+        "safe_mod",
+        "fdiv",
+        "fmod",
+        "get_opt",
+        "get_or",
+        "slice_list",
+        "sorted_list",
+        "sorted_range",
+        "strictly_sorted",
+        "strictly_sorted_range",
+        "partitioned",
+        "perm",
+        "bag_eq",
+        "all_unique",
+        "same_elems",
+        "same_size",
+        "eq_outside",
+        "sum_range",
+        "count_p",
+        "max_range",
+        "min_range",
+        "exists_in_range",
+        "forall_in_range",
+        "first_index_of",
+    }
+)
+
+# Typing / dataclass names the checker and lowering interpret structurally, with their only legal sources.
+_STDLIB_RESERVED_SOURCES: dict[str, frozenset[str]] = {
+    "dataclass": frozenset({"dataclasses"}),
+    "field": frozenset({"dataclasses"}),
+    "Optional": frozenset({"typing"}),
+    "Union": frozenset({"typing"}),
+    "TypeAlias": frozenset({"typing", "typing_extensions"}),
+    "Callable": frozenset({"typing", "collections.abc"}),
+    "Sequence": frozenset({"typing", "collections.abc"}),
+    "annotations": frozenset({"__future__"}),
+}
+
+# Python builtins the lowering interprets with a fixed meaning; they can be neither rebound nor imported.
+_BUILTIN_RESERVED_NAMES: frozenset[str] = frozenset(
+    {"len", "abs", "min", "max", "str", "int", "bool", "list", "tuple", "range", "all", "any", "None"}
+)
+
+# Lean identifiers the printer emits unqualified (or as a qualifier) inside generated namespaces;
+# a user declaration or binder with one of these names would capture the generated reference.
+LEAN_CAPTURE_NAMES: frozenset[str] = frozenset(
+    {
+        "some",
+        "none",
+        "decide",
+        "toString",
+        "pure",
+        "sizeOf",
+        "Id",
+        "Int",
+        "Nat",
+        "Array",
+        "Option",
+        "String",
+        "Bool",
+        "List",
+        "Unit",
+        "Decidable",
+        "SpecCore",
+        "Std",
+        "Lean",
+        "GeneratedSpec",
+        "GeneratedTypes",
+        "Spec",
+        "Impl",
+        "SpecEquiv",
+        "Challenge",
+        "Proof",
+        "__pyspec_result",
+        "true",
+        "false",
+        "id",
+    }
+)
+
+RESERVED_BINDING_NAMES: frozenset[str] = frozenset(
+    PYSPEC_RESERVED_NAMES | set(_STDLIB_RESERVED_SOURCES) | _BUILTIN_RESERVED_NAMES | LEAN_CAPTURE_NAMES
+)
+
+# Decorators and typing names are only interpreted at module scope, so locals may reuse them
+# (e.g. a parameter called `target`).
+_RESERVED_LOCAL_NAMES: frozenset[str] = frozenset(
+    RESERVED_BINDING_NAMES - PYSPEC_DECORATORS - set(_STDLIB_RESERVED_SOURCES)
+)
+
+# User identifiers are plain ASCII: Lean treats several Unicode letters (`λ`, `Π`, `Σ`, ...) as tokens.
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# Names the printer/lowering invent for temporaries and auxiliary binders (`_i_lo`, `_xs_idx`,
+# `__opt_x_0`, `_t3`, `__pyspec_*`); user identifiers of these shapes could capture them.
+_GENERATED_NAME_RE = re.compile(r"^(?:__.*|_.+_(?:lo|hi|idx|nat|off)|_t\d+)$")
+
+# Builtins the lowering understands as calls (anything else must be a module function or class).
+_CALLABLE_BUILTINS: frozenset[str] = frozenset(
+    {"len", "abs", "min", "max", "str", "range", "list", "all", "any"}
+)
+
+_IGNORE_COMMENT_RE = re.compile(r"#\s*(?:ty|type|pyright|mypy)\s*:\s*ignore\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -147,15 +270,33 @@ def _decorator_name(dec: ast.expr) -> str | None:
 
 
 def _is_frozen_dataclass_decorator(dec: ast.expr) -> bool:
-    if not isinstance(dec, ast.Call):
+    """True iff `dec` is exactly `@dataclass(frozen=True)` (no other options that change `==`/`match`)."""
+    if not isinstance(dec, ast.Call) or dec.args:
         return False
-    name = _decorator_name(dec.func)
-    if name != "dataclass":
+    if not isinstance(dec.func, ast.Name) or dec.func.id != "dataclass":
         return False
-    for kw in dec.keywords:
-        if kw.arg == "frozen" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
-            return True
-    return False
+    return (
+        len(dec.keywords) == 1
+        and dec.keywords[0].arg == "frozen"
+        and isinstance(dec.keywords[0].value, ast.Constant)
+        and dec.keywords[0].value.value is True
+    )
+
+
+def _is_supported_field_default(value: ast.expr) -> bool:
+    """Field defaults the lowering supports: scalar literals or `field(default_factory=list)`."""
+    if isinstance(value, ast.Constant):
+        return type(value.value) in (int, bool, str) or value.value is None
+    return (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id == "field"
+        and not value.args
+        and len(value.keywords) == 1
+        and value.keywords[0].arg == "default_factory"
+        and isinstance(value.keywords[0].value, ast.Name)
+        and value.keywords[0].value.id == "list"
+    )
 
 
 def _type_head(ann: ast.expr | None) -> str | None:
@@ -288,7 +429,13 @@ def _block_always_exits(stmts: list[ast.stmt]) -> bool:
             if _block_always_exits(stmt.body) and _block_always_exits(stmt.orelse):
                 return True
         if isinstance(stmt, ast.Match) and stmt.cases:
-            if all(_block_always_exits(c.body) for c in stmt.cases):
+            # A non-exhaustive `match` falls through in Python, so it only always exits when a
+            # final unguarded irrefutable case (`case _:` / `case name:`) is present.
+            last = stmt.cases[-1]
+            irrefutable = (
+                isinstance(last.pattern, ast.MatchAs) and last.pattern.pattern is None and last.guard is None
+            )
+            if irrefutable and all(_block_always_exits(c.body) for c in stmt.cases):
                 return True
     return False
 
@@ -432,6 +579,46 @@ def extract_range_len_guard(iter_expr: ast.expr) -> ast.expr | None:
     return None
 
 
+def _len_equation(test: ast.expr) -> tuple[ast.expr, ast.expr] | None:
+    """Match `len(arr) == e` or `e == len(arr)` and return `(arr, e)`."""
+    if (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Eq)
+    ):
+        left, right = test.left, test.comparators[0]
+        arr = _len_arg(left)
+        if arr is not None:
+            return arr, right
+        arr = _len_arg(right)
+        if arr is not None:
+            return arr, left
+    return None
+
+
+def _range_guard_array(iter_expr: ast.expr, bounds: frozenset[tuple[str, str]]) -> str | None:
+    """`ast.dump` of `arr` when iterating `iter_expr` yields only valid indices of `arr`.
+
+    Accepts `range(len(arr))` / `range(0, len(arr))`, and `range(e)` / `range(0, e)` when an
+    enclosing short-circuit conjunction established `len(arr) == e`.
+    """
+    arr = extract_range_len_guard(iter_expr)
+    if arr is not None:
+        return ast.dump(arr)
+    if (
+        isinstance(iter_expr, ast.Call)
+        and isinstance(iter_expr.func, ast.Name)
+        and iter_expr.func.id == "range"
+        and not iter_expr.keywords
+        and (len(iter_expr.args) == 1 or (len(iter_expr.args) == 2 and _is_zero_int(iter_expr.args[0])))
+    ):
+        key = "LEN=" + ast.dump(iter_expr.args[-1])
+        for k, v in bounds:
+            if k == key:
+                return v
+    return None
+
+
 def preserves_index_scope(items: ast.expr, index: ast.expr, body: list[ast.stmt]) -> bool:
     """True iff no variable referenced in `items` or `index` is rebound inside `body`."""
     names = {
@@ -441,10 +628,43 @@ def preserves_index_scope(items: ast.expr, index: ast.expr, body: list[ast.stmt]
         if isinstance(node, ast.Name)
     }
     for stmt in body:
-        for node in ast.walk(stmt):
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in names:
-                return False
+        if _binds_any(stmt, names):
+            return False
     return True
+
+
+def _bound_names(node: ast.AST) -> set[str]:
+    """Every name (re)bound anywhere inside `node`: assignment/loop/comprehension targets,
+    lambda/function parameters, and `match` captures."""
+    bound: set[str] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, (ast.Store, ast.Del)):
+            bound.add(sub.id)
+        elif isinstance(sub, ast.arg):
+            bound.add(sub.arg)
+        elif isinstance(sub, (ast.MatchAs, ast.MatchStar)) and sub.name is not None:
+            bound.add(sub.name)
+        elif isinstance(sub, ast.MatchMapping) and sub.rest is not None:
+            bound.add(sub.rest)
+        elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(sub.name)
+    return bound
+
+
+def _binds_any(node: ast.AST, names: set[str]) -> bool:
+    return bool(_bound_names(node) & names)
+
+
+def _drop_bounds_mentioning(
+    bounds: frozenset[tuple[str, str]], names: set[str]
+) -> frozenset[tuple[str, str]]:
+    """Forget index facts that mention any of `names` (used when a nested scope rebinds them)."""
+    if not bounds or not names:
+        return bounds
+    needles = [f"Name(id='{n}'" for n in names]
+    return frozenset(
+        b for b in bounds if not any(nd in b[0] or nd in b[1] for nd in needles)
+    )
 
 
 class _Stage2Analyzer:
@@ -466,6 +686,8 @@ class _Stage2Analyzer:
         self.const_types: dict[str, str] = {}
         self.const_anns: dict[str, ast.expr | None] = {}
         self.oracle_only: set[str] = set()
+        # > 0 while checking the body of a non-executable `forall`/`exists` lambda.
+        self._prop_depth = 0
 
     def _err(self, code: str, msg: str, node: ast.AST) -> None:
         self.errors.append(
@@ -481,6 +703,7 @@ class _Stage2Analyzer:
         self._collect_top_level()
         self._collect_oracle_only()
         self._check_imports_and_globals()
+        self._check_reserved_bindings()
         for name, fn in self.func_defs.items():
             if name in self.oracle_only:
                 continue
@@ -538,10 +761,19 @@ class _Stage2Analyzer:
 
         for stmt in self.tree.body:
             if isinstance(stmt, ast.ClassDef):
-                if not any(_is_frozen_dataclass_decorator(d) for d in stmt.decorator_list):
+                if len(stmt.decorator_list) != 1 or not _is_frozen_dataclass_decorator(
+                    stmt.decorator_list[0]
+                ):
                     self._err(
                         "E_SOUNDNESS",
-                        f"Class '{stmt.name}' must be decorated with @dataclass(frozen=True).",
+                        f"Class '{stmt.name}' must be decorated with exactly `@dataclass(frozen=True)` "
+                        "(no other decorators or dataclass options such as `eq=False` / `match_args=False`).",
+                        stmt,
+                    )
+                if stmt.bases or stmt.keywords or getattr(stmt, "type_params", None):
+                    self._err(
+                        "E_SOUNDNESS",
+                        f"Class '{stmt.name}' may not declare base classes, metaclass keywords, or type parameters.",
                         stmt,
                     )
                 self.dataclasses.add(stmt.name)
@@ -606,6 +838,14 @@ class _Stage2Analyzer:
             for item in cls.body:
                 if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
                     self._check_type_annotation(item.annotation)
+                    if item.value is not None and not _is_supported_field_default(item.value):
+                        self._err(
+                            "E_SOUNDNESS",
+                            f"Field '{cls.name}.{item.target.id}' default must be an `int`/`bool`/`str`/`None` "
+                            "literal or exactly `field(default_factory=list)` (options such as "
+                            "`compare=False` change `==` in Python but not in Lean).",
+                            item,
+                        )
                     fname = item.target.id
                     field_types[fname] = _type_head(item.annotation) or "unknown"
                     field_anns[fname] = item.annotation
@@ -632,6 +872,7 @@ class _Stage2Analyzer:
         seen_globals: set[str] = set()
         for stmt in self.tree.body:
             if isinstance(stmt, ast.ImportFrom):
+                module = stmt.module or ""
                 for alias in stmt.names:
                     if alias.name in {"Any", "cast"}:
                         self._err(
@@ -639,8 +880,24 @@ class _Stage2Analyzer:
                             f"Importing '{alias.name}' is banned in pyspec.",
                             stmt,
                         )
+                    if alias.name == "*":
+                        if module not in _PYSPEC_MODULES:
+                            self._err(
+                                "E_SOUNDNESS",
+                                f"Star imports are only allowed from `pyspec` (got `from {module} import *`).",
+                                stmt,
+                            )
+                        continue
+                    self._check_reserved_import(module, alias, stmt)
             elif isinstance(stmt, ast.Import):
-                continue
+                for alias in stmt.names:
+                    bound = alias.asname or alias.name.split(".")[0]
+                    if bound in RESERVED_BINDING_NAMES:
+                        self._err(
+                            "E_SOUNDNESS",
+                            f"`import {alias.name}` may not bind the reserved pyspec/Lean name '{bound}'.",
+                            stmt,
+                        )
             elif isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             elif (
@@ -717,12 +974,187 @@ class _Stage2Analyzer:
                     stmt,
                 )
 
+    def _check_reserved_import(self, module: str, alias: ast.alias, stmt: ast.stmt) -> None:
+        """Reserved names may only be imported, un-aliased, from the module that defines their meaning."""
+        name, bound = alias.name, alias.asname or alias.name
+        if bound not in RESERVED_BINDING_NAMES and name not in RESERVED_BINDING_NAMES:
+            return
+        if bound != name:
+            self._err(
+                "E_SOUNDNESS",
+                f"Import aliasing of reserved name '{name}' as '{bound}' is banned in pyspec "
+                "(the transpiler resolves reserved names by their spelling).",
+                stmt,
+            )
+            return
+        if name in PYSPEC_RESERVED_NAMES:
+            allowed = _PYSPEC_MODULES
+        elif name in _STDLIB_RESERVED_SOURCES:
+            allowed = _STDLIB_RESERVED_SOURCES[name]
+        else:
+            allowed = frozenset()
+        if module not in allowed:
+            self._err(
+                "E_SOUNDNESS",
+                f"Reserved name '{name}' cannot be imported from `{module}`"
+                + (f" (only from {', '.join(sorted(allowed))})." if allowed else "."),
+                stmt,
+            )
+
+    def _check_reserved_bindings(self) -> None:
+        """Reject user bindings that would change the meaning of a reserved pyspec/Lean name.
+
+        The lowering resolves helpers (`len`, `fdiv`, `sorted_list`, `implies`, ...) by spelling
+        and the printer emits Lean names (`some`, `decide`, `toString`, ...) unqualified, so a
+        user definition, parameter, or local with such a name would make CPython and Lean disagree.
+        """
+
+        def bad(name: str, node: ast.AST, what: str) -> None:
+            self._err(
+                "E_SOUNDNESS",
+                f"{what} '{name}' shadows a reserved pyspec/Lean name; choose a different name.",
+                node,
+            )
+
+        all_params = {
+            a.arg
+            for stmt in self.tree.body
+            if isinstance(stmt, ast.FunctionDef) and stmt.name not in self.oracle_only
+            for a in (stmt.args.posonlyargs + stmt.args.args)
+        }
+        spec_names = {f"{name}_spec" for name in self.func_defs}
+
+        def shape_check(name: str, node: ast.AST, *, top_level: bool) -> None:
+            if not _IDENT_RE.match(name):
+                self._err(
+                    "E_SOUNDNESS",
+                    f"Identifier '{name}' must be plain ASCII (`[A-Za-z_][A-Za-z0-9_]*`).",
+                    node,
+                )
+            elif _GENERATED_NAME_RE.match(name) or name in spec_names:
+                self._err(
+                    "E_SOUNDNESS",
+                    f"Identifier '{name}' has the shape of a transpiler-generated name "
+                    "(`__*`, `_<v>_lo/_hi/_idx/_nat/_off`, `_t<n>`, `<function>_spec`); rename it.",
+                    node,
+                )
+            elif top_level and name.startswith("_") and name[1:] in all_params:
+                # Unused contract parameters are printed as `_<param>`, which would capture this global.
+                self._err(
+                    "E_SOUNDNESS",
+                    f"Global '{name}' collides with the generated binder for parameter '{name[1:]}'; rename it.",
+                    node,
+                )
+
+        for stmt in self.tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                if isinstance(stmt, ast.FunctionDef) and stmt.name in self.oracle_only:
+                    continue
+                shape_check(stmt.name, stmt, top_level=True)
+                if isinstance(stmt, ast.ClassDef):
+                    for item in stmt.body:
+                        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                            shape_check(item.target.id, item, top_level=False)
+                else:
+                    for name in sorted(_bound_names(stmt) - {stmt.name}):
+                        shape_check(name, stmt, top_level=False)
+            elif isinstance(stmt, (ast.AnnAssign, ast.Assign)):
+                for target in stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]:
+                    if isinstance(target, ast.Name):
+                        shape_check(target.id, stmt, top_level=True)
+
+        top_index: dict[str, int] = {}
+        for idx, stmt in enumerate(self.tree.body):
+            if isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_index.setdefault(stmt.name, idx)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                top_index.setdefault(stmt.target.id, idx)
+            elif isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    if isinstance(t, ast.Name):
+                        top_index.setdefault(t.id, idx)
+        for idx, stmt in enumerate(self.tree.body):
+            if isinstance(stmt, ast.FunctionDef) and stmt.name in self.oracle_only:
+                continue
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                continue
+            local = _bound_names(stmt) if isinstance(stmt, ast.FunctionDef) else set()
+            local.discard(getattr(stmt, "name", ""))
+            for sub in _iter_value_nodes([stmt]):
+                if (
+                    isinstance(sub, ast.Name)
+                    and isinstance(sub.ctx, ast.Load)
+                    and sub.id not in local
+                    and top_index.get(sub.id, -1) > idx
+                ):
+                    # Lean declarations are emitted in source order; a forward reference would either
+                    # fail or silently resolve to an unrelated Lean constant of the same name.
+                    self._err(
+                        "E_SOUNDNESS",
+                        f"'{sub.id}' is used before its definition; define it earlier in the module.",
+                        sub,
+                    )
+
+        global_consts = {
+            t.id
+            for stmt in self.tree.body
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign))
+            for t in (stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target])
+            if isinstance(t, ast.Name)
+        }
+        for stmt in self.tree.body:
+            if isinstance(stmt, ast.FunctionDef) and stmt.name not in self.oracle_only:
+                # Assigning a global's name anywhere in a function makes it local for the whole body
+                # in CPython (`UnboundLocalError` before the assignment), but not in the generated Lean.
+                for sub in ast.walk(stmt):
+                    if (
+                        isinstance(sub, ast.Name)
+                        and isinstance(sub.ctx, ast.Store)
+                        and sub.id in global_consts
+                    ):
+                        self._err(
+                            "E_SOUNDNESS",
+                            f"Local variable '{sub.id}' shadows module-level constant '{sub.id}'; rename it.",
+                            sub,
+                        )
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if stmt.name in RESERVED_BINDING_NAMES:
+                    bad(stmt.name, stmt, "Top-level definition")
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                if stmt.target.id in RESERVED_BINDING_NAMES:
+                    bad(stmt.target.id, stmt, "Global")
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    for sub in ast.walk(target):
+                        if isinstance(sub, ast.Name) and sub.id in RESERVED_BINDING_NAMES:
+                            bad(sub.id, stmt, "Global")
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if stmt.name in self.oracle_only:
+                    continue  # Python-only oracle bodies are never transpiled
+                for sub in ast.walk(stmt):
+                    if sub is stmt:
+                        continue
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name in RESERVED_BINDING_NAMES:
+                        bad(sub.name, sub, "Definition")
+                for name in sorted(_bound_names(stmt) - {stmt.name}):
+                    if name in _RESERVED_LOCAL_NAMES:
+                        bad(name, stmt, "Parameter or local")
+
     def _check_type_annotation(self, ann: ast.expr | None) -> None:
         if ann is None:
             return
         if isinstance(ann, ast.Name):
             if ann.id in BANNED_TYPES:
                 self._err("E_TYPE", f"Type '{ann.id}' is banned in pyspec.", ann)
+            elif ann.id in self.variant_to_sum:
+                # Lean has no type for a single constructor of the sum; the lowering would widen it
+                # to the whole sum `{self.variant_to_sum[ann.id]}`.
+                self._err(
+                    "E_TYPE",
+                    f"Sum variant '{ann.id}' cannot be used as a type; annotate with the sum type "
+                    f"'{self.variant_to_sum[ann.id]}' instead.",
+                    ann,
+                )
             elif (
                 ann.id in ALLOWED_BASE_TYPES
                 or ann.id in self.dataclasses
@@ -747,6 +1179,20 @@ class _Stage2Analyzer:
             if base not in ALLOWED_GENERIC_BASES:
                 self._err("E_TYPE", f"Unsupported generic type '{base}'.", ann)
                 return
+            if (
+                base == "tuple"
+                and isinstance(ann.slice, ast.Tuple)
+                and len(ann.slice.elts) >= 2
+                and _type_head(ann.slice.elts[-1]) == "tuple"
+            ):
+                # Tuples are right-nested pairs in Lean, so a trailing tuple component is ambiguous
+                # for constant indexing (`p[1]` would select inside the nested tuple).
+                self._err(
+                    "E_TYPE",
+                    "A tuple whose last component is itself a tuple is not supported; reorder the "
+                    "components or use a frozen dataclass.",
+                    ann,
+                )
             if isinstance(ann.slice, ast.Tuple):
                 for elt in ann.slice.elts:
                     if isinstance(elt, ast.Constant) and elt.value is Ellipsis:
@@ -780,6 +1226,10 @@ class _Stage2Analyzer:
             self._err("E_SOUNDNESS", "*args and **kwargs are banned in pyspec.", fn)
         if fn.args.kwonlyargs:
             self._err("E_SOUNDNESS", "Keyword-only parameters are not supported in pyspec.", fn)
+        if fn.args.posonlyargs:
+            self._err("E_SOUNDNESS", "Positional-only parameters (`/`) are not supported in pyspec.", fn)
+        if fn.args.defaults or any(d is not None for d in fn.args.kw_defaults):
+            self._err("E_SOUNDNESS", "Parameter default values are not supported in pyspec.", fn)
 
         var_types: dict[str, str] = dict(self.const_types)
         var_anns: dict[str, ast.expr | None] = dict(self.const_anns)
@@ -801,17 +1251,47 @@ class _Stage2Analyzer:
         dec_names = [_decorator_name(d) for d in fn.decorator_list]
         for dec in fn.decorator_list:
             dname = _decorator_name(dec)
+            dec_head = dec.func if isinstance(dec, ast.Call) else dec
             if dname not in PYSPEC_DECORATORS:
                 self._err("E_SOUNDNESS", f"Unsupported decorator '@{dname}'.", dec)
+            elif not isinstance(dec_head, ast.Name):
+                self._err(
+                    "E_SOUNDNESS",
+                    f"Decorator '@{dname}' must be the bare name imported from `pyspec` (no attribute access).",
+                    dec,
+                )
             elif dname == "lean_spec" and isinstance(dec, ast.Call):
                 self._err(
                     "E_SOUNDNESS",
                     "`@lean_spec` takes no arguments; use bare `@lean_spec` on a `@target` function.",
                     dec,
                 )
-            elif dname in {"requires", "ensures"} and isinstance(dec, ast.Call):
-                for a in dec.args:
-                    self._check_contract_expr(a, fn, var_types, var_anns)
+            elif dname in {"requires", "ensures"}:
+                if not (
+                    isinstance(dec, ast.Call)
+                    and len(dec.args) == 1
+                    and isinstance(dec.args[0], ast.Lambda)
+                    and all(
+                        kw.arg == "label"
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                        for kw in dec.keywords
+                    )
+                ):
+                    self._err(
+                        "E_SOUNDNESS",
+                        f"`@{dname}` must be `@{dname}(lambda ...: ..., label=\"...\")`: exactly one positional "
+                        "lambda and at most a literal `label=` keyword.",
+                        dec,
+                    )
+                    for a in [*(dec.args if isinstance(dec, ast.Call) else []), *(
+                        kw.value for kw in (dec.keywords if isinstance(dec, ast.Call) else [])
+                    )]:
+                        self._check_expr(a, var_types, var_anns, frozenset(), in_contract=True)
+                    continue
+                self._check_contract_expr(
+                    dec.args[0], fn, var_types, var_anns, is_post=dname == "ensures"
+                )
 
         if "inductive" in dec_names:
             self._check_inductive_def(fn)
@@ -838,8 +1318,49 @@ class _Stage2Analyzer:
         fn: ast.FunctionDef,
         param_types: dict[str, str],
         param_anns: dict[str, ast.expr | None],
+        *,
+        is_post: bool,
     ) -> None:
         if isinstance(expr, ast.Lambda):
+            # The lowering binds contract lambda parameters to the function's parameters (and the
+            # result) by position, while CPython calls the predicate positionally too; demanding
+            # identical names keeps free variables in the body from meaning different things.
+            largs = expr.args
+            fn_names = [a.arg for a in (fn.args.posonlyargs + fn.args.args)]
+            lam_names = [a.arg for a in largs.args]
+            if (
+                largs.posonlyargs
+                or largs.vararg
+                or largs.kwarg
+                or largs.kwonlyargs
+                or largs.defaults
+                or any(d is not None for d in largs.kw_defaults)
+            ):
+                self._err(
+                    "E_SOUNDNESS",
+                    "Contract lambdas may only take plain positional parameters (no defaults, `*`, `**`, `/`).",
+                    expr,
+                )
+            expected_arity = len(fn_names) + (1 if is_post else 0)
+            if len(lam_names) != expected_arity or lam_names[: len(fn_names)] != fn_names:
+                shape = ", ".join([*fn_names, "<result>"] if is_post else fn_names)
+                self._err(
+                    "E_SOUNDNESS",
+                    f"Contract lambda parameters must be exactly ({shape}) in the order of '{fn.name}'s "
+                    f"parameters (got ({', '.join(lam_names)})).",
+                    expr,
+                )
+            elif is_post:
+                res_name = "res" if "res" not in fn_names else "__pyspec_result"
+                if lam_names[-1] != res_name and any(
+                    isinstance(n, ast.Name) and n.id == res_name for n in ast.walk(expr.body)
+                ):
+                    self._err(
+                        "E_SOUNDNESS",
+                        f"`@ensures` body refers to '{res_name}', which the generated Lean binds to the "
+                        f"result; name the result parameter '{res_name}' or rename the referenced variable.",
+                        expr,
+                    )
             env = dict(param_types)
             anns = dict(param_anns)
             fn_param_types = [param_types.get(a.arg, "unknown") for a in fn.args.args]
@@ -1274,10 +1795,15 @@ class _Stage2Analyzer:
                 return
             if lhs_t == "bool" or rhs_t == "bool":
                 self._err("E_BOOL_INT", "Arithmetic augmented assignment on `bool` is banned.", stmt)
-            if lhs_t in CONTAINER_BASES or rhs_t in CONTAINER_BASES:
+            elif lhs_t in CONTAINER_BASES or rhs_t in CONTAINER_BASES or not (
+                lhs_t == "int" or (lhs_t == "str" and isinstance(stmt.op, ast.Add))
+            ):
+                # `+=` on a list (even one typed as `Sequence`/`Optional`/unknown) mutates it in place
+                # via `__iadd__`, aliasing visible to callers; only plain `int` (and `str +=`) is pure.
                 self._err(
                     "E_MUTATION",
-                    f"In-place container augmented assignment on '{lhs_name}' is banned in pure immutable pyspec; use `{lhs_name} = {lhs_name} + ...` instead.",
+                    f"Augmented assignment on '{lhs_name}' is only allowed on `int` variables (and `+=` on "
+                    f"`str`); use `{lhs_name} = {lhs_name} + ...` instead.",
                     stmt,
                 )
             self._check_expr(stmt.value, var_types, var_anns, bounds, in_contract=in_contract)
@@ -1342,13 +1868,14 @@ class _Stage2Analyzer:
                 case_types = dict(var_types)
                 case_anns = dict(var_anns)
                 self._check_match_pattern(case.pattern, subj_t, subj_ann, case_types, case_anns)
+                case_bounds = _drop_bounds_mentioning(bounds, _bound_names(case.pattern))
                 if case.guard is not None:
-                    self._check_condition(case.guard, case_types, case_anns, bounds, in_contract=in_contract)
+                    self._check_condition(case.guard, case_types, case_anns, case_bounds, in_contract=in_contract)
                 self._check_block(
                     case.body,
                     case_types,
                     case_anns,
-                    bounds,
+                    case_bounds,
                     ret_type,
                     in_loop=in_loop,
                     in_contract=in_contract,
@@ -1526,6 +2053,11 @@ class _Stage2Analyzer:
         if isinstance(expr, ast.Constant):
             if isinstance(expr.value, float):
                 self._err("E_TYPE", "Floating-point literals are not supported in pyspec.", expr)
+            elif isinstance(expr.value, str):
+                try:
+                    expr.value.encode("utf-8")
+                except UnicodeEncodeError:
+                    self._err("E_TYPE", "String literals must be valid Unicode (no lone surrogates).", expr)
             return
         if isinstance(expr, ast.Name):
             if expr.id in BANNED_CALLS:
@@ -1545,7 +2077,14 @@ class _Stage2Analyzer:
                     expr,
                 )
                 return
-            self._check_expr(expr.body, var_types, var_anns, bounds, in_contract=True)
+            lam_bound = {a.arg for a in expr.args.args}
+            self._check_expr(
+                expr.body,
+                var_types,
+                var_anns,
+                _drop_bounds_mentioning(bounds, lam_bound),
+                in_contract=True,
+            )
             return
         if isinstance(expr, ast.Starred):
             self._err("E_SOUNDNESS", "Starred unpacking is not supported in pyspec.", expr)
@@ -1567,6 +2106,37 @@ class _Stage2Analyzer:
                     )
                 self._check_expr(expr.func.value, var_types, var_anns, bounds, in_contract=in_contract)
             cname = _decorator_name(expr.func)
+            if (
+                isinstance(expr.func, ast.Name)
+                and cname not in BANNED_CALLS
+                and cname not in self.oracle_only
+                and cname not in BANNED_TYPES
+                and cname not in self.func_defs
+                and cname not in self.dataclasses
+                and cname not in PYSPEC_RESERVED_NAMES
+                and cname not in _CALLABLE_BUILTINS
+            ):
+                # The lowering passes unknown names through to Lean verbatim inside formulas, where they
+                # would resolve to unrelated Lean constants (`id`, `hash`, ...).
+                self._err(
+                    "E_SOUNDNESS",
+                    f"Call to unknown function '{cname}(...)'; only module functions, frozen dataclasses, "
+                    "pyspec helpers and `len`/`abs`/`min`/`max`/`str`/`range`/`list`/`all`/`any` are callable.",
+                    expr,
+                )
+            if (
+                cname == "str"
+                and in_contract
+                and len(expr.args) == 1
+                and self._infer_expr_type(expr.args[0], var_types) != "int"
+            ):
+                # Inside formulas the lowering cannot always see a `bool` argument's type and would emit
+                # Lean's `toString` (`"true"`) instead of CPython's `"True"`.
+                self._err(
+                    "E_SOUNDNESS",
+                    "`str(...)` inside contracts is only supported on `int` arguments.",
+                    expr,
+                )
             if cname in BANNED_CALLS:
                 self._err("E_SOUNDNESS", f"Call to '{cname}(...)' is banned in pyspec.", expr)
             elif isinstance(expr.func, ast.Name) and expr.func.id in self.oracle_only:
@@ -1582,10 +2152,40 @@ class _Stage2Analyzer:
                     expr,
                 )
             ho_pred = cname in {"forall", "exists", "count_p", "exists_in_range", "forall_in_range"}
-            for arg in expr.args:
-                self._check_expr(arg, var_types, var_anns, bounds, in_contract=in_contract or ho_pred)
-            for kw in expr.keywords:
-                self._check_expr(kw.value, var_types, var_anns, bounds, in_contract=in_contract)
+            is_quant = isinstance(expr.func, ast.Name) and cname in {"forall", "exists"}
+            if is_quant:
+                # `forall`/`exists` bodies are never executed by CPython (they build a `Prop`).
+                self._prop_depth += 1
+            try:
+                if (
+                    isinstance(expr.func, ast.Name)
+                    and cname == "implies"
+                    and len(expr.args) == 2
+                    and self._prop_depth > 0
+                ):
+                    # Inside a non-executable quantifier body, `implies(0 <= i < len(xs), ... xs[i] ...)`
+                    # guards the consequent (CPython never evaluates it; Lean reads it as `→`).
+                    guard, body = expr.args
+                    self._check_expr(guard, var_types, var_anns, bounds, in_contract=True)
+                    body_bounds = bounds
+                    pos = extract_pos_array_guard(guard)
+                    if pos is not None:
+                        body_bounds = body_bounds | {(ast.dump(pos[0]), ast.dump(pos[1]))}
+                    self._check_expr(body, var_types, var_anns, body_bounds, in_contract=True)
+                elif is_quant:
+                    # `forall(T1, ..., Tn, lambda x1, ..., xn: body)`: leading arguments are types.
+                    for arg in expr.args[:-1]:
+                        self._check_type_annotation(arg)
+                    for arg in expr.args[-1:]:
+                        self._check_expr(arg, var_types, var_anns, bounds, in_contract=True)
+                else:
+                    for arg in expr.args:
+                        self._check_expr(arg, var_types, var_anns, bounds, in_contract=in_contract or ho_pred)
+                for kw in expr.keywords:
+                    self._check_expr(kw.value, var_types, var_anns, bounds, in_contract=in_contract)
+            finally:
+                if is_quant:
+                    self._prop_depth -= 1
             return
         if isinstance(expr, ast.BinOp):
             self._check_expr(expr.left, var_types, var_anns, bounds, in_contract=in_contract)
@@ -1628,18 +2228,53 @@ class _Stage2Analyzer:
                 self._err("E_BOOL_INT", "Unary arithmetic on `bool` is banned.", expr)
             if isinstance(expr.op, ast.Not) and ot == "int":
                 self._err("E_BOOL_INT", "Logical `not` on `int` is banned; compare explicitly.", expr)
+            if isinstance(expr.op, ast.Invert) and ot != "Prop":
+                # CPython's `~True == -2` / `~False == -1` are both truthy, while Lean reads `~` as `¬`.
+                self._err(
+                    "E_BOOL_INT",
+                    "`~` is only allowed on non-executable `Prop` formulas (`forall`/`exists`/`@inductive`/"
+                    "`-> Prop` specs); use `not` for `bool`.",
+                    expr,
+                )
             return
         if isinstance(expr, ast.BoolOp):
-            for v in expr.values:
-                self._check_expr(v, var_types, var_anns, bounds, in_contract=in_contract)
+            # Short-circuit evaluation makes earlier operands guard later ones:
+            # `0 <= i and i < len(xs) and xs[i] ...` / `i < 0 or i >= len(xs) or xs[i] ...`.
+            is_and = isinstance(expr.op, ast.And)
+            extract = extract_pos_array_guard if is_and else extract_neg_array_guard
+            cur_bounds = bounds
+            for k, v in enumerate(expr.values):
+                self._check_expr(v, var_types, var_anns, cur_bounds, in_contract=in_contract)
                 vt = self._infer_expr_type(v, var_types)
                 if vt == "int":
                     self._err("E_BOOL_INT", "Boolean operator on `int` is banned.", v)
+                candidates: list[ast.expr] = [v]
+                if k >= 1:
+                    candidates.append(ast.BoolOp(op=expr.op, values=[expr.values[k - 1], v]))
+                for cand in candidates:
+                    guard = extract(cand)
+                    if guard is not None:
+                        cur_bounds = cur_bounds | {(ast.dump(guard[0]), ast.dump(guard[1]))}
+                if is_and:
+                    eq = _len_equation(v)
+                    if eq is not None:
+                        cur_bounds = cur_bounds | {("LEN=" + ast.dump(eq[1]), ast.dump(eq[0]))}
             return
         if isinstance(expr, ast.Compare):
             self._check_expr(expr.left, var_types, var_anns, bounds, in_contract=in_contract)
             prev_t = self._infer_expr_type(expr.left, var_types)
+            prev_node = expr.left
             for op, comp in zip(expr.ops, expr.comparators):
+                if isinstance(op, (ast.Is, ast.IsNot)) and not any(
+                    isinstance(side, ast.Constant) and side.value is None for side in (prev_node, comp)
+                ):
+                    # Identity is not value equality in CPython, but the lowering emits `=` / `≠`.
+                    self._err(
+                        "E_SOUNDNESS",
+                        "`is` / `is not` are only allowed against the literal `None`; use `==` / `!=`.",
+                        expr,
+                    )
+                prev_node = comp
                 self._check_expr(comp, var_types, var_anns, bounds, in_contract=in_contract)
                 cur_t = self._infer_expr_type(comp, var_types)
                 if isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
@@ -1684,10 +2319,12 @@ class _Stage2Analyzer:
                 self._check_expr(expr.slice, var_types, var_anns, bounds, in_contract=in_contract)
                 if self._infer_expr_type(expr.slice, var_types) == "bool":
                     self._err("E_BOOL_INT", "Indexing with `bool` is banned.", expr.slice)
-                elif not in_contract and not self._is_total_subscript(expr, var_anns, bounds):
+                elif not self._is_total_subscript(expr, var_anns, bounds):
+                    # Also enforced inside contracts: CPython wraps negative indices and raises out of
+                    # range, while the generated Lean reads `xs[Int.toNat i]!` (clamped / default).
                     self._err(
                         "E_PARTIAL",
-                        "Unguarded subscript indexing `xs[i]` is banned in pyspec; use `get_opt(xs, i)`, `get_or(xs, i, default)`, or guard with `0 <= i < len(xs)` / `for i in range(len(xs))`.",
+                        "Unguarded subscript indexing `xs[i]` is banned in pyspec; use `get_opt(xs, i)`, `get_or(xs, i, default)`, or guard with `0 <= i < len(xs)` (`if`, ternary, `and`-chain, or `implies(...)` inside `forall`/`exists`) / `for i in range(len(xs))`.",
                         expr,
                     )
             return
@@ -1699,6 +2336,7 @@ class _Stage2Analyzer:
             if gen.is_async or not isinstance(gen.target, ast.Name):
                 self._err("E_CONTROL_FLOW", "List comprehension target must be a single variable name.", expr)
                 return
+            self._check_comp_target_fresh(gen)
             self._check_expr(gen.iter, var_types, var_anns, bounds, in_contract=in_contract)
             is_range = (
                 isinstance(gen.iter, ast.Call)
@@ -1715,11 +2353,11 @@ class _Stage2Analyzer:
             anns = dict(var_anns)
             env[gen.target.id] = elem_t
             anns[gen.target.id] = elem_ann
-            comp_bounds = bounds
-            range_arr = extract_range_len_guard(gen.iter)
+            comp_bounds = _drop_bounds_mentioning(bounds, {gen.target.id})
+            range_arr = _range_guard_array(gen.iter, bounds)
             if range_arr is not None:
                 idx_node = ast.Name(id=gen.target.id, ctx=ast.Load())
-                comp_bounds = comp_bounds | {(ast.dump(range_arr), ast.dump(idx_node))}
+                comp_bounds = comp_bounds | {(range_arr, ast.dump(idx_node))}
             for cond in gen.ifs:
                 self._check_condition(cond, env, anns, comp_bounds, in_contract=in_contract)
             self._check_expr(expr.elt, env, anns, comp_bounds, in_contract=in_contract)
@@ -1728,8 +2366,14 @@ class _Stage2Analyzer:
             env = dict(var_types)
             anns = dict(var_anns)
             for gen in expr.generators:
+                self._check_comp_target_fresh(gen)
                 self._check_expr(gen.iter, env, anns, bounds, in_contract=in_contract)
+                outer_bounds = bounds
+                bounds = _drop_bounds_mentioning(bounds, _bound_names(gen.target))
                 if isinstance(gen.target, ast.Name):
+                    range_arr = _range_guard_array(gen.iter, outer_bounds)
+                    if range_arr is not None:
+                        bounds = bounds | {(range_arr, ast.dump(ast.Name(id=gen.target.id, ctx=ast.Load())))}
                     is_range = (
                         isinstance(gen.iter, ast.Call)
                         and isinstance(gen.iter.func, ast.Name)
@@ -1752,6 +2396,19 @@ class _Stage2Analyzer:
         for child in ast.iter_child_nodes(expr):
             if isinstance(child, ast.expr):
                 self._check_expr(child, var_types, var_anns, bounds, in_contract=in_contract)
+
+    def _check_comp_target_fresh(self, gen: ast.comprehension) -> None:
+        """`[... for i in range(i)]`: CPython evaluates `range(i)` in the outer scope, but generated
+        quantifier/loop binders would capture the bound, so the target must not occur in its iterable."""
+        targets = _bound_names(gen.target)
+        used = {n.id for n in ast.walk(gen.iter) if isinstance(n, ast.Name)}
+        clash = sorted(targets & used)
+        if clash:
+            self._err(
+                "E_SOUNDNESS",
+                f"Comprehension variable '{clash[0]}' also occurs in its own iterable; rename it.",
+                gen.target,
+            )
 
     def _infer_expr_type(self, expr: ast.expr, var_types: dict[str, str]) -> str:
         if isinstance(expr, ast.Constant):
@@ -1931,7 +2588,44 @@ def check_ast(source: str) -> tuple[list[CheckError], dict[str, FunctionEffects]
             {},
         )
     analyzer = _Stage2Analyzer(tree)
-    return analyzer.run()
+    errors, effects = analyzer.run()
+    errors.extend(_ignore_comment_errors(source, tree, analyzer.oracle_only))
+    return errors, effects
+
+
+def _ignore_comment_errors(source: str, tree: ast.Module, oracle_only: set[str]) -> list[CheckError]:
+    """Reject type-checker suppression comments (`# ty: ignore[...]`, `# type: ignore`, ...).
+
+    Stage 1 runs `ty` with `respect-type-ignore-comments=false`, but rule-scoped `# ty: ignore[rule]`
+    comments are still honoured, which would let a spec silence exactly the diagnostics (unresolved
+    references, unsound returns, ...) that keep CPython and Lean in agreement. Python-only `@oracle`
+    bodies are exempt (they are never transpiled).
+    """
+    exempt: list[tuple[int, int]] = []
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef) and stmt.name in oracle_only:
+            first = min([stmt.lineno, *(d.lineno for d in stmt.decorator_list)])
+            exempt.append((first, stmt.end_lineno or stmt.lineno))
+    errors: list[CheckError] = []
+    try:
+        tokens = list(tokenize.generate_tokens(StringIO(source).readline))
+    except (tokenize.TokenError, SyntaxError):
+        return errors
+    for tok in tokens:
+        if tok.type != tokenize.COMMENT or not _IGNORE_COMMENT_RE.search(tok.string):
+            continue
+        line = tok.start[0]
+        if any(lo <= line <= hi for lo, hi in exempt):
+            continue
+        errors.append(
+            CheckError(
+                code="E_SOUNDNESS",
+                message="Type-checker suppression comments (`# ty: ignore`, `# type: ignore`, ...) are banned in pyspec.",
+                line=line,
+                col=tok.start[1],
+            )
+        )
+    return errors
 
 
 TY_STRICT_RULES: tuple[str, ...] = (
@@ -2017,6 +2711,16 @@ def run_stage1_typecheck(
     proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
     if proc.returncode == 0:
         return []
+    if proc.returncode != 1:
+        # `ty` exits 1 when it reports diagnostics; anything else (crash, signal, invalid
+        # configuration) must fail closed rather than be filtered like ordinary diagnostics.
+        output = (proc.stdout + "\n" + proc.stderr).strip()
+        return [
+            CheckError(
+                code="E_STAGE1_TYPE",
+                message=f"`ty` exited abnormally (exit code {proc.returncode}): {output or '<no output>'}",
+            )
+        ]
 
     allow_empty = allowed_empty_body_lines or set()
     errors: list[CheckError] = []

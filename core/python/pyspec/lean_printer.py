@@ -110,6 +110,7 @@ LEAN_RESERVED_KEYWORDS: frozenset[str] = frozenset(
     {
         "abbrev",
         "admit",
+        "at",
         "attribute",
         "axiom",
         "break",
@@ -183,10 +184,15 @@ LEAN_RESERVED_KEYWORDS: frozenset[str] = frozenset(
         "universe",
         "unless",
         "unsafe",
+        "using",
         "variable",
         "where",
         "while",
         "with",
+        # Unicode letters that are valid Python identifiers but Lean binder/quantifier tokens.
+        "λ",
+        "Π",
+        "Σ",
     }
 )
 
@@ -549,10 +555,16 @@ def _print_stmts(stmts: list[LeanStmt], indent: int, defined: set[str]) -> list[
                         arm_lines.append(f"{pad}  {bind} {rename[name]}")
                     arm_lines.extend(_print_stmts(body, indent + 2, set(defined) | captures))
                     out.extend(arm_lines or [f"{pad}  pure ()"])
-            case LSWhile(cond, measure, body):
-                out.append(f"{pad}while {print_expr(cond)}")
-                out.append(f"{pad}  decreasing Int.toNat ({print_expr(measure)})")
-                out.append(f"{pad}do")
+            case LSWhile(cond, variants, body):
+                if variants:
+                    # Optional proof hint for `vcgen`'s total-correctness loop rule; never checked
+                    # at definition time (a `while` loop is verified for partial correctness).
+                    (measure,) = variants
+                    out.append(f"{pad}while {print_expr(cond)}")
+                    out.append(f"{pad}  decreasing Int.toNat ({print_expr(measure)})")
+                    out.append(f"{pad}do")
+                else:
+                    out.append(f"{pad}while {print_expr(cond)} do")
                 out.extend(_print_stmts(body, indent + 2, set(defined)) or [f"{pad}  pure ()"])
             case LSReturn(val):
                 out.append(f"{pad}return {print_expr(val)}")
@@ -817,6 +829,7 @@ def print_types_module(
     if doc:
         docs = doc.replace("/-", "/ -").replace("-/", "- /")
         parts.extend(["/-!", docs, "-/", ""])
+    parts.extend(["set_option autoImplicit false", ""])
     if namespace:
         parts.append(f"namespace {_qualified(namespace)}")
     for decl in data:
@@ -841,6 +854,8 @@ def print_module(
     if m.doc:
         docs = m.doc.replace("/-", "/ -").replace("-/", "- /")
         parts.extend(["/-!", docs, "-/", ""])
+    # Unbound identifiers must be errors, never implicitly quantified constructor/def arguments.
+    parts.extend(["set_option autoImplicit false", ""])
     if intrinsic:
         parts.extend(["set_option experimental.intrinsic true", ""])
     if m.name:

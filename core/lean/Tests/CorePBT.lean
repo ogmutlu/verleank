@@ -121,16 +121,27 @@ def main : IO Unit := do
             .LEApply (.PrimCtor "Pair.mk" #[1, 0]) #[.LEVar "x", .LEVar "y"]])], #[], "", ""⟩
         let args : List Val := [.vInt x, .vInt y]
         (evalLeanFunc emptyFnEnv bad args == evalPyFunc emptyFnEnv pf args) = true),
-    checkPropIO "TranspilerCore: measured while re-evaluates its condition after rebinding"
-      (∀ (n : Int) (xs : Array Int),
+    checkPropIO "TranspilerCore: while (with or without variant) re-evaluates its condition and iterates exactly"
+      (∀ (n : Int) (xs : Array Int) (hinted : Bool),
         let pf : PyFunc := ⟨"loop", #[⟨"n", .PTInt⟩, ⟨"xs", .PTList .PTInt⟩], .PTInt, #[
           .PSLet "acc" (.PEInt 0),
-          .PSWhile (.PECmp .CmpGt (.PEVar "n") (.PEInt 0)) (.PEVar "n") #[
+          .PSWhile (.PECmp .CmpGt (.PEVar "n") (.PEInt 0)) (if hinted then #[.PEVar "n"] else #[]) #[
             .PSLet "acc" (.PEBinOp .OpAdd (.PEVar "acc") (.PEApply .PrimGetOr #[.PEVar "xs", .PEInt 0, .PEInt 0])),
             .PSLet "n" (.PEBinOp .OpSub (.PEVar "n") (.PEInt 1))],
           .PSReturn (.PEVar "acc")], #[], "", ""⟩
         let args : List Val := [.vInt (n % 8), toValArray xs]
-        (evalLeanFunc emptyFnEnv (transpile_func_spec pf) args == evalPyFunc emptyFnEnv pf args) = true),
+        (evalLeanFunc emptyFnEnv (transpile_func_spec pf) args == evalPyFunc emptyFnEnv pf args &&
+          evalPyFunc emptyFnEnv pf args == .vInt ((n % 8) * xs.getD 0 0)) = true),
+    checkPropIO "TranspilerCore: a bogus (non-decreasing) variant does not change while semantics"
+      (∀ (n : Int),
+        let body (vs : Array PyExpr) : PyFunc := ⟨"count", #[⟨"n", .PTInt⟩], .PTInt, #[
+          .PSLet "i" (.PEInt 0),
+          .PSWhile (.PECmp .CmpLt (.PEVar "i") (.PEVar "n")) vs #[
+            .PSLet "i" (.PEBinOp .OpAdd (.PEVar "i") (.PEInt 1))],
+          .PSReturn (.PEVar "i")], #[], "", ""⟩
+        let args : List Val := [.vInt (n % 8)]
+        (evalPyFunc emptyFnEnv (body #[.PEInt 7]) args == evalPyFunc emptyFnEnv (body #[]) args &&
+          evalPyFunc emptyFnEnv (body #[]) args == .vInt (n % 8)) = true),
     checkPropIO "TranspilerCore: contract lowering retains quantifiers and comparisons"
       (∀ limit : Int,
         let body := LogicExpr.LogicBind "forall" #[⟨"n", .PTInt⟩] true

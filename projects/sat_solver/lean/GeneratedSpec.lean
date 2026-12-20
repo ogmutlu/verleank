@@ -14,6 +14,8 @@ All algorithmic details (naive DPLL, trail-based backtracking, propagation, heur
 live downstream in Lean `Impl.lean` / `Proof.lean`, free to pick any valid model.
 -/
 
+set_option autoImplicit false
+
 namespace GeneratedSpec
 
 open SpecCore GeneratedTypes

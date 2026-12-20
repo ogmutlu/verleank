@@ -2,6 +2,8 @@
 Shared algebraic data types generated from `spec/spec.py` (LOCKED TCB).
 -/
 
+set_option autoImplicit false
+
 namespace GeneratedTypes
 
 /-- Boolean literal over 0-based variable index `var`, negated iff `neg` is True. -/

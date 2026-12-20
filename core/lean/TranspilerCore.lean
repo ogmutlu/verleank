@@ -10,6 +10,8 @@ This module is simultaneously:
    mechanically proves big-step semantic preservation directly on the generated Lean definitions.
 -/
 
+set_option autoImplicit false
+
 namespace TranspilerCore
 
 open SpecCore
@@ -109,7 +111,7 @@ inductive PyStmt where
   | PSForRange (var : String) (lo : PyExpr) (hi : PyExpr) (body : Array (PyStmt))
   | PSForElem (var : String) (items : PyExpr) (body : Array (PyStmt))
   | PSMatch (subject : PyExpr) (arms : Array ((PyPattern × Array (PyStmt))))
-  | PSWhile (cond : PyExpr) (measure : PyExpr) (body : Array (PyStmt))
+  | PSWhile (cond : PyExpr) (variants : Array (PyExpr)) (body : Array (PyStmt))
   | PSReturn (val : PyExpr)
   deriving Repr, BEq
 
@@ -219,7 +221,7 @@ inductive LeanStmt where
   | LSForRange (var : String) (lo : LeanExpr) (hi : LeanExpr) (body : Array (LeanStmt))
   | LSForElem (var : String) (items : LeanExpr) (body : Array (LeanStmt))
   | LSMatch (subject : LeanExpr) (arms : Array ((PyPattern × Array (LeanStmt))))
-  | LSWhile (cond : LeanExpr) (measure : LeanExpr) (body : Array (LeanStmt))
+  | LSWhile (cond : LeanExpr) (variants : Array (LeanExpr)) (body : Array (LeanStmt))
   | LSReturn (val : LeanExpr)
   deriving Repr, BEq
 
@@ -351,8 +353,8 @@ def lower_stmt_spec (s : PyStmt) : LeanStmt := Id.run do
     return (LeanStmt.LSForElem (var) ((lower_expr_spec (items))) (((body).attach.map (fun ⟨bs, _⟩ => (lower_stmt_spec (bs))))))
   | (PyStmt.PSMatch (subject) (arms)) =>
     return (LeanStmt.LSMatch ((lower_expr_spec (subject))) (((arms).attach.map (fun ⟨arm, _⟩ => ((arm).1, (((arm).2).attach.map (fun ⟨bs, _⟩ => (lower_stmt_spec (bs)))))))))
-  | (PyStmt.PSWhile (cond) (measure) (body)) =>
-    return (LeanStmt.LSWhile ((lower_expr_spec (cond))) ((lower_expr_spec (measure))) (((body).attach.map (fun ⟨bs, _⟩ => (lower_stmt_spec (bs))))))
+  | (PyStmt.PSWhile (cond) (variants) (body)) =>
+    return (LeanStmt.LSWhile ((lower_expr_spec (cond))) (((variants).attach.map (fun ⟨measure, _⟩ => (lower_expr_spec (measure))))) (((body).attach.map (fun ⟨bs, _⟩ => (lower_stmt_spec (bs))))))
   | (PyStmt.PSReturn (val)) =>
     return (LeanStmt.LSReturn ((lower_expr_spec (val))))
 termination_by sizeOf (s)

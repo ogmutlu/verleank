@@ -812,9 +812,10 @@ def _ser_py_expr(e: PyExpr) -> str:
 
 def _ser_py_stmt(s: PyStmt) -> str:
     match s:
-        case PSWhile(cond, measure, body):
+        case PSWhile(cond, variants, body):
             statements = ", ".join(_ser_py_stmt(st) for st in body)
-            return f"(PyStmt.PSWhile {_ser_py_expr(cond)} {_ser_py_expr(measure)} #[{statements}])"
+            measures = ", ".join(_ser_py_expr(v) for v in variants)
+            return f"(PyStmt.PSWhile {_ser_py_expr(cond)} #[{measures}] #[{statements}])"
         case PSForElem(var, items, body):
             statements = ", ".join(_ser_py_stmt(st) for st in body)
             return f"(PyStmt.PSForElem {_lean_str(var)} {_ser_py_expr(items)} #[{statements}])"
@@ -968,9 +969,10 @@ def _ser_lean_expr(e: LeanExpr) -> str:
 
 def _ser_lean_stmt(s: LeanStmt) -> str:
     match s:
-        case LSWhile(cond, measure, body):
+        case LSWhile(cond, variants, body):
             statements = ", ".join(_ser_lean_stmt(st) for st in body)
-            return f"(LeanStmt.LSWhile {_ser_lean_expr(cond)} {_ser_lean_expr(measure)} #[{statements}])"
+            measures = ", ".join(_ser_lean_expr(v) for v in variants)
+            return f"(LeanStmt.LSWhile {_ser_lean_expr(cond)} #[{measures}] #[{statements}])"
         case LSForElem(var, items, body):
             statements = ", ".join(_ser_lean_stmt(st) for st in body)
             return f"(LeanStmt.LSForElem {_lean_str(var)} {_ser_lean_expr(items)} #[{statements}])"
@@ -1231,6 +1233,26 @@ assert response.name == 'Mixed'
             cwd=tmp_path, check=False, capture_output=True, text=True, timeout=30,
         )
         assert run.returncode == 0, run.stderr + run.stdout
+
+
+def test_while_without_variant_compiles_and_evaluates_in_lean() -> None:
+    src = """
+def collatz_steps(n: int) -> int:
+    steps: int = 0
+    while n > 1:
+        if fmod(n, 2) == 0:
+            n = fdiv(n, 2)
+        else:
+            n = 3 * n + 1
+        steps = steps + 1
+    return steps
+"""
+    lean = transpile_source("from pyspec.predicates import fdiv, fmod\n" + src, namespace="Loops")
+    assert "while" in lean
+    assert "decreasing" not in lean
+    assert "partial" not in lean
+    got = _run_lean_eval_lines(lean + "#eval Loops.collatz_steps_spec 27\n")
+    assert got == ["111"]
 
 
 def test_verified_recursive_variant_compiles_and_evaluates_in_lean() -> None:

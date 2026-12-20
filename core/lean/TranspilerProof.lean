@@ -14,7 +14,9 @@ Mechanically proves compiler soundness and big-step semantic preservation direct
 3. **`lower_stmt_preserves_semantics`**, **`lower_stmts_preserves_semantics`**, and
    **`transpile_func_preserves_semantics`**: Full big-step semantic preservation for all 7 pure total
    `PyStmt` constructors (`PSLet`, `PSIf`, `PSForRange`, `PSForElem`, `PSMatch`, `PSWhile`, `PSReturn`)
-   and whole functions in pure total Lean 4.
+   and whole functions in pure total Lean 4. `while` is modelled by `execWhile` (Lean's own
+   `Loop.forIn` least fixpoint, independent of the optional variant; see `execWhile_unfold`), so
+   loops are covered for partial correctness with or without a `variant(...)` hint.
 -/
 
 namespace TranspilerProof
@@ -371,23 +373,42 @@ private def execForElements (step : Env → StmtOutcome) (var : String) : List V
       | .ret v => .ret v
       | .cont env' => execForElements step var xs env'
 
-private def rankOf : Val → Nat
-  | .vInt v => v.toNat
-  | _ => 0
+/-- One iteration of a `while` loop over the loop state (`.ret` only ever leaves the loop). -/
+private def whileBody (test : Env → Val) (step : Env → StmtOutcome) :
+    StmtOutcome → Id (ForInStep StmtOutcome)
+  | .ret v => pure (.done (.ret v))
+  | .cont env =>
+    if matchesBool (test env) true then
+      match step env with
+      | .ret v => pure (.done (.ret v))
+      | .cont env' => pure (.yield (.cont env'))
+    else
+      pure (.done (.cont env))
 
-private def execMeasuredWhile (test : Env → Val) (step : Env → StmtOutcome) (rank : Env → Nat)
-    (env : Env) : StmtOutcome :=
-  if matchesBool (test env) true then
-    match step env with
-    | .ret v => .ret v
-    | .cont env' =>
-      if _h : rank env' < rank env then
-        execMeasuredWhile test step rank env'
+/-- Unbounded `while` semantics, independent of any `variant(...)` measure.
+
+It is `Lean.Loop.forIn` — the least fixpoint `repeatM` that a printed `while ... do` elaborates
+to — so a terminating loop has exactly its iterated result (`execWhile_unfold`), and a
+non-terminating one denotes the unspecified bottom value (partial correctness). -/
+def execWhile (test : Env → Val) (step : Env → StmtOutcome) (env : Env) : StmtOutcome :=
+  Id.run (Lean.Loop.forIn {} (StmtOutcome.cont env) fun _ st => whileBody test step st)
+
+/-- Adequacy of the loop model: `execWhile` satisfies the operational unfolding of Python's `while`. -/
+theorem execWhile_unfold (test : Env → Val) (step : Env → StmtOutcome) (env : Env) :
+    execWhile test step env =
+      if matchesBool (test env) true then
+        match step env with
+        | .ret v => .ret v
+        | .cont env' => execWhile test step env'
       else
-        .cont env'
-  else
-    .cont env
-termination_by rank env
+        .cont env := by
+  unfold execWhile
+  rw [Lean.Loop.forIn_eq_of_monadTail]
+  by_cases h : matchesBool (test env) true
+  · simp only [whileBody, h, ite_true]
+    cases step env <;> rfl
+  · simp only [whileBody, h]
+    rfl
 
 private abbrev Bindings := List (String × Val)
 
@@ -461,10 +482,8 @@ def evalPyStmt (fnEnv : FnEnv) (env : Env) (s : PyStmt) : StmtOutcome :=
       | _ => .cont env
   | .PSMatch subject arms =>
       evalPyArms fnEnv env (evalPyExpr fnEnv env subject) arms.toList
-  | .PSWhile cond measure body =>
-      execMeasuredWhile (fun e => evalPyExpr fnEnv e cond)
-        (fun e => evalPyStmts fnEnv e body.toList)
-        (fun e => rankOf (evalPyExpr fnEnv e measure)) env
+  | .PSWhile cond _ body =>
+      execWhile (fun e => evalPyExpr fnEnv e cond) (fun e => evalPyStmts fnEnv e body.toList) env
   | .PSReturn val => .ret (evalPyExpr fnEnv env val)
 termination_by sizeOf s
 decreasing_by
@@ -524,10 +543,8 @@ def evalLeanStmt (fnEnv : FnEnv) (env : Env) (s : LeanStmt) : StmtOutcome :=
       | _ => .cont env
   | .LSMatch subject arms =>
       evalLeanArms fnEnv env (evalLeanExpr fnEnv env subject) arms.toList
-  | .LSWhile cond measure body =>
-      execMeasuredWhile (fun e => evalLeanExpr fnEnv e cond)
-        (fun e => evalLeanStmts fnEnv e body.toList)
-        (fun e => rankOf (evalLeanExpr fnEnv e measure)) env
+  | .LSWhile cond _ body =>
+      execWhile (fun e => evalLeanExpr fnEnv e cond) (fun e => evalLeanStmts fnEnv e body.toList) env
   | .LSReturn val => .ret (evalLeanExpr fnEnv env val)
 termination_by sizeOf s
 decreasing_by
@@ -673,20 +690,17 @@ theorem lower_stmt_preserves_semantics (fnEnv : FnEnv) (env : Env) (s : PyStmt) 
       rw [hinner, array_attach_map_eq arms (fun arm => (arm.1, arm.2.map lower_stmt_spec)), Array.toList_map]
     simp only [Id.run, id_pure_eq, evalLeanStmt, evalPyStmt, lower_expr_preserves_semantics, hmap]
     exact evalLeanArms_map fnEnv arms.toList harms env (evalPyExpr fnEnv env subject)
-  | .PSWhile cond measure body =>
+  | .PSWhile cond variants body =>
     have hbd : ∀ st ∈ body.toList, ∀ e, evalLeanStmt fnEnv e (lower_stmt_spec st) = evalPyStmt fnEnv e st :=
       fun st hst e => lower_stmt_preserves_semantics fnEnv e st
     have hcond : (fun e => evalLeanExpr fnEnv e (lower_expr_spec cond)) = (fun e => evalPyExpr fnEnv e cond) :=
       funext fun e => lower_expr_preserves_semantics fnEnv e cond
-    have hmeas : (fun e => rankOf (evalLeanExpr fnEnv e (lower_expr_spec measure))) =
-        (fun e => rankOf (evalPyExpr fnEnv e measure)) :=
-      funext fun e => congrArg rankOf (lower_expr_preserves_semantics fnEnv e measure)
     have hstep : (fun e => evalLeanStmts fnEnv e (body.toList.map lower_stmt_spec)) =
         (fun e => evalPyStmts fnEnv e body.toList) :=
       funext fun e => evalLeanStmts_map fnEnv body.toList hbd e
     unfold lower_stmt_spec
     simp only [Id.run, id_pure_eq, array_attach_map_eq, evalLeanStmt, evalPyStmt,
-      Array.toList_map, hcond, hmeas, hstep]
+      Array.toList_map, hcond, hstep]
   | .PSReturn val =>
     unfold lower_stmt_spec
     simp only [Id.run, id_pure_eq, evalLeanStmt, evalPyStmt, lower_expr_preserves_semantics]

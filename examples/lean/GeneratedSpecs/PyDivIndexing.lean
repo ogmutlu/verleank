@@ -4,6 +4,8 @@ import SpecCore
 Benchmark 5 (Python spec): Total floored division and tail lookup with UInt64 precondition.
 -/
 
+set_option autoImplicit false
+
 namespace GeneratedSpecs.PyDivIndexing
 
 open SpecCore

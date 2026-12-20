@@ -309,6 +309,20 @@ def _resolve_adt_name(raw: str, adt_map: Mapping[str, FFIAdtSpec]) -> str | None
     return None
 
 
+# Maximum nesting depth of recursive ADT values accepted by generated Lean decoders.
+FFI_MAX_ADT_DEPTH = 1000
+
+
+def _option_wire(elem: _WireType, raw: str) -> _WireType:
+    """`Option elem`, rejecting element types whose `none`/`some` Python's single `None` cannot separate."""
+    if isinstance(elem, _WOption) or elem == _WPrim("unit"):
+        raise FFIBuildError(
+            f"FFI type `{raw}` nests `Option` inside `Option` (or wraps `Unit`): Python's `None` cannot "
+            "distinguish `none` from `some none` / `some ()`; use a tagged sum ADT instead."
+        )
+    return _WOption(elem)
+
+
 def parse_ffi_type(raw: str, adt_map: Mapping[str, FFIAdtSpec] | None = None) -> _WireType:
     """Parse a Python or Lean FFI type expression into a compositional `_WireType`."""
     adts = adt_map or {}
@@ -321,7 +335,7 @@ def parse_ffi_type(raw: str, adt_map: Mapping[str, FFIAdtSpec] | None = None) ->
     if len(bar_parts) > 1:
         if len(bar_parts) == 2 and "None" in bar_parts:
             other = bar_parts[0] if bar_parts[1] == "None" else bar_parts[1]
-            return _WOption(parse_ffi_type(other, adts))
+            return _option_wire(parse_ffi_type(other, adts), raw)
         raise FFIBuildError(
             f"Unsupported union type `{raw}` in FFI; declare named tagged sums via `FFIAdtSpec`."
         )
@@ -351,7 +365,7 @@ def parse_ffi_type(raw: str, adt_map: Mapping[str, FFIAdtSpec] | None = None) ->
             if head in ("list", "Sequence"):
                 return _WList(parse_ffi_type(inner, adts))
             if head == "Optional":
-                return _WOption(parse_ffi_type(inner, adts))
+                return _option_wire(parse_ffi_type(inner, adts), raw)
             if head == "tuple":
                 if inner == "()":
                     return _WPrim("unit")
@@ -367,7 +381,7 @@ def parse_ffi_type(raw: str, adt_map: Mapping[str, FFIAdtSpec] | None = None) ->
     if text.startswith("Array ") or text.startswith("Array\t"):
         return _WList(parse_ffi_type(text[5:].strip(), adts))
     if text.startswith("Option ") or text.startswith("Option\t"):
-        return _WOption(parse_ffi_type(text[6:].strip(), adts))
+        return _option_wire(parse_ffi_type(text[6:].strip(), adts), raw)
 
     # Named user ADTs take precedence over legacy built-in `Graph`
     resolved_adt = _resolve_adt_name(text, adts)
@@ -884,11 +898,11 @@ def _emit_lean_dec_scc(
     if use_mutual:
         lines.append("end")
         lines.append("")
-    fuel_expr = (
-        "(c.buf.size - c.pos + 1)"
-        if len(scc) == 1
-        else f"((c.buf.size - c.pos + 1) * {len(scc)})"
-    )
+    # `fuel` bounds the nesting depth of recursive values (each recursive call consumes one unit and
+    # one wire byte). It is additionally capped at `FFI_MAX_ADT_DEPTH` so a crafted request cannot
+    # recurse deep enough to overflow the native C stack; deeper values are a protocol error.
+    remaining = f"(min (c.buf.size - c.pos + 1) {FFI_MAX_ADT_DEPTH})"
+    fuel_expr = remaining if len(scc) == 1 else f"({remaining} * {len(scc)})"
     for name in scc:
         adt = adt_map[name]
         lines.append(
@@ -1458,6 +1472,21 @@ def generate_python_wrapper(spec: FFIModuleSpec, lib_filename: str) -> str:
 
     lines.append("")
 
+    # Python class names must be unique across the ADT closure: two Lean ADTs that share a constructor
+    # short name (e.g. `A.leaf` and `B.leaf`) would otherwise shadow each other in the wrapper.
+    seen_py_names: dict[str, str] = {}
+    for name in em.all_adts:
+        adt = adt_map[name]
+        py_names = [adt.name] + ([c.name for c in adt.constructors] if adt.is_sum else [])
+        for py_name in dict.fromkeys(py_names):
+            owner = seen_py_names.get(py_name)
+            if owner is not None and owner != name:
+                raise FFIBuildError(
+                    f"FFI ADTs `{owner}` and `{name}` both define a Python class named `{py_name}`; "
+                    "rename one constructor/type so the generated wrapper is unambiguous."
+                )
+            seen_py_names[py_name] = name
+
     # Standalone ADT dataclasses & TypeAliases
     if standalone_adts:
         for name in em.all_adts:
@@ -1648,7 +1677,7 @@ def generate_python_wrapper(spec: FFIModuleSpec, lib_filename: str) -> str:
                 "",
                 "",
                 "def _enc_list_int(out: bytearray, xs: Sequence[int]) -> None:",
-                "    if isinstance(xs, (str, bytes, bytearray)):",
+                "    if isinstance(xs, (str, bytes, bytearray)) or not isinstance(xs, Sequence):",
                 '        raise TypeError("expected a sequence of ints")',
                 "    n = len(xs)",
                 "    if n == 0:",
@@ -1678,7 +1707,7 @@ def generate_python_wrapper(spec: FFIModuleSpec, lib_filename: str) -> str:
                 "",
                 "",
                 "def _enc_list_nat(out: bytearray, xs: Sequence[int]) -> None:",
-                "    if isinstance(xs, (str, bytes, bytearray)):",
+                "    if isinstance(xs, (str, bytes, bytearray)) or not isinstance(xs, Sequence):",
                 '        raise TypeError("expected a sequence of non-negative ints")',
                 "    n = len(xs)",
                 "    if n == 0:",
@@ -1787,8 +1816,10 @@ def generate_python_wrapper(spec: FFIModuleSpec, lib_filename: str) -> str:
                     for fname, fwt in fields:
                         lines.append(f"        {em.enc_fn_name(fwt)}(out, v.{fname})")
                     lines.append("        return")
+                field_tuple = repr(tuple(fname for fname, _ in fields))
                 lines.append(
-                    f'    if is_dataclass(v) and not isinstance(v, type) and type(v).__name__ == "{name}":'
+                    f'    if is_dataclass(v) and not isinstance(v, type) and type(v).__name__ == "{name}"'
+                    f' and tuple(getattr(type(v), "__dataclass_fields__", ())) == {field_tuple}:'
                 )
                 if not fields:
                     lines.append("        return")
@@ -1815,9 +1846,11 @@ def generate_python_wrapper(spec: FFIModuleSpec, lib_filename: str) -> str:
             if standalone_adts:
                 lines.append("    if is_dataclass(v) and not isinstance(v, type):")
                 lines.append("        _cls_name = type(v).__name__")
+                lines.append('        _cls_fields = tuple(getattr(type(v), "__dataclass_fields__", ()))')
                 for tag, (cname, fields) in enumerate(ctors):
                     kw = "if" if tag == 0 else "elif"
-                    lines.append(f'        {kw} _cls_name == "{cname}":')
+                    field_tuple = repr(tuple(fname for fname, _ in fields))
+                    lines.append(f'        {kw} _cls_name == "{cname}" and _cls_fields == {field_tuple}:')
                     lines.append(f"            out.append({tag})")
                     for fname, fwt in fields:
                         lines.append(f'            {em.enc_fn_name(fwt)}(out, getattr(v, "{fname}"))')
@@ -2190,6 +2223,75 @@ def _get_lean_prefix(lean_project_dir: Path) -> Path:
     return Path(proc.stdout.strip())
 
 
+def link_extension_module(
+    spec: FFIModuleSpec,
+    out_dir: Path,
+    *,
+    lean_project_dir: Path = LEAN_DIR,
+    extra_c_sources: Sequence[Path] = (),
+    timeout_s: float = 180.0,
+) -> tuple[Path, Path, str]:
+    """Write the C shim into `out_dir` and link the CPython extension from the already-built Lean C files.
+
+    The shim and output are passed to the compiler relative to `cwd=out_dir`, so relinking the same
+    Lean build into a fresh directory reproduces the extension byte-for-byte (used by `verleank audit`).
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    c_files = collect_project_c_files(spec.lean_module, lean_project_dir)
+    init_symbol = detect_init_symbol(c_files[-1])
+
+    shim_path = out_dir / f"{spec.module_name}_shim.c"
+    shim_path.write_text(generate_c_shim(spec, init_symbol), encoding="utf-8")
+
+    is_macos = platform.system() == "Darwin"
+    lib_filename = extension_filename(spec.module_name)
+    so_path = out_dir / lib_filename
+
+    python_include = _get_python_include_dir()
+    lean_prefix = _get_lean_prefix(lean_project_dir)
+    lean_include = lean_prefix / "include"
+    lean_lib = lean_prefix / "lib" / "lean"
+
+    cc_bin = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if cc_bin is None:
+        raise FFIBuildError("No C compiler (`cc`/`gcc`/`clang`) found on PATH.")
+
+    shared_flags = ["-bundle", "-undefined", "dynamic_lookup"] if is_macos else ["-shared"]
+    cmd = [
+        cc_bin,
+        *shared_flags,
+        "-fPIC",
+        "-O2",
+        f"-I{python_include}",
+        f"-I{lean_include}",
+        f"-I{FFI_RUNTIME_DIR}",
+        *(str(p) for p in c_files),
+        shim_path.name,
+        *(str(p) for p in extra_c_sources),
+        f"-L{lean_lib}",
+        f"-Wl,-rpath,{lean_lib}",
+        "-lleanshared",
+        "-lInit_shared",
+        "-o",
+        so_path.name,
+    ]
+    cc_proc = subprocess.run(
+        cmd,
+        cwd=out_dir,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    if cc_proc.returncode != 0:
+        raise FFIBuildError(
+            f"C shared library link failed:\nCMD: {' '.join(cmd)}\n"
+            f"STDOUT:\n{cc_proc.stdout}\nSTDERR:\n{cc_proc.stderr}"
+        )
+
+    return so_path, shim_path, init_symbol
+
+
 def build_shared_library(
     spec: FFIModuleSpec,
     out_dir: Path,
@@ -2225,57 +2327,14 @@ def build_shared_library(
                 f"`lake build {spec.lean_module}` failed:\n{build_proc.stdout}\n{build_proc.stderr}"
             )
 
-    c_files = collect_project_c_files(spec.lean_module, lean_project_dir)
-    init_symbol = detect_init_symbol(c_files[-1])
-
-    shim_path = out_dir / f"{spec.module_name}_shim.c"
-    shim_path.write_text(generate_c_shim(spec, init_symbol), encoding="utf-8")
-
-    is_macos = platform.system() == "Darwin"
-    lib_filename = extension_filename(spec.module_name)
-    so_path = out_dir / lib_filename
-
-    python_include = _get_python_include_dir()
-    lean_prefix = _get_lean_prefix(lean_project_dir)
-    lean_include = lean_prefix / "include"
-    lean_lib = lean_prefix / "lib" / "lean"
-
-    cc_bin = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-    if cc_bin is None:
-        raise FFIBuildError("No C compiler (`cc`/`gcc`/`clang`) found on PATH.")
-
-    shared_flags = ["-bundle", "-undefined", "dynamic_lookup"] if is_macos else ["-shared"]
-    cmd = [
-        cc_bin,
-        *shared_flags,
-        "-fPIC",
-        "-O2",
-        f"-I{python_include}",
-        f"-I{lean_include}",
-        f"-I{FFI_RUNTIME_DIR}",
-        *(str(p) for p in c_files),
-        str(shim_path),
-        *(str(p) for p in extra_c_sources),
-        f"-L{lean_lib}",
-        f"-Wl,-rpath,{lean_lib}",
-        "-lleanshared",
-        "-lInit_shared",
-        "-o",
-        str(so_path),
-    ]
-    cc_proc = subprocess.run(
-        cmd,
-        cwd=out_dir,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
+    so_path, shim_path, init_symbol = link_extension_module(
+        spec,
+        out_dir,
+        lean_project_dir=lean_project_dir,
+        extra_c_sources=extra_c_sources,
+        timeout_s=timeout_s,
     )
-    if cc_proc.returncode != 0:
-        raise FFIBuildError(
-            f"C shared library link failed:\nCMD: {' '.join(cmd)}\n"
-            f"STDOUT:\n{cc_proc.stdout}\nSTDERR:\n{cc_proc.stderr}"
-        )
+    lib_filename = so_path.name
 
     wrapper_path = out_dir / f"{spec.module_name}_ffi.py"
     wrapper_path.write_text(generate_python_wrapper(spec, lib_filename), encoding="utf-8")

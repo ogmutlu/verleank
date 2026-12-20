@@ -4,6 +4,8 @@ import SpecCore
 Benchmark 2 (Python spec): Naive linear search specification for binary search refinement.
 -/
 
+set_option autoImplicit false
+
 namespace GeneratedSpecs.BinarySearch
 
 open SpecCore

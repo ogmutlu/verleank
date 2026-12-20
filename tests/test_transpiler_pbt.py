@@ -10,7 +10,7 @@ Tests `ast_lower -> transpiler_core -> lean_printer` before and after Lean forma
    - CPython execution == `eval_py_func(lower_source_to_pyir(...))` == `eval_lean_func(transpile_module(...))`.
    - Pure total Lean 4 output importing only `SpecCore` and Lean stdlib.
 4. Targeted compiler semantic regression tests (ternary `IfExp`, list comprehensions, `for range(lo, hi)`
-   capturing `lo` once when `lo` is rebound inside the loop, `while` + `variant`, guarded `match`)
+   capturing `lo` once when `lo` is rebound inside the loop, `while` with and without `variant`, guarded `match`)
    and negative mutation tests.
 """
 
@@ -484,14 +484,13 @@ def eval_lean_stmts(env: dict[str, Any], stmts: list[LeanStmt]) -> StmtOut:
                         return out
                     cur = out.env
                     break
-            case LSWhile(cond, measure, body):
+            case LSWhile(cond, _, body):
+                # The optional variant is a proof hint only: Lean's `while` ignores it at runtime.
                 while eval_lean_expr(cur, cond):
-                    rank = max(eval_lean_expr(cur, measure), 0)
                     out = eval_lean_stmts(cur, body)
                     if not isinstance(out, ContOut):
                         return out
                     cur = out.env
-                    assert max(eval_lean_expr(cur, measure), 0) < rank, "Non-decreasing variant!"
             case LSReturn(val):
                 return RetOut(eval_lean_expr(cur, val))
     return ContOut(cur)
@@ -924,6 +923,27 @@ def fuzz_fn(n: int, xs: list[int]) -> int:
     assert eval_lean_func(transpile_func(py_func), args) == expected
 
 
+@settings(max_examples=30, derandomize=True, database=None)
+@given(n=st.integers(-4, 8), xs=st.lists(st.integers(-10, 10), max_size=3))
+def test_step0_while_without_variant_matches_cpython(n: int, xs: list[int]) -> None:
+    """`variant(...)` is optional on `while`: the loop is verified for partial correctness."""
+    src = """
+from pyspec.predicates import get_or
+
+def fuzz_fn(n: int, xs: list[int]) -> int:
+    result: int = 0
+    while n > 0:
+        result = result + get_or(xs, len(xs) - 1, 0) + n
+        n = n - 1
+    return result
+"""
+    args = [n, xs]
+    py_func = lower_source_to_pyir(src).funcs[-1]
+    expected = _exec_cpython_func(src, args)
+    assert eval_py_func(py_func, args) == expected
+    assert eval_lean_func(transpile_func(py_func), args) == expected
+
+
 def test_regression_for_range_captures_lo_before_loop_rebind() -> None:
     """`for i in range(x, x + 3): x = x + 10` must bind `lo` once before entering the loop."""
     src = """
@@ -985,9 +1005,9 @@ def test_step0_declarative_contracts_match_python(transpiler_backend: TranspileB
 from pyspec import ensures, iff, requires
 from pyspec.predicates import forall_in_range, sorted_list
 
-@requires(lambda items, bound: sorted_list(items) and 0 <= bound)
-@ensures(lambda items, bound, result:
-    iff(result, forall_in_range(items, 0, len(items), lambda item: item <= bound)))
+@requires(lambda xs, limit: sorted_list(xs) and 0 <= limit)
+@ensures(lambda xs, limit, result:
+    iff(result, forall_in_range(xs, 0, len(xs), lambda item: item <= limit)))
 def bounded(xs: list[int], limit: int) -> bool:
     for x in xs:
         if x > limit:

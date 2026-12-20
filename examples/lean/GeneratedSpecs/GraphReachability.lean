@@ -4,6 +4,8 @@ import SpecCore
 Benchmark 6 (Python spec): Graph reachability via non-executable `@inductive` predicate.
 -/
 
+set_option autoImplicit false
+
 namespace GeneratedSpecs.GraphReachability
 
 open SpecCore

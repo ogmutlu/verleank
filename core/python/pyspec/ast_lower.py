@@ -1149,9 +1149,8 @@ class _Adapter:
                 case ast.While(test=test, body=body, orelse=[]):
                     cond = self.expr(test)
                     measure, body = self._variant(body)
-                    if measure is None:
-                        raise LowerError("A verified while loop requires a leading variant(...).")
-                    out.append(PSWhile(cond, measure, self._block(body, self.locals.copy())))
+                    variants = [measure] if measure is not None else []
+                    out.append(PSWhile(cond, variants, self._block(body, self.locals.copy())))
                 case ast.Match(subject=subject, cases=cases):
                     start_locals = self.locals
                     arms: list[tuple[PyPattern, list[PyStmt]]] = []

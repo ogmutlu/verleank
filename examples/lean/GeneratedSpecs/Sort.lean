@@ -4,6 +4,8 @@ import SpecCore
 Benchmark 3 (Python spec): Array sorting contract using `sorted_list` and `perm`.
 -/
 
+set_option autoImplicit false
+
 namespace GeneratedSpecs.«Sort»
 
 open SpecCore

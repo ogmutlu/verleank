@@ -1,15 +1,15 @@
 {
   "files": {
     "lean/Challenge.lean": "c415847940d0ad2c9ea97750a3069cc884f0121f1a7ba8a23da81c10f717554e",
-    "lean/GeneratedSpec.lean": "40fdad94a62d3619306dd1d7d4fc125e7b5cf778b829df7581149cb61dafec88",
-    "lean/GeneratedTypes.lean": "b2d657486848aaf80f471c67727f33df4e9a1806ab1f588cdde7f05f2d0df55d",
+    "lean/GeneratedSpec.lean": "b899c494b347c453bbefcac03abf2c02fcf3daa6a786677808f4536b6a1a108b",
+    "lean/GeneratedTypes.lean": "c298f978ab34c15486759dd153ac53a6eca6e71ee84068c66eb34a63e91ca532",
     "lean/comparator.json": "fe687fdd3161a305c6ab274e9c0ccfdd321fff7549edd1e0dff1ce2b0a8f27ad",
     "spec/spec.py": "6f5305f2aa8946bf99aff3fddf375e8cada5222a46a6fe5917840d2c65cd13e1"
   },
   "ffi_impl_sha256": "203ac8417ed5f0b759fdfc801813042214b4d284413445f4c6a3a7c69c8411ea",
   "ffi_artifacts": {
     "dist/_sat_solver_capi.cpython-313-x86_64-linux-gnu.so": "07b5dd38fd29d36e5ac3f8f96df48116e44f57488f4ebde58d73c9ec7b2f384e",
-    "dist/sat_solver_ffi.py": "d7d26cf72b83ac183c48916abb0875add117f0aeb38cb2992d652ddf303c2ee9",
+    "dist/sat_solver_ffi.py": "748a4ded4d6df578bf706a1b1a81462f1e645340d66dccd19fbbd59164765e77",
     "dist/sat_solver_shim.c": "a0ebea810911f899546af30cca2fbaf7b5d87cd3dc889280a24fb518466da304",
     "lean/FFIExports.lean": "e45ec5e85585f6ae656c6bff8205f27698ba85dbb54c5e7ca02c81309d984785"
   }
