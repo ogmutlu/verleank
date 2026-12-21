@@ -18,5 +18,6 @@ __pycache__/
 .DS_Store
 **/.verleank/native_transpiler/
 **/.verleank/_bwrap_stage*/
+**/.verleank/hypothesis_db/
 projects/*/dist/
 **/rust/target/

@@ -1,0 +1,39 @@
+name = "numpy_verified"
+version = "0.1.0"
+defaultTargets = ["SpecEquiv", "Proof"]
+
+[[require]]
+name = "aeneas"
+path = "../../../../aeneas/backends/lean"
+
+[[require]]
+name = "verleank"
+path = "../../../core/lean"
+
+[[lean_lib]]
+name = "NumpyVerified"
+globs = ["NumpyVerified.+"]
+
+[[lean_lib]]
+name = "GeneratedSpec"
+
+[[lean_lib]]
+name = "RustBridge"
+
+[[lean_lib]]
+name = "Spec"
+
+[[lean_lib]]
+name = "SpecEquiv"
+
+[[lean_lib]]
+name = "TimeM"
+
+[[lean_lib]]
+name = "TimedFuns"
+
+[[lean_lib]]
+name = "Challenge"
+
+[[lean_lib]]
+name = "Proof"

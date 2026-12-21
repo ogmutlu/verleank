@@ -1,0 +1,21 @@
+{
+  "files": {
+    "lean/Challenge.lean": "7cc6c454949f7d84d567db33da70d3239e1ce7483095bbabfd06f1b82adb00bc",
+    "lean/GeneratedSpec.lean": "7f5a19df8c2ffc4ec361e9825546bb03c09fb7b772a9a423ac307823d071b1ed",
+    "lean/RustBridge.lean": "3f1a12852787cb5e1c2a6512e3d5d3902f2fcfdabfac0934d924c1eae1b35db9",
+    "lean/TimeM.lean": "98012aed61fba876eae5468634b065cd772a58450d680f56f5583ed0e3bf2bb0",
+    "lean/comparator.json": "8386e942b18241c56de05fe91dd535270991545702a2c4c65abe7b29727c4acf",
+    "pbt/bench.py": "ab756af587315edc81fb8c0146ac772552cf0269ceddb59e659fe0503985252d",
+    "pbt/sut.py": "30451a156354df62fcde6cfa87877eec4206ee6953674e73c3e0805e9a21bc82",
+    "rust/Cargo.toml": "f4dc2c384939c5529c4509478ef8e33306c12d336e48564453de2d4a2dc842ef",
+    "rust/src/types.rs": "0b108a90b0c24464bd691864487d2abeaa49ddb4d577191f1069c9c43cb30f83",
+    "spec/spec.py": "6a2118aa1cc50bd22d4be86d494f49e87b6b1ed39a855259596b22f71204d9b0"
+  },
+  "ffi_impl_sha256": "fe6d568e00de99cbfab8c432aa9406824d888c19f88944092f84594aa0e8c833",
+  "ffi_artifacts": {
+    "dist/_numpy_verified_py.cpython-313-x86_64-linux-gnu.so": "b401d5e408b5afbeb7154f7d9ab09d6802992fae12b77eb24a9b5e252cf1070f",
+    "dist/numpy_verified_ffi.py": "6603dcedda39923caa979fb487d724df77cfdc4b1a921faa495494147fca1b6f",
+    "dist/py_bridge/Cargo.toml": "150d35154454b215a8790294b39cfb8a1d15f282346e32e2b9fa11de7a5ca898",
+    "dist/py_bridge/src/lib.rs": "e806952fa186a62f18e347d8e0dcec5d6db5f67dfd37c3bd2f8202e623f1ece4"
+  }
+}

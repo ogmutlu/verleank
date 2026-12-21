@@ -1,7 +1,7 @@
 # Verification Task Prompt — `rust_isqrt` (`verleank`, Rust + Aeneas)
 
 You are working in the `verleank` project at `/home/oguz/mx/code/logicode/pyverean/projects/rust_isqrt`.
-- **Origin:** `rust` (`mode`: rust (lean spec))
+- **Configuration:** spec=lean, impl=rust
 - **Pipeline:** safe Rust (`rust/`) → Charon → Aeneas → Lean 4 model (`lean/RustIsqrt/`) → proofs in `lean/Proof.lean`
 - **Lean Toolchain (pinned — do NOT change):** `leanprover/lean4:v4.36.0` with the prebuilt Aeneas Lean library (Mathlib available)
 
@@ -39,7 +39,7 @@ You are working in the `verleank` project at `/home/oguz/mx/code/logicode/pyvere
    - Stay inside the Aeneas subset: no `unsafe`, raw pointers, `extern`, `#[cfg(...)]` (other than `#[cfg(test)]`), `include!`, `build.rs`, proc-macros, trait objects, or unsupported `std` APIs.
    - Prefer simple `while` loops with explicit indices/accumulators; they translate to `<fn>_loop` functions that are easy to reason about.
    - Types used by the specification live in locked `rust/src/types.rs`; do not redefine or shadow them.
-2. **`lean/Proof.lean`** — prove every `<target>_correct` theorem exactly as stated in `lean/Challenge.lean` (remove the `-- verleank:placeholder` line when done).
+2. **`lean/Proof.lean`** — prove every `<target>_correct` (and `<name>_prop` / `<target>_time_bound` if any) theorem exactly as stated in `lean/Challenge.lean` (remove the `-- verleank:placeholder` line when done).
 - **`rust/tests/domain_pbt.rs`** *(recommended)* — dependency-free property tests (`tests/common/mod.rs` provides `Rng` + `Arbitrary`); run them before investing in proofs.
 
 ---

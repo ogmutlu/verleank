@@ -1,10 +1,12 @@
 """Scaffolding (`init`), synchronization (`sync`), and re-translation (`translate`) for Rust + Aeneas projects.
 
-Workflows (both `verleank init --from rust`):
-- `--spec lean` (default): locked `lean/Spec.lean` (`Spec.<t>_post` / `Spec.<t>_pre` over `Aeneas.Std`
-  types) + agent-written safe Rust in `rust/src/lib.rs` (or a pre-existing crate with `--lock-impl`).
-- `--spec rust`: locked executable `rust/src/spec.rs` (`<t>_post` / `<t>_spec` / `<t>_pre`) translated by
-  the same Charon + Aeneas pipeline as the implementation.
+Workflows (`verleank init --impl rust`):
+- `--spec lean`  : locked `lean/Spec.lean` (`Spec.<t>_post` / `Spec.<t>_pre` / `Spec.<name>_prop`
+  over `Aeneas.Std` types) + safe Rust in `rust/src/lib.rs` (or a pre-existing crate with `--lock-impl`).
+- `--spec rust`  : locked executable `rust/src/spec.rs` (`<t>_post` / `<t>_spec` / `<t>_pre`),
+  with `--spec-mode direct` (default), `idiomatic`, or `extend`.
+- `--spec python`: locked `spec/spec.py` bridged via `RustBridge`, with `--spec-mode idiomatic`
+  (default), `extend`, or `direct`.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from pyspec.transpiler import transpile_file_split
 from verleank.aeneas import (
     LOCKED_RUST_SOURCES,
     AeneasError,
@@ -27,13 +30,17 @@ from verleank.aeneas import (
     extract_locked_decl_hashes,
     lean_type_to_rust_type,
     pascal_case,
+    render_rust_bridge_lean,
     resolve_aeneas_toolchain,
+    rust_bridge_expr,
     rust_crate_name,
     translate_rust_crate,
     write_aeneas_lake_config,
 )
 from verleank.analyze import (
     AnalysisError,
+    AnalysisResult,
+    analyze_python_spec,
     analyze_rust_project,
     check_locked_spec_closure,
     inspect_rust_lean_env,
@@ -41,26 +48,36 @@ from verleank.analyze import (
 from verleank.manifest import (
     LockState,
     ProjectManifest,
-    SpecSource,
+    SpecLang,
+    SpecMode,
     TargetSpec,
+    TranspilerMode,
     load_locks,
     load_manifest,
     manifest_path,
     save_locks,
     save_manifest,
     sha256_file,
+    validate_project_config,
 )
 from verleank.prompt_gen import write_agent_prompt
 from verleank.scaffold import (
+    _STARTER_PYTHON_SPEC,
+    AUTOGEN_PY_HEADER,
     PLACEHOLDER_MARKER,
     SyncReport,
+    _lean_args,
     _lean_binders,
+    _render_python_pbt,
     _set_writable,
     _write_if_missing_or_marker,
     _write_locked,
     has_scaffold_marker,
+    render_playground_py,
+    resolve_transpiler_backend,
 )
 from verleank.scanner import strip_rust_comments_and_strings, validate_rust_crate_policy
+from verleank.time_spec import generate_timed_funs_lean, render_time_m_lean
 
 RUST_AUTOGEN_HEADER = "// verleank:autogen (remove this line to preserve manual edits on `verleank sync`)"
 RUST_STUB_MARKER = "todo!()"
@@ -183,6 +200,13 @@ end Spec
 """
 
 _STARTER_LEAN_SPEC_ISQRT = """/-- `res` is the integer square root of `n`. -/
+def isqrt_post (n : U64) (res : U64) : Prop :=
+  res.val * res.val ≤ n.val ∧ n.val < (res.val + 1) * (res.val + 1)"""
+
+_STARTER_LEAN_SPEC_ISQRT_WITH_PRE = """/-- Every `U64` is non-negative (satisfies Python's `n >= 0` precondition). -/
+def isqrt_pre (_n : U64) : Prop := True
+
+/-- `res` is the integer square root of `n`. -/
 def isqrt_post (n : U64) (res : U64) : Prop :=
   res.val * res.val ≤ n.val ∧ n.val < (res.val + 1) * (res.val + 1)"""
 
@@ -356,20 +380,37 @@ fn rng_is_deterministic() {
 
 
 def _spec_prefix(manifest: ProjectManifest) -> str:
-    return f"{manifest.rust_namespace}.spec." if manifest.effective_spec_source == "rust" else "Spec."
+    if manifest.uses_spec_lean:
+        return "Spec."
+    if manifest.spec_lang == "python":
+        return "GeneratedSpec."
+    return f"{manifest.rust_namespace}.spec."
 
 
 def _app(head: str, args: list[str]) -> str:
     return " ".join([head, *args])
 
 
+def _python_spec_bridged_args(t: TargetSpec) -> list[str]:
+    return [
+        rust_bridge_expr(r_ty, s_ty, name)
+        for (name, r_ty), (_, s_ty) in zip(t.lean_params, t.spec_lean_params, strict=True)
+    ]
+
+
+def _python_spec_bridged_res(t: TargetSpec, expr: str = "res") -> str:
+    return rust_bridge_expr(t.lean_ret_type, t.spec_lean_ret_type, expr)
+
+
 def rust_theorem_binders(manifest: ProjectManifest, t: TargetSpec) -> str:
     """Binder list of `<t>_correct` (arguments + optional precondition hypothesis)."""
-    args = [n for n, _ in t.lean_params]
+    use_bridged = manifest.spec_lang == "python" and manifest.is_direct
+    use_rust_spec_pre = manifest.spec_lang == "rust" and manifest.is_direct
+    args = _python_spec_bridged_args(t) if use_bridged else [n for n, _ in t.lean_params]
     binders = _lean_binders(t.lean_params)
     if t.has_pre:
         pre_call = _app(f"{_spec_prefix(manifest)}{t.name}_pre", args)
-        hyp = f"(h_pre : {pre_call} = ok true)" if manifest.effective_spec_source == "rust" else f"(h_pre : {pre_call})"
+        hyp = f"(h_pre : {pre_call} = ok true)" if use_rust_spec_pre else f"(h_pre : {pre_call})"
         binders = f"{binders} {hyp}".strip()
     return binders
 
@@ -378,22 +419,47 @@ def rust_theorem_statement(manifest: ProjectManifest, t: TargetSpec) -> str:
     """Conclusion of `<t>_correct` as an Aeneas total-correctness triple."""
     ns = manifest.rust_namespace
     prefix = _spec_prefix(manifest)
-    args = [n for n, _ in t.lean_params]
-    impl_call = _app(f"{ns}.{t.name}", args)
-    if manifest.effective_spec_source == "lean":
-        return f"{impl_call} ⦃ res => {_app(f'{prefix}{t.name}_post', [*args, 'res'])} ⦄"
+    raw_args = [n for n, _ in t.lean_params]
+    impl_call = _app(f"{ns}.{t.name}", raw_args)
+    if manifest.uses_spec_lean:
+        return f"{impl_call} ⦃ res => {_app(f'Spec.{t.name}_post', [*raw_args, 'res'])} ⦄"
+    if manifest.spec_lang == "python":
+        b_args = _python_spec_bridged_args(t)
+        b_res = _python_spec_bridged_res(t, "res")
+        if t.has_post:
+            return f"{impl_call} ⦃ res => {_app(f'{prefix}{t.name}_post', [*b_args, b_res])} ⦄"
+        return f"{impl_call} ⦃ res => {b_res} = {_app(f'{prefix}{t.name}_spec', b_args)} ⦄"
     if t.has_post:
-        post_call = _app(f"{prefix}{t.name}_post", [*args, "res"])
+        post_call = _app(f"{prefix}{t.name}_post", [*raw_args, "res"])
         return f"{impl_call} ⦃ res => {post_call} ⦃ holds => holds = true ⦄ ⦄"
-    spec_call = _app(f"{prefix}{t.name}_spec", args)
+    spec_call = _app(f"{prefix}{t.name}_spec", raw_args)
     return f"{spec_call} ⦃ expected => {impl_call} ⦃ res => res = expected ⦄ ⦄"
+
+
+def rust_time_theorem_statement(manifest: ProjectManifest, t: TargetSpec) -> str:
+    """Conclusion of `<t>_time_bound` as an Aeneas WP triple over `TimedFuns` + `TimeM`."""
+    ns = manifest.rust_namespace
+    raw_args = [n for n, _ in t.lean_params]
+    if manifest.spec_lang == "python" and manifest.is_direct:
+        b_args = _python_spec_bridged_args(t)
+        bound = f"({_app(f'GeneratedSpec.{t.name}_time_bound', b_args)}).toNat"
+    else:
+        bound = _app(f"Spec.{t.name}_time_bound", raw_args)
+    call = _app(f"{ns}.Timed.{t.name}", [f"({bound} + 1)", *raw_args])
+    return f"{call} ⦃ tm => tm.time ≤ {bound} ⦄"
 
 
 def _lean_imports(manifest: ProjectManifest) -> list[str]:
     ns = manifest.rust_namespace
     imports = ["import Aeneas", f"import {ns}.Types", f"import {ns}.Funs"]
-    if manifest.effective_spec_source == "lean":
+    if manifest.has_user_locked_spec_lean:
         imports.append("import Spec")
+    if manifest.spec_lang == "python":
+        if manifest.has_types:
+            imports.append("import GeneratedTypes")
+        imports.extend(["import GeneratedSpec", "import RustBridge"])
+    if manifest.has_time_bounds:
+        imports.extend(["import TimeM", "import TimedFuns"])
     return imports
 
 
@@ -401,6 +467,315 @@ def _render_theorem(manifest: ProjectManifest, t: TargetSpec) -> list[str]:
     binders = rust_theorem_binders(manifest, t)
     head = f"theorem {t.name}_correct {binders}".rstrip()
     return [f"{head} :", f"    {rust_theorem_statement(manifest, t)} := by", "  sorry"]
+
+
+def _render_time_theorem(manifest: ProjectManifest, t: TargetSpec) -> list[str]:
+    binders = rust_theorem_binders(manifest, t)
+    head = f"theorem {t.name}_time_bound {binders}".rstrip()
+    return [f"{head} :", f"    {rust_time_theorem_statement(manifest, t)} := by", "  sorry"]
+
+
+def rust_challenge_def_names(manifest: ProjectManifest) -> list[str]:
+    """Definition names checked by `lake comparator` (only when `Spec.lean` is agent-authored `idiomatic`)."""
+    if not manifest.is_idiomatic:
+        return []
+    defs: list[str] = []
+    for t in manifest.targets:
+        if t.has_pre:
+            defs.append(f"Spec.{t.name}_pre")
+        if t.has_post or t.body == "executable":
+            defs.append(f"Spec.{t.name}_post")
+        if t.has_time_bound:
+            defs.append(f"Spec.{t.name}_time_bound")
+    return defs
+
+
+def rust_spec_equiv_obligations(manifest: ProjectManifest) -> list[tuple[str, str, str, str]]:
+    """Return `(thm_name, binders, statement, apply_args)` for `SpecEquiv.*` (`idiomatic` or `extend`)."""
+    mode = manifest.effective_spec_mode
+    if mode not in ("idiomatic", "extend"):
+        return []
+    ns = manifest.rust_namespace
+    out: list[tuple[str, str, str, str]] = []
+    for t in manifest.targets:
+        if not t.has_spec_equiv_for(mode):
+            continue
+        raw_params = t.lean_params
+        raw_ret = t.lean_ret_type
+        binders = _lean_binders(raw_params)
+        raw_args_list = [n for n, _ in raw_params]
+        raw_args = _lean_args(raw_params)
+
+        if manifest.spec_lang == "python":
+            b_args = _python_spec_bridged_args(t)
+            b_res = _python_spec_bridged_res(t, "res")
+            if mode == "extend":
+                if t.source_has_pre:
+                    out.append(
+                        (
+                            f"{t.name}_pre_implies",
+                            binders,
+                            f"{_app(f'GeneratedSpec.{t.name}_pre', b_args)} → {_app(f'Spec.{t.name}_pre', raw_args_list)}",
+                            raw_args,
+                        )
+                    )
+                if t.source_has_pre:
+                    pre_hyp = f" (h_pre : {_app(f'GeneratedSpec.{t.name}_pre', b_args)})"
+                    pre_arg = " h_pre"
+                elif t.has_pre:
+                    pre_hyp = f" (h_pre : {_app(f'Spec.{t.name}_pre', raw_args_list)})"
+                    pre_arg = " h_pre"
+                else:
+                    pre_hyp = ""
+                    pre_arg = ""
+                if t.source_has_post:
+                    out.append(
+                        (
+                            f"{t.name}_post_implies",
+                            f"{binders} (res : {raw_ret}){pre_hyp}".strip(),
+                            f"{_app(f'Spec.{t.name}_post', [*raw_args_list, 'res'])} → "
+                            f"{_app(f'GeneratedSpec.{t.name}_post', [*b_args, b_res])}",
+                            f"{raw_args} res{pre_arg}".strip(),
+                        )
+                    )
+                elif t.body == "executable":
+                    out.append(
+                        (
+                            f"{t.name}_post_implies",
+                            f"{binders} (res : {raw_ret}){pre_hyp}".strip(),
+                            f"{_app(f'Spec.{t.name}_post', [*raw_args_list, 'res'])} → "
+                            f"{b_res} = {_app(f'GeneratedSpec.{t.name}_spec', b_args)}",
+                            f"{raw_args} res{pre_arg}".strip(),
+                        )
+                    )
+                if t.source_has_time_bound:
+                    out.append(
+                        (
+                            f"{t.name}_time_bound_implies",
+                            f"{binders}{pre_hyp}".strip(),
+                            f"{_app(f'Spec.{t.name}_time_bound', raw_args_list)} ≤ "
+                            f"({_app(f'GeneratedSpec.{t.name}_time_bound', b_args)}).toNat",
+                            f"{raw_args}{pre_arg}".strip(),
+                        )
+                    )
+            else:
+                pre_hyp = f" (h_pre : {_app(f'Spec.{t.name}_pre', raw_args_list)})" if t.has_pre else ""
+                pre_arg = " h_pre" if t.has_pre else ""
+                if t.has_pre:
+                    out.append(
+                        (
+                            f"{t.name}_pre_equiv",
+                            binders,
+                            f"{_app(f'Spec.{t.name}_pre', raw_args_list)} ↔ {_app(f'GeneratedSpec.{t.name}_pre', b_args)}",
+                            raw_args,
+                        )
+                    )
+                if t.has_post:
+                    out.append(
+                        (
+                            f"{t.name}_post_equiv",
+                            f"{binders} (res : {raw_ret}){pre_hyp}".strip(),
+                            f"{_app(f'Spec.{t.name}_post', [*raw_args_list, 'res'])} ↔ "
+                            f"{_app(f'GeneratedSpec.{t.name}_post', [*b_args, b_res])}",
+                            f"{raw_args} res{pre_arg}".strip(),
+                        )
+                    )
+                elif t.body == "executable":
+                    out.append(
+                        (
+                            f"{t.name}_post_equiv",
+                            f"{binders} (res : {raw_ret}){pre_hyp}".strip(),
+                            f"{_app(f'Spec.{t.name}_post', [*raw_args_list, 'res'])} ↔ "
+                            f"{b_res} = {_app(f'GeneratedSpec.{t.name}_spec', b_args)}",
+                            f"{raw_args} res{pre_arg}".strip(),
+                        )
+                    )
+                if t.has_time_bound:
+                    out.append(
+                        (
+                            f"{t.name}_time_bound_equiv",
+                            f"{binders}{pre_hyp}".strip(),
+                            f"{_app(f'Spec.{t.name}_time_bound', raw_args_list)} = "
+                            f"({_app(f'GeneratedSpec.{t.name}_time_bound', b_args)}).toNat",
+                            f"{raw_args}{pre_arg}".strip(),
+                        )
+                    )
+        elif manifest.spec_lang == "rust":
+            rs_prefix = f"{ns}.spec."
+            if mode == "extend":
+                if t.source_has_pre:
+                    out.append(
+                        (
+                            f"{t.name}_pre_implies",
+                            binders,
+                            f"{_app(f'{rs_prefix}{t.name}_pre', raw_args_list)} = ok true → "
+                            f"{_app(f'Spec.{t.name}_pre', raw_args_list)}",
+                            raw_args,
+                        )
+                    )
+                if t.source_has_pre:
+                    pre_hyp = f" (h_pre : {_app(f'{rs_prefix}{t.name}_pre', raw_args_list)} = ok true)"
+                    pre_arg = " h_pre"
+                elif t.has_pre:
+                    pre_hyp = f" (h_pre : {_app(f'Spec.{t.name}_pre', raw_args_list)})"
+                    pre_arg = " h_pre"
+                else:
+                    pre_hyp = ""
+                    pre_arg = ""
+                if t.source_has_post:
+                    out.append(
+                        (
+                            f"{t.name}_post_implies",
+                            f"{binders} (res : {raw_ret}){pre_hyp}".strip(),
+                            f"{_app(f'Spec.{t.name}_post', [*raw_args_list, 'res'])} → "
+                            f"{_app(f'{rs_prefix}{t.name}_post', [*raw_args_list, 'res'])} ⦃ holds => holds = true ⦄",
+                            f"{raw_args} res{pre_arg}".strip(),
+                        )
+                    )
+                elif t.body == "executable":
+                    out.append(
+                        (
+                            f"{t.name}_post_implies",
+                            f"{binders} (res : {raw_ret}){pre_hyp}".strip(),
+                            f"{_app(f'Spec.{t.name}_post', [*raw_args_list, 'res'])} → "
+                            f"{_app(f'{rs_prefix}{t.name}_spec', raw_args_list)} ⦃ expected => res = expected ⦄",
+                            f"{raw_args} res{pre_arg}".strip(),
+                        )
+                    )
+            else:
+                pre_hyp = f" (h_pre : {_app(f'Spec.{t.name}_pre', raw_args_list)})" if t.has_pre else ""
+                pre_arg = " h_pre" if t.has_pre else ""
+                if t.has_pre:
+                    out.append(
+                        (
+                            f"{t.name}_pre_equiv",
+                            binders,
+                            f"{_app(f'Spec.{t.name}_pre', raw_args_list)} ↔ "
+                            f"{_app(f'{rs_prefix}{t.name}_pre', raw_args_list)} = ok true",
+                            raw_args,
+                        )
+                    )
+                if t.has_post:
+                    out.append(
+                        (
+                            f"{t.name}_post_equiv",
+                            f"{binders} (res : {raw_ret}){pre_hyp}".strip(),
+                            f"{_app(f'Spec.{t.name}_post', [*raw_args_list, 'res'])} ↔ "
+                            f"{_app(f'{rs_prefix}{t.name}_post', [*raw_args_list, 'res'])} ⦃ holds => holds = true ⦄",
+                            f"{raw_args} res{pre_arg}".strip(),
+                        )
+                    )
+                elif t.body == "executable":
+                    out.append(
+                        (
+                            f"{t.name}_post_equiv",
+                            f"{binders} (res : {raw_ret}){pre_hyp}".strip(),
+                            f"{_app(f'Spec.{t.name}_post', [*raw_args_list, 'res'])} ↔ "
+                            f"{_app(f'{rs_prefix}{t.name}_spec', raw_args_list)} ⦃ expected => res = expected ⦄",
+                            f"{raw_args} res{pre_arg}".strip(),
+                        )
+                    )
+    return out
+
+
+def render_rust_idiomatic_spec_stub(manifest: ProjectManifest) -> str:
+    """Starter `lean/Spec.lean` in Aeneas types for `--impl rust --spec-mode idiomatic`."""
+    ns = manifest.rust_namespace
+    imports = ["import Aeneas", f"import {ns}.Types"]
+    if manifest.spec_lang == "python" and manifest.has_types:
+        imports.append("import GeneratedTypes")
+    equiv_target = (
+        "`Spec.* ↔ GeneratedSpec.*` via `RustBridge`"
+        if manifest.spec_lang == "python"
+        else f"`Spec.* ↔ {ns}.spec.*`"
+    )
+    lines: list[str] = [
+        PLACEHOLDER_MARKER,
+        *imports,
+        "-- Add minimal `SpecCore.*` imports (e.g. `import SpecCore.Order`) only when needed.",
+        "",
+        "/-!",
+        "Idiomatic, human-auditable Lean 4 specification in Aeneas types (AGENT-OWNED).",
+        f"Do NOT import `GeneratedSpec`, `RustBridge`, `{ns}.Funs`, `TimedFuns`, `TimeM`, `SpecEquiv`, or `Proof`.",
+        f"Put equivalence proofs ({equiv_target}) in `SpecEquiv.lean`.",
+        "Remove the `-- verleank:placeholder` header once completed.",
+        "-/",
+        "",
+        "open Aeneas Aeneas.Std",
+        "",
+        "namespace Spec",
+        "",
+    ]
+    if manifest.spec_lang == "python" and manifest.has_types:
+        lines.append("open GeneratedTypes")
+        lines.append("")
+    for t in manifest.targets:
+        binders = _lean_binders(t.lean_params)
+        ret_ty = t.lean_ret_type
+        if t.has_pre:
+            sig = f"{binders} : Prop" if binders else ": Prop"
+            lines.append(f"def {t.name}_pre {sig} := sorry")
+            lines.append("")
+        if t.has_post or t.body == "executable":
+            post_binders = f"{binders} (res : {ret_ty})".strip()
+            lines.append(f"def {t.name}_post {post_binders} : Prop := sorry")
+            lines.append("")
+        if t.has_time_bound:
+            sig = f"{binders} : Nat" if binders else ": Nat"
+            lines.append(f"def {t.name}_time_bound {sig} := sorry")
+            lines.append("")
+    lines.append("end Spec")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_rust_spec_equiv_stub(manifest: ProjectManifest) -> str:
+    """Starter `lean/SpecEquiv.lean` proving `Spec.* ↔ / →` primary spec."""
+    ns = manifest.rust_namespace
+    imports = ["import Aeneas", f"import {ns}.Types"]
+    if manifest.spec_lang == "rust":
+        imports.append(f"import {ns}.Funs")
+    elif manifest.spec_lang == "python":
+        if manifest.has_types:
+            imports.append("import GeneratedTypes")
+        imports.extend(["import GeneratedSpec", "import RustBridge"])
+    imports.append("import Spec")
+    if manifest.is_extend:
+        doc = (
+            "One-way Hoare-consequence implications (`→` / `≤`) bridging user-locked Aeneas `Spec` "
+            + ("and locked `GeneratedSpec` via `RustBridge`." if manifest.spec_lang == "python" else f"and locked `{ns}.spec`.")
+        )
+    else:
+        doc = (
+            "Biconditional (`↔`) / equality (`=`) adapter proofs bridging idiomatic Aeneas `Spec` "
+            + ("and locked `GeneratedSpec` via `RustBridge`." if manifest.spec_lang == "python" else f"and locked `{ns}.spec`.")
+        )
+    lines: list[str] = [
+        PLACEHOLDER_MARKER,
+        *imports,
+        "",
+        "/-!",
+        doc,
+        "Remove `-- verleank:placeholder` once completed.",
+        "-/",
+        "",
+        "open Aeneas Aeneas.Std Result",
+        "",
+        "namespace SpecEquiv",
+        "",
+    ]
+    if manifest.spec_lang == "python" and manifest.has_types:
+        lines.append("open GeneratedTypes")
+        lines.append("")
+    for thm, binders, stmt, _apply_args in rust_spec_equiv_obligations(manifest):
+        head = f"theorem {thm} {binders}".rstrip()
+        lines.append(f"{head} :")
+        lines.append(f"    {stmt} := by")
+        lines.append("  sorry")
+        lines.append("")
+    lines.append("end SpecEquiv")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def render_rust_challenge(manifest: ProjectManifest) -> tuple[str, list[str]]:
@@ -413,19 +788,65 @@ def render_rust_challenge(manifest: ProjectManifest) -> tuple[str, list[str]]:
         "open Aeneas Aeneas.Std Result",
     ]
     names: list[str] = []
+    if manifest.spec_lang == "python" and manifest.has_types and (manifest.is_idiomatic or manifest.needs_spec_equiv):
+        lines.extend(["", "open GeneratedTypes"])
+
+    if manifest.is_idiomatic:
+        # Agent-authored `Spec.lean`: declare `Spec.* := sorry` holes instead of importing `Spec`.
+        lines.extend(["", "namespace Spec", ""])
+        for t in manifest.targets:
+            binders = _lean_binders(t.lean_params)
+            ret_ty = t.lean_ret_type
+            if t.has_pre:
+                sig = f"{binders} : Prop" if binders else ": Prop"
+                lines.append(f"def {t.name}_pre {sig} := sorry")
+            if t.has_post or t.body == "executable":
+                post_binders = f"{binders} (res : {ret_ty})".strip()
+                lines.append(f"def {t.name}_post {post_binders} : Prop := sorry")
+            if t.has_time_bound:
+                sig = f"{binders} : Nat" if binders else ": Nat"
+                lines.append(f"def {t.name}_time_bound {sig} := sorry")
+        lines.extend(["", "end Spec"])
+
+    if manifest.needs_spec_equiv:
+        lines.extend(["", "namespace SpecEquiv", ""])
+        for thm, binders, stmt, _apply_args in rust_spec_equiv_obligations(manifest):
+            names.append(f"SpecEquiv.{thm}")
+            head = f"theorem {thm} {binders}".rstrip()
+            lines.append(f"{head} :")
+            lines.append(f"    {stmt} := by")
+            lines.append("  sorry")
+            lines.append("")
+        lines.extend(["end SpecEquiv"])
+
     for t in manifest.targets:
         lines.append("")
         lines.extend(_render_theorem(manifest, t))
         names.append(f"{t.name}_correct")
+        if t.has_time_bound:
+            lines.append("")
+            lines.extend(_render_time_theorem(manifest, t))
+            names.append(f"{t.name}_time_bound")
+
+    for p in manifest.props:
+        p_binders = _lean_binders(p.lean_params)
+        p_args = _lean_args(p.lean_params)
+        p_goal = f"Spec.{p.name} {p_args}".strip()
+        head = f"theorem {p.name} {p_binders}".rstrip()
+        lines.extend(["", f"{head} :", f"    {p_goal} := by", "  sorry"])
+        names.append(p.name)
+
     return "\n".join(lines) + "\n", names
 
 
-def render_rust_comparator_config(theorem_names: list[str]) -> str:
+def render_rust_comparator_config(
+    theorem_names: list[str], definition_names: list[str] | None = None
+) -> str:
     cfg = {
         "challenge_module": "Challenge",
         "solution_module": "Proof",
         "theorem_names": theorem_names,
-        "definition_names": [],
+        "definition_names": list(definition_names) if definition_names is not None else [],
         "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
     }
     return json.dumps(cfg, indent=2) + "\n"
@@ -434,8 +855,16 @@ def render_rust_comparator_config(theorem_names: list[str]) -> str:
 def render_rust_proof_stub(manifest: ProjectManifest) -> str:
     """Starter `lean/Proof.lean` (agent-owned; regenerated only while it carries the placeholder)."""
     ns = manifest.rust_namespace
+    if manifest.uses_spec_lean:
+        imports = ["import Aeneas", f"import {ns}.Types", f"import {ns}.Funs", "import Spec"]
+        if manifest.needs_spec_equiv:
+            imports.append("import SpecEquiv")
+        if manifest.has_time_bounds:
+            imports.extend(["import TimeM", "import TimedFuns"])
+    else:
+        imports = list(_lean_imports(manifest))
     lines: list[str] = [
-        *_lean_imports(manifest),
+        *imports,
         "",
         "/-!",
         f"Proofs that the Aeneas translation of `rust/src/lib.rs` (`{ns}.*`) meets the locked specification.",
@@ -452,6 +881,15 @@ def render_rust_proof_stub(manifest: ProjectManifest) -> str:
     for t in manifest.targets:
         lines.append("")
         lines.extend(_render_theorem(manifest, t))
+        if t.has_time_bound:
+            lines.append("")
+            lines.extend(_render_time_theorem(manifest, t))
+    for p in manifest.props:
+        p_binders = _lean_binders(p.lean_params)
+        p_args = _lean_args(p.lean_params)
+        p_goal = f"Spec.{p.name} {p_args}".strip()
+        head = f"theorem {p.name} {p_binders}".rstrip()
+        lines.extend(["", f"{head} :", f"    {p_goal} := by", "  sorry"])
     return "\n".join(lines) + "\n"
 
 
@@ -480,14 +918,16 @@ def render_spec_pbt_rs(manifest: ProjectManifest, signatures: dict[str, RustSign
     ]
 
     for t in manifest.targets:
+        if t.lean_only:
+            continue
         fn_sig = signatures.get(f"{crate}::{t.name}")
-        pre_sig = signatures.get(f"{crate}::spec::{t.name}_pre") if t.has_pre else None
-        post_sig = signatures.get(f"{crate}::spec::{t.name}_post") if t.has_post else None
+        pre_sig = signatures.get(f"{crate}::spec::{t.name}_pre") if t.source_has_pre else None
+        post_sig = signatures.get(f"{crate}::spec::{t.name}_post") if t.source_has_post else None
         ref_sig = signatures.get(f"{crate}::spec::{t.name}_spec") if t.body == "executable" else None
 
         skip_reason = ""
         owned_types: list[str] = []
-        if fn_sig is None or (t.has_pre and pre_sig is None) or (t.has_post and post_sig is None):
+        if fn_sig is None or (t.source_has_pre and pre_sig is None) or (t.source_has_post and post_sig is None):
             skip_reason = "signature not available from Charon"
         elif fn_sig.is_generic or "mut" in fn_sig.modes or fn_sig.returns_borrow:
             skip_reason = "target takes `&mut` arguments, returns a borrow, or is generic"
@@ -680,7 +1120,7 @@ def render_missing_target_stubs(spec_source: str, lib_source: str) -> tuple[str,
 
 
 # ---------------------------------------------------------------------------
-# `verleank init --from rust`
+# `verleank init --impl rust`
 # ---------------------------------------------------------------------------
 
 
@@ -697,14 +1137,17 @@ def init_rust_project(
     project_dir: Path,
     *,
     name: str | None = None,
-    spec_source: SpecSource = "lean",
+    spec_lang: SpecLang = "lean",
+    spec_mode: SpecMode | None = None,
+    transpiler: TranspilerMode = "python",
     lock_impl: bool = False,
     aeneas_dir: str | None = None,
     force: bool = False,
 ) -> ProjectManifest:
     """Create a Rust + Aeneas project (keeps a pre-existing `rust/` crate untouched)."""
-    if spec_source not in ("lean", "rust"):
-        raise ValueError("Rust projects support `--spec lean` or `--spec rust` only.")
+    resolved_mode = validate_project_config(spec_lang, "rust", spec_mode)
+    if transpiler != "python" and spec_lang != "python":
+        raise ValueError("`--transpiler` only applies when `--spec python` is used.")
     proj_dir = project_dir.resolve()
     if manifest_path(proj_dir).exists() and not force:
         raise FileExistsError(f"Project already initialized at {proj_dir} (use `--force` to overwrite).")
@@ -712,9 +1155,10 @@ def init_rust_project(
     proj_name = name or proj_dir.name
     manifest = ProjectManifest(
         name=proj_name,
-        origin="rust",
-        idiomatic_spec=False,
-        spec_source=spec_source,
+        spec_lang=spec_lang,
+        impl_lang="rust",
+        spec_mode=resolved_mode,
+        transpiler=transpiler,
         lock_impl=lock_impl,
     )
     if aeneas_dir is not None and aeneas_dir != "":
@@ -723,7 +1167,10 @@ def init_rust_project(
 
     rust_dir = proj_dir / "rust"
     lean_dir = proj_dir / "lean"
-    for d in (proj_dir / ".verleank", proj_dir / "prompts", rust_dir / "src", rust_dir / "tests" / "common", lean_dir):
+    dirs = [proj_dir / ".verleank", proj_dir / "prompts", rust_dir / "src", rust_dir / "tests" / "common", lean_dir]
+    if spec_lang == "python":
+        dirs.extend([proj_dir / "spec", proj_dir / "pbt"])
+    for d in dirs:
         d.mkdir(parents=True, exist_ok=True)
 
     existing_crate = (rust_dir / "Cargo.toml").exists()
@@ -738,7 +1185,7 @@ def init_rust_project(
 
     starter_demo = not existing_crate
     if starter_demo:
-        mods = "pub mod spec;\npub mod types;\n" if spec_source == "rust" else "pub mod types;\n"
+        mods = "pub mod spec;\npub mod types;\n" if spec_lang == "rust" else "pub mod types;\n"
         body = _STARTER_ISQRT_IMPL if lock_impl else _STARTER_ISQRT_STUB
         _write_new(
             rust_dir / "src" / "lib.rs",
@@ -746,11 +1193,25 @@ def init_rust_project(
             force=force,
         )
         _write_new(rust_dir / "src" / "types.rs", _STARTER_TYPES_RS.format(name=proj_name), force=force)
-        if spec_source == "rust":
+        if spec_lang == "rust":
             _write_new(rust_dir / "src" / "spec.rs", _STARTER_SPEC_RS.format(name=proj_name), force=force)
 
-    if spec_source == "lean":
-        spec_body = _STARTER_LEAN_SPEC_ISQRT if starter_demo else _STARTER_LEAN_SPEC_EMPTY
+    if spec_lang == "python":
+        _write_new(
+            proj_dir / "spec" / "spec.py",
+            _STARTER_PYTHON_SPEC.format(name=proj_name),
+            force=force,
+        )
+
+    if manifest.has_user_locked_spec_lean:
+        if starter_demo:
+            spec_body = (
+                _STARTER_LEAN_SPEC_ISQRT_WITH_PRE
+                if spec_lang == "python"
+                else _STARTER_LEAN_SPEC_ISQRT
+            )
+        else:
+            spec_body = _STARTER_LEAN_SPEC_EMPTY
         _write_new(
             lean_dir / "Spec.lean",
             _STARTER_LEAN_SPEC.format(name=proj_name, ns=namespace, body=spec_body),
@@ -785,7 +1246,17 @@ def rust_locked_relpaths(project_dir: Path, manifest: ProjectManifest) -> list[s
     """Project-relative paths `verleank sync` SHA-256 locks for a Rust project."""
     rust_dir = project_dir / "rust"
     rels = ["rust/Cargo.toml", "lean/Challenge.lean", "lean/comparator.json"]
-    rels.append("rust/src/spec.rs" if manifest.effective_spec_source == "rust" else "lean/Spec.lean")
+    if manifest.spec_lang == "rust":
+        rels.append("rust/src/spec.rs")
+    elif manifest.spec_lang == "python":
+        rels.append("spec/spec.py")
+        if manifest.has_types or (project_dir / "lean" / "GeneratedTypes.lean").exists():
+            rels.append("lean/GeneratedTypes.lean")
+        rels.extend(["lean/GeneratedSpec.lean", "lean/RustBridge.lean"])
+    if manifest.has_user_locked_spec_lean:
+        rels.append("lean/Spec.lean")
+    if manifest.has_time_bounds:
+        rels.append("lean/TimeM.lean")
     if (rust_dir / "src" / "types.rs").exists():
         rels.append("rust/src/types.rs")
     if manifest.lock_impl:
@@ -793,6 +1264,10 @@ def rust_locked_relpaths(project_dir: Path, manifest: ProjectManifest) -> list[s
             rel = p.relative_to(project_dir).as_posix()
             if rel not in rels:
                 rels.append(rel)
+    if manifest.bench_lock:
+        for brel in ("pbt/bench.py", "pbt/sut.py"):
+            if (project_dir / brel).exists() and brel not in rels:
+                rels.append(brel)
     return rels
 
 
@@ -817,14 +1292,24 @@ def root_function_names(report: TranslationReport) -> list[str]:
 
 
 def _refresh_lake_config(
-    lean_dir: Path, manifest: ProjectManifest, namespace: str, toolchain: AeneasToolchain
+    lean_dir: Path,
+    manifest: ProjectManifest,
+    namespace: str,
+    toolchain: AeneasToolchain,
+    *,
+    with_spec_equiv: bool | None = None,
 ) -> None:
+    include_equiv = manifest.needs_spec_equiv if with_spec_equiv is None else with_spec_equiv
     write_aeneas_lake_config(
         lean_dir,
         manifest.safe_pkg_name,
         namespace,
         toolchain,
-        with_spec=manifest.effective_spec_source == "lean",
+        with_spec=manifest.uses_spec_lean,
+        with_python_spec=manifest.spec_lang == "python",
+        with_types=manifest.has_types,
+        with_spec_equiv=include_equiv,
+        with_time=manifest.has_time_bounds,
     )
 
 
@@ -832,6 +1317,9 @@ def sync_rust_project(
     project_dir: Path,
     *,
     aeneas_dir: str | None = None,
+    run_stage1: bool = True,
+    transpiler: TranspilerMode | None = None,
+    spec_mode: SpecMode | None = None,
     timeout_s: float = 600.0,
 ) -> SyncReport:
     """Translate the crate, lock the specification, and generate `Challenge.lean` + scaffolds."""
@@ -839,12 +1327,14 @@ def sync_rust_project(
     existing = load_manifest(proj_dir)
     if not existing.is_rust_project:
         raise ValueError(f"`{proj_dir}` is not a Rust + Aeneas project.")
+    if spec_mode is not None:
+        existing.spec_mode = validate_project_config(existing.spec_lang, "rust", spec_mode)
     toolchain = resolve_aeneas_toolchain(aeneas_dir, manifest_aeneas_dir=existing.aeneas_dir)
     if aeneas_dir is not None and aeneas_dir != "":
         existing.aeneas_dir = str(toolchain.aeneas_dir)
     rust_dir = proj_dir / "rust"
     lean_dir = proj_dir / "lean"
-    spec_source = existing.effective_spec_source
+    spec_lang = existing.spec_lang
     notes: list[str] = []
 
     crate = rust_crate_name(rust_dir)
@@ -852,7 +1342,8 @@ def sync_rust_project(
     _policy_or_raise(rust_dir, allow_todo=True)
 
     lib_rs = rust_dir / "src" / "lib.rs"
-    if spec_source == "rust":
+    py_analysis: AnalysisResult | None = None
+    if spec_lang == "rust":
         spec_rs = rust_dir / "src" / "spec.rs"
         if not spec_rs.exists():
             raise FileNotFoundError(f"Missing Rust specification: {spec_rs}")
@@ -869,10 +1360,49 @@ def sync_rust_project(
                     + ", ".join(f"`{s}`" for s in stubbed)
                     + " (add `use` items if their types are not in scope)."
                 )
-    else:
+    elif spec_lang == "python":
+        spec_py = proj_dir / "spec" / "spec.py"
+        if not spec_py.exists():
+            raise FileNotFoundError(f"Missing Python specification: {spec_py}")
+        transpiler_mode: TranspilerMode = transpiler if transpiler is not None else existing.transpiler
+        existing.transpiler = transpiler_mode
+        py_analysis = analyze_python_spec(
+            spec_py,
+            project_name=existing.name,
+            spec_lang="python",
+            impl_lang="rust",
+            spec_mode=existing.effective_spec_mode,
+            existing_manifest=existing,
+            run_stage1=run_stage1,
+        )
+        backend = resolve_transpiler_backend(transpiler_mode, proj_dir)
+        split_res = transpile_file_split(
+            spec_py,
+            types_namespace="GeneratedTypes",
+            spec_namespace="GeneratedSpec",
+            run_stage1=run_stage1,
+            backend=backend,
+        )
+        if split_res.types_lean is not None:
+            _write_locked(lean_dir / "GeneratedTypes.lean", split_res.types_lean)
+            existing.has_types = True
+            py_analysis.manifest.has_types = True
+        else:
+            existing.has_types = False
+            py_analysis.manifest.has_types = False
+            gen_types = lean_dir / "GeneratedTypes.lean"
+            if gen_types.exists():
+                _set_writable(gen_types)
+                gen_types.unlink()
+        _write_locked(lean_dir / "GeneratedSpec.lean", split_res.spec_lean)
+        _write_locked(lean_dir / "RustBridge.lean", render_rust_bridge_lean())
+
+    if existing.has_user_locked_spec_lean:
         spec_lean = lean_dir / "Spec.lean"
         if not spec_lean.exists():
-            raise FileNotFoundError(f"Missing Lean specification: {spec_lean}")
+            raise FileNotFoundError(
+                f"Missing locked Lean specification `{spec_lean}` (required for `{existing.mode_summary}`)."
+            )
         _set_writable(spec_lean)
 
     # Drop the generated module directory of a previous crate name.
@@ -884,11 +1414,26 @@ def sync_rust_project(
     report = translate_rust_crate(rust_dir, lean_dir / namespace, namespace, toolchain, timeout_s=timeout_s)
     existing.rust_crate_name = crate
     existing.rust_namespace = namespace
-    _refresh_lake_config(lean_dir, existing, namespace, toolchain)
+    # Before analysis, include `Spec` only when user-locked `Spec.lean` already exists; omit `SpecEquiv`.
+    write_aeneas_lake_config(
+        lean_dir,
+        existing.safe_pkg_name,
+        namespace,
+        toolchain,
+        with_spec=existing.has_user_locked_spec_lean,
+        with_python_spec=spec_lang == "python",
+        with_types=existing.has_types,
+        with_spec_equiv=False,
+        with_time=existing.has_time_bounds,
+    )
 
     decl_sources = extract_decl_sources(report.types_lean, report.funs_lean, namespace)
     env_decls = inspect_rust_lean_env(
-        lean_dir, namespace, with_spec=spec_source == "lean", timeout_s=timeout_s
+        lean_dir,
+        namespace,
+        with_spec=existing.has_user_locked_spec_lean,
+        with_python_spec=spec_lang == "python",
+        timeout_s=timeout_s,
     )
 
     def rust_type_of(lean_ty: str) -> str | None:
@@ -904,13 +1449,20 @@ def sync_rust_project(
         crate_name=crate,
         root_functions=root_function_names(report),
         rust_type_of=rust_type_of,
+        python_analysis=py_analysis,
     )
     manifest = analysis.manifest
     notes.extend(analysis.notes)
 
-    if spec_source == "rust":
+    if spec_lang == "rust":
         for t in manifest.targets:
-            for suffix, present in (("_pre", t.has_pre), ("_post", t.has_post), ("_spec", t.body == "executable")):
+            if t.lean_only:
+                continue
+            for suffix, present in (
+                ("_pre", t.source_has_pre),
+                ("_post", t.source_has_post),
+                ("_spec", t.body == "executable"),
+            ):
                 full = f"{namespace}.spec.{t.name}{suffix}"
                 if present and decl_sources.get(full, ("", ""))[0] != "src/spec.rs":
                     raise AnalysisError(
@@ -930,10 +1482,38 @@ def sync_rust_project(
         if closure_errors:
             raise AnalysisError("The locked specification is not self-contained:\n  " + "\n  ".join(closure_errors))
 
+    if manifest.has_time_bounds:
+        timed_targets = [t.name for t in manifest.targets if t.has_time_bound]
+        _write_locked(lean_dir / "TimeM.lean", render_time_m_lean())
+        (lean_dir / "TimedFuns.lean").write_text(
+            generate_timed_funs_lean(report, timed_targets), encoding="utf-8"
+        )
+    _refresh_lake_config(lean_dir, manifest, namespace, toolchain)
+
     challenge_src, theorem_names = render_rust_challenge(manifest)
+    def_names = rust_challenge_def_names(manifest)
     challenge_path = lean_dir / "Challenge.lean"
     _write_locked(challenge_path, challenge_src)
-    _write_locked(lean_dir / "comparator.json", render_rust_comparator_config(theorem_names))
+    _write_locked(
+        lean_dir / "comparator.json", render_rust_comparator_config(theorem_names, def_names)
+    )
+    if manifest.is_idiomatic:
+        _write_if_missing_or_marker(
+            lean_dir / "Spec.lean", render_rust_idiomatic_spec_stub(manifest), PLACEHOLDER_MARKER
+        )
+    if manifest.needs_spec_equiv:
+        _write_if_missing_or_marker(
+            lean_dir / "SpecEquiv.lean",
+            render_rust_spec_equiv_stub(manifest),
+            PLACEHOLDER_MARKER,
+        )
+    else:
+        equiv_stub_path = lean_dir / "SpecEquiv.lean"
+        if equiv_stub_path.exists() and has_scaffold_marker(
+            equiv_stub_path.read_text(encoding="utf-8"), PLACEHOLDER_MARKER
+        ):
+            _set_writable(equiv_stub_path)
+            equiv_stub_path.unlink()
     _write_if_missing_or_marker(lean_dir / "Proof.lean", render_rust_proof_stub(manifest), PLACEHOLDER_MARKER)
 
     tests_dir = rust_dir / "tests"
@@ -943,11 +1523,24 @@ def sync_rust_project(
         _DOMAIN_PBT_HEADER.format(name=manifest.name) + _DOMAIN_PBT_EMPTY,
         force=False,
     )
-    if spec_source == "rust":
+    if spec_lang == "rust":
         _write_if_missing_or_marker(
             tests_dir / "spec_pbt.rs",
             render_spec_pbt_rs(manifest, report.rust_signatures),
             RUST_AUTOGEN_HEADER,
+        )
+    elif spec_lang == "python":
+        (proj_dir / "pbt").mkdir(parents=True, exist_ok=True)
+        _write_if_missing_or_marker(
+            proj_dir / "pbt" / "test_spec_pbt.py",
+            _render_python_pbt(manifest),
+            AUTOGEN_PY_HEADER,
+        )
+    if any(t.ffi for t in manifest.targets):
+        _write_if_missing_or_marker(
+            proj_dir / "playground.py",
+            render_playground_py(manifest, proj_dir),
+            AUTOGEN_PY_HEADER,
         )
 
     lake_bin = shutil.which("lake")
@@ -967,12 +1560,24 @@ def sync_rust_project(
             + (chal_proc.stdout + "\n" + chal_proc.stderr).strip()
         )
 
+    prev_ffi_hash: str | None = None
+    prev_ffi_artifacts: dict[str, str] = {}
+    try:
+        prev_locks = load_locks(proj_dir)
+        prev_ffi_hash = prev_locks.ffi_impl_sha256
+        prev_ffi_artifacts = dict(prev_locks.ffi_artifacts)
+    except (FileNotFoundError, ValueError, KeyError):
+        prev_ffi_hash = None
+        prev_ffi_artifacts = {}
+
     locked_files = {rel: sha256_file(proj_dir / rel) for rel in rust_locked_relpaths(proj_dir, manifest)}
     save_manifest(proj_dir, manifest)
     save_locks(
         proj_dir,
         LockState(
             files=locked_files,
+            ffi_impl_sha256=prev_ffi_hash,
+            ffi_artifacts=prev_ffi_artifacts,
             rust_locked_decls=extract_locked_decl_hashes(report.types_lean, report.funs_lean, report),
         ),
     )
@@ -1045,7 +1650,7 @@ def translate_project(
     proj_dir = project_dir.resolve()
     manifest = load_manifest(proj_dir)
     if not manifest.is_rust_project:
-        raise ValueError("`verleank translate` only applies to Rust + Aeneas projects (`--from rust`).")
+        raise ValueError("`verleank translate` only applies to Rust + Aeneas projects (`--impl rust`).")
     if not manifest.rust_namespace:
         raise ValueError("Project has not been synced yet (run `verleank sync` first).")
     toolchain = resolve_aeneas_toolchain(aeneas_dir, manifest_aeneas_dir=manifest.aeneas_dir)
@@ -1061,6 +1666,11 @@ def translate_project(
         )
     _policy_or_raise(rust_dir, allow_todo=True)
     report = translate_rust_crate(rust_dir, lean_dir / namespace, namespace, toolchain, timeout_s=timeout_s)
+    if manifest.has_time_bounds:
+        timed_targets = [t.name for t in manifest.targets if t.has_time_bound]
+        (lean_dir / "TimedFuns.lean").write_text(
+            generate_timed_funs_lean(report, timed_targets), encoding="utf-8"
+        )
     _refresh_lake_config(lean_dir, manifest, namespace, toolchain)
     outcome.functions = [report.short_name(it) for it in report.user_functions()]
     outcome.aeneas_version = report.aeneas_version

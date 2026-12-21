@@ -1,19 +1,26 @@
-# Rust + Aeneas Guide (`verleank init --from rust`)
+# Rust + Aeneas Guide (`verleank init --impl rust`)
 
 `verleank` can verify **safe Rust** directly: [Charon](https://github.com/AeneasVerif/charon) extracts
 the crate, [Aeneas](https://github.com/AeneasVerif/aeneas) translates it into a pure Lean 4 model, and
-you (or a coding agent) prove that model against a locked specification. The verified artifact is the
-Rust crate itself, so there is **no FFI step** and nothing from `core/` (`SpecCore`, `pyspec`, the
-Python transpiler) is involved.
+you (or a coding agent) prove that model against a locked specification — written in Lean
+(`--spec lean --impl rust`), Rust (`--spec rust --impl rust`, default `--spec-mode direct`, with
+optional `idiomatic` or user-locked `extend`), or strict Python (`--spec python --impl rust`, default
+`--spec-mode idiomatic`, with optional user-locked `extend` or `direct`), alongside optional `TimeM`
+worst-case complexity proofs, external bug hunting via `verleank hunt`, zero-copy PyO3 + `rust-numpy`
+Python drop-ins via `verleank ffi`, and verified-optimization benchmarking via `verleank bench`. All
+Rust tooling lives in `cli/verleank/` without modifying `core/`.
 
 ```text
-rust/src/spec.rs  or  lean/Spec.lean        (you write; LOCKED)
+spec/spec.py  or  rust/src/spec.rs  or  lean/Spec.lean        (you write; LOCKED)
    │
-   ▼  verleank sync          Charon + Aeneas → lean/<Crate>/{Types,Funs}.lean, Challenge.lean, locks
-   ▼  verleank prompt --copy ──► coding agent writes rust/src/lib.rs + lean/Proof.lean
-   ▼  verleank pbt           dependency-free `cargo test` property tests
+   ▼  verleank hunt          (optional) fuzz external SUT (`pbt/sut.py`) with SIGKILL watchdog + coverage
+   ▼  verleank sync          Charon + Aeneas → lean/<Crate>/, Challenge.lean, locks, playground.py, prompt
+   ▼  verleank prompt --copy ──► coding agent writes rust/src/lib.rs + lean/Proof.lean (+ Spec/SpecEquiv)
+   ▼  verleank pbt           `cargo test` (-F unsafe-code) + Python Hypothesis PBT (if --spec python)
    ▼  verleank translate     refresh the Lean model after every Rust edit
-   ▼  verleank audit         zero-trust gate (locks, safe-Rust policy, re-translation, kernel replay)
+   ▼  verleank ffi           (optional) zero-copy PyO3 + rust-numpy Python drop-in + binary PBT
+   ▼  verleank bench         (optional) multi-scenario benchmarks, baselines, speedup gates & release ASM
+   ▼  verleank audit         zero-trust gate (locks, safe Rust, re-translation, TimeM, bwrap comparator, FFI)
 ```
 
 ---
@@ -39,12 +46,12 @@ Mathlib: a first `verleank sync` takes about a minute, later ones a few seconds.
 
 ---
 
-## 2. Two Workflows
+## 2. Three Specification Modes
 
-### 2.1 Lean specification (default: `--spec lean`)
+### 2.1 Lean specification (`--spec lean --impl rust`)
 
 ```bash
-verleank init projects/my_crate --from rust
+verleank init projects/my_crate --spec lean --impl rust
 # edit lean/Spec.lean, rust/src/types.rs, and the signatures in rust/src/lib.rs
 verleank sync projects/my_crate
 ```
@@ -69,7 +76,8 @@ end Spec
 ```
 
 For every `Spec.<t>_post` there must be a crate-root function `pub fn <t>(...)` in `rust/src/lib.rs`
-(a `todo!()` stub is enough to run `sync`). The obligation is
+(a `todo!()` stub is enough to run `sync`). You may also declare standalone `def <name>_prop (args...) : Prop`
+theorem obligations inside `namespace Spec`. The per-target obligation is
 
 ```lean
 theorem <t>_correct (args...) [(h_pre : Spec.<t>_pre args)] :
@@ -90,15 +98,17 @@ How Rust signatures look in Lean:
 | `&[T]`, `Vec<T>`, `[T; N]` | `Slice T`, `alloc.vec.Vec T`, `Array T N#usize` |
 | `struct S { .. }` in `types.rs` | `<Crate>.types.S` (a Lean `structure`) |
 
-**Verify existing code:** add `--lock-impl` (`verleank init <dir> --from rust --lock-impl` on a
+**Verify existing code:** add `--lock-impl` (`verleank init <dir> --spec lean --impl rust --lock-impl` on a
 directory that already contains `rust/`). Every file under `rust/src/` is then SHA-256 locked and only
 `lean/Proof.lean` is left to write.
 
-### 2.2 Rust specification (`--spec rust`)
+### 2.2 Rust specification (`--spec rust --impl rust`)
 
 ```bash
-verleank init projects/my_crate --from rust --spec rust
-# edit rust/src/spec.rs (and rust/src/types.rs)
+verleank init projects/my_crate --spec rust --impl rust                       # default: --spec-mode direct
+verleank init projects/my_crate --spec rust --impl rust --spec-mode idiomatic # agent writes Spec.lean + ↔ SpecEquiv
+verleank init projects/my_crate --spec rust --impl rust --spec-mode extend    # user owns & locks Spec.lean + → SpecEquiv
+# edit rust/src/spec.rs (and rust/src/types.rs; plus lean/Spec.lean if --spec-mode extend)
 verleank sync projects/my_crate     # appends `todo!()` stubs to lib.rs for new targets
 ```
 
@@ -133,15 +143,79 @@ Consequences worth knowing:
   implementation is used as a PBT oracle only.
 - `sync` generates `rust/tests/spec_pbt.rs`, which fuzzes every target against its executable contract.
 
+### 2.3 Python specification (`--spec python --impl rust`)
+
+```bash
+verleank init projects/my_crate --spec python --impl rust                     # default: --spec-mode idiomatic
+verleank init projects/my_crate --spec python --impl rust --spec-mode extend  # user owns & locks Spec.lean (→)
+verleank init projects/my_crate --spec python --impl rust --spec-mode direct  # direct GeneratedSpec + RustBridge
+# edit spec/spec.py (and lean/Spec.lean if --spec-mode extend) and signatures in rust/src/lib.rs
+verleank sync projects/my_crate
+```
+
+`spec/spec.py` uses pure total immutable `pyspec` (`@target`, `@requires`, `@ensures`, `@spec`) and is
+transpiled to locked `lean/GeneratedSpec.lean` alongside locked `lean/RustBridge.lean` (mapping
+`Aeneas.Std` fixed-width scalars `I8`..`I128`/`U8`..`U128`/`Isize`/`Usize`, `Slice`, `alloc.vec.Vec`,
+`Option`, and tuples to mathematical `Int`/`Array`/`Option`/`Prod`).
+
+- **`--spec-mode idiomatic` (default for `--spec python`):** The agent writes a clean, readable
+  `lean/Spec.lean` directly in **Aeneas types** (`I64`, `Usize`, `Slice`, `alloc.vec.Vec`,
+  `<Crate>.Types` — matching `--spec lean`, never importing `GeneratedSpec`, `RustBridge`, `<Crate>.Funs`,
+  `TimedFuns`, `TimeM`, `SpecEquiv`, or `Proof`) and proves adapter equivalences in `lean/SpecEquiv.lean`
+  bridging `Spec.*` and locked `GeneratedSpec.*` through `RustBridge` (`_pre_equiv`, `_post_equiv`, and
+  `_time_bound_equiv`). Main theorems in `Challenge.lean` (`*_correct`, `*_time_bound`) are stated purely
+  in `Spec` language with zero `RustBridge`/`GeneratedSpec` clutter, and `Proof.lean` proves directly
+  against `Spec.*`.
+- **`--spec-mode extend` (user-owned locked `lean/Spec.lean`):** You own and SHA-256-lock **both**
+  `spec/spec.py` and `lean/Spec.lean` (or graduate later via `verleank sync <dir> --spec-mode extend`).
+  `Challenge.lean` directly does `import Spec` (zero `Spec.* := sorry` holes), `SpecEquiv.lean` proves
+  only **one-way Hoare-consequence implications** (`GeneratedSpec.pre → Spec.pre`,
+  `Spec.post → GeneratedSpec.post`, `Spec.time_bound ≤ GeneratedSpec.time_bound`), and `Spec.lean` may
+  add extra Lean-only `Spec.<extra>_post` Rust targets (no `SpecEquiv` needed) and standalone
+  `Spec.<name>_prop : Prop` obligations.
+- **`--spec-mode direct`:** Skips `Spec.lean` and `SpecEquiv.lean` and proves directly against
+  `GeneratedSpec.lean` + `RustBridge`.
+- **Optional worst-case loop complexity (`TimeM`):** Declaring `@spec def <t>_time_bound(...) -> int`
+  (or `def Spec.<t>_time_bound ... : Nat` in `--spec lean`) unlocks locked `lean/TimeM.lean` +
+  mechanically derived `lean/TimedFuns.lean` (rewriting `Aeneas.Std.loop` to `TimeM.loopIter` without
+  modifying `lean/<Crate>/`), adds a locked `<t>_time_bound` theorem to `Challenge.lean`, and enables an
+  Environment-level `time_complexity_policy` check forbidding hidden inner loops or recursion.
+- **External bug hunting (`verleank hunt`):** Place an untrusted library adapter (`sut_<target>`, plus
+  optional `strategy_<target>`) in `pbt/sut.py` and run `verleank hunt <dir> --with numpy --coverage --save`.
+  Calls run in a warm isolated worker guarded by a `SIGKILL` watchdog timeout; shrunk counterexamples are
+  persisted to `pbt/counterexamples.json` and replayed automatically against the verified FFI drop-in.
+- **Zero-copy PyO3 + `rust-numpy` FFI (`verleank ffi`):** Generates an isolated `dist/py_bridge/` `cdylib`
+  (`pyo3 = "0.25"`, `numpy = "0.25"`, `lto = "thin"`, optional `--native-cpu`) depending on `../../rust` by
+  path so `rust/` stays dependency-free and `-F unsafe-code`. 1D C-contiguous NumPy arrays are borrowed
+  zero-copy as `&[T]` and `Vec<T>` returns zero-copy via `into_pyarray`, while `dist/<pkg>_ffi.py`
+  enforces decidable `@requires` preconditions (`ValueError`) and powers `playground.py`.
+- **Verified-optimization benchmarking (`verleank bench` & `verleank prompt --optimize`):** Benchmarks
+  `dist/<pkg>_ffi.py` (showing wrapper vs. raw `_NATIVE` timings) against `pbt/bench.py` / `pbt/sut.py` /
+  `@oracle`, checks output equivalence, saves verified baselines (`--save-baseline` / `--compare`),
+  enforces `[bench].min_speedup` (`--check`), locks `pbt/bench.py` + `pbt/sut.py` when `[bench].lock = true`,
+  and inspects release assembly for `DIV/REM` vs. `SIMD` instructions (`--asm`).
+
 ---
 
 ## 3. Project Layout & Ownership
 
 ```text
 projects/<name>/
-├── verleank.toml                 # manifest (`[rust]`: spec_source, crate_name, namespace, lock_impl, aeneas_dir)
-├── .verleank/locks.json          # SHA-256 locks + `rust_locked_decls` (locked Lean declaration snapshots)
-├── prompts/agent_task.md         # generated agent prompt
+├── verleank.toml                 # manifest (`[rust]`, optional `[hunt]` and `[bench]`)
+├── .verleank/
+│   ├── locks.json                # SHA-256 locks + `rust_locked_decls` + FFI artifact hashes
+│   └── bench_baseline.json       # optional verified baseline timings (`verleank bench --save-baseline`)
+├── spec/spec.py                  # [USER / LOCKED] Python spec (`--spec python`)
+├── pbt/
+│   ├── test_spec_pbt.py          # auto-generated Hypothesis suite (`--spec python`)
+│   ├── sut.py                    # [USER] optional external SUT adapter (`verleank hunt` / `bench`)
+│   ├── bench.py                  # [USER] optional multi-scenario benchmarks (lockable via `[bench].lock`)
+│   └── counterexamples.json      # saved bug-hunt counterexamples replayed by FFI, PBT, playground & audit
+├── prompts/
+│   ├── agent_task.md             # generated verification prompt
+│   └── optimize_task.md          # generated verified-optimization prompt (`verleank prompt --optimize`)
+├── playground.py                 # auto-generated Python drop-in playground (for FFI targets)
+├── dist/                         # optional PyO3 `py_bridge/` crate, `.so` & `<pkg>_ffi.py` wrapper
 ├── rust/
 │   ├── Cargo.toml                # [LOCKED]
 │   ├── src/
@@ -155,14 +229,18 @@ projects/<name>/
 └── lean/
     ├── lean-toolchain, lakefile.toml, lake-manifest.json   # derived; regenerated by sync/translate
     ├── <Crate>/Types.lean, Funs.lean, translation.json     # GENERATED by Charon + Aeneas — never edit
-    ├── Spec.lean                 # [USER / LOCKED] (`--spec lean`)
-    ├── Challenge.lean            # [LOCKED] exact theorem statements
+    ├── GeneratedSpec.lean, RustBridge.lean                 # [LOCKED] (`--spec python`)
+    ├── TimeM.lean, TimedFuns.lean                          # [LOCKED] (when `<t>_time_bound` declared)
+    ├── Spec.lean                 # [USER / LOCKED] (`--spec lean` / `extend`) or [AGENT] idiomatic spec (`idiomatic`)
+    ├── SpecEquiv.lean            # [AGENT] `Spec ↔` (`idiomatic`) or `Spec →` (`extend`) primary spec
+    ├── Challenge.lean            # [LOCKED] exact theorem statements (imports `Spec` directly in `--spec lean` & `extend`)
     ├── comparator.json           # [LOCKED]
     └── Proof.lean                # [AGENT] one self-contained file
 ```
 
-`lean/Proof.lean` must be a single file: the audit rebuilds the project from only the generated
-translation, the locked files, and `Proof.lean`.
+`lean/Proof.lean` (plus `Spec.lean` / `SpecEquiv.lean` when enabled by `--spec-mode`)
+must be self-contained: the audit rebuilds the project from scratch using only the fresh translation,
+locked files, and those files.
 
 ---
 
@@ -218,8 +296,9 @@ theorem gap_correct (a : U32) (b : U32) (h_pre : RsDemo.spec.gap_pre a b = ok tr
   split <;> step*
 ```
 
-The complete worked example is [`projects/rust_isqrt/`](../projects/rust_isqrt) (a loop, a `&mut`
-function, and a function returning a locked `struct`).
+Worked examples:
+- [`projects/rust_isqrt/`](../projects/rust_isqrt) — `--spec lean` with a `while` loop, `&mut u64`, and locked `struct`.
+- [`projects/numpy_verified/`](../projects/numpy_verified) — `--spec python` (idiomatic `Spec.lean` + `SpecEquiv.lean`) with `TimeM` complexity proofs (`TimeM.loopIter_spec_decr`), Barrett modular reduction, zero-copy PyO3/`rust-numpy` FFI, and `verleank bench` optimization.
 
 Notes for this Aeneas revision: `scalar_tac` treats products of variables as opaque, so state
 non-linear facts explicitly (`Nat.mul_le_mul`, `ring`); stating a separate lemma about
@@ -246,22 +325,25 @@ skips targets with `&mut` arguments, borrowed results, or generics (cover those 
 
 | # | Check | What it rules out |
 |---|---|---|
-| 1 | `spec_locks` | Any edit to the spec, `types.rs`, `Cargo.toml`, `Challenge.lean`, `comparator.json` (and all of `rust/src/` with `--lock-impl`) |
-| 2 | `rust_escape_scan` | `unsafe`, raw pointers, `extern`, linkage attributes, inline asm, `#[path]`, `include!*`, `env!`, every `cfg` except exactly `#[cfg(test)]`, `build.rs`, proc-macro crates, a relocated `[lib] path`, `.cargo/config*`, leftover `todo!()`; then `cargo check` with `-F unsafe-code` |
-| 3 | `retranslate_determinism` | Hand-edited or stale `lean/<Crate>/` (a fresh Charon + Aeneas run must match byte-for-byte, with no extra files), and any change to the Lean text generated from locked Rust sources |
-| 4 | `source_escape_scan` | `sorry`, `axiom`, `native_decide`, `unsafe`, … or the unfinished placeholder in `Proof.lean` |
-| 5 | `lean_sandbox` | Agent Lean code (elaboration, `#print axioms`) touching anything outside the workspace's `.lake/`: every Lean step runs in `bwrap` with no network, `$HOME` hidden and an empty environment (`--allow-unsandboxed` marks the audit TAINTED) |
-| 5 | `lake_build` | A broken workspace |
-| 6 | `spec_equiv_and_axioms` | Non-standard axioms (in a workspace built from scratch), and a specification whose meaning depends on agent-editable Rust |
-| 7 | `lake_comparator` | Anything short of an independent `bwrap`-sandboxed kernel replay of the exact `Challenge.lean` statements |
-| 8 | `rust_cargo_pbt` | Failing property tests |
-| 9 | `spec_fingerprint` | Re-locking a changed spec: `locks.json` is agent-writable, so pass the fingerprint recorded after your review as `--expect-fingerprint <sha256>` (covers locked files and the locked Rust declaration snapshots) |
+| 1 | `spec_locks` | Any edit to the spec, `types.rs`, `Cargo.toml`, `Challenge.lean`, `comparator.json`, locked `RustBridge`/`TimeM`/`TimedFuns`, locked `pbt/{bench,sut}.py` (when `[bench].lock = true`), or `rust/src/` (`--lock-impl`) |
+| 2 | `retranspile_determinism` | (`--spec python`) Stale or tampered `GeneratedSpec.lean` / `GeneratedTypes.lean` |
+| 3 | `rust_escape_scan` | `unsafe`, raw pointers, `extern`, linkage attributes, inline asm, `#[path]`, `include!*`, `env!`, every `cfg` except exactly `#[cfg(test)]`, `build.rs`, proc-macro crates, a relocated `[lib] path`, `.cargo/config*`, leftover `todo!()`; then `cargo check` with `-F unsafe-code` |
+| 4 | `retranslate_determinism` | Hand-edited or stale `lean/<Crate>/` (a fresh Charon + Aeneas run must match byte-for-byte, with no extra files), changed `TimedFuns.lean`, and any change to the Lean text generated from locked Rust sources |
+| 5 | `source_escape_scan` | `sorry`, `axiom`, `native_decide`, `unsafe`, … or unfinished placeholders in `Proof.lean` (and `Spec.lean` / `SpecEquiv.lean` under `--spec python`, also forbidding `GeneratedSpec`/`RustBridge`/`<Crate>.Funs`/`TimedFuns`/`TimeM`/`SpecEquiv`/`Proof` imports in `Spec.lean`) |
+| 6 | `lean_sandbox` | Agent Lean code (elaboration, `#print axioms`) touching anything outside the workspace's `.lake/`: every Lean step runs in `bwrap` with no network, `$HOME` and `/tmp` hidden and an empty environment (`--allow-unsandboxed` marks the audit TAINTED) |
+| 7 | `lake_build` | A broken workspace |
+| 8 | `spec_equiv_and_axioms` | Non-standard axioms (in a workspace built from scratch), weakened `SpecEquiv` signatures (`↔`), or a specification whose meaning depends on agent-editable Rust |
+| 9 | `time_complexity_policy` | (When `<t>_time_bound` is used) Hidden inner loops or recursive helpers reachable from timed loop bodies or setup code |
+| 10 | `lake_comparator` | Anything short of an independent `bwrap`-sandboxed kernel replay of the exact `Challenge.lean` statements |
+| 11 | `rust_cargo_pbt` / `python_hypothesis_pbt` | Failing `cargo test` properties or Python Hypothesis / counterexample checks |
+| 12 | `ffi_binary_integrity` | (When `dist/` was built) Stale `rust/src/` hash, modified `dist/py_bridge/{Cargo.toml,src/lib.rs}` or `dist/<pkg>_ffi.py`, handwritten `unsafe` in the PyO3 bridge, or failing FFI binary PBT / counterexample replay |
+| 13 | `spec_fingerprint` | Re-locking a changed spec: `locks.json` is agent-writable, so pass the fingerprint recorded after your review as `--expect-fingerprint <sha256>` (covers locked files and the locked Rust declaration snapshots) |
 
 Static gates run first, and a crate that fails the safe-Rust policy is never handed to cargo or
-Charon. Checks 6–7 run in a throwaway stage that contains only the fresh translation, the locked
-files, and `Proof.lean`; the project's own `.lake` is never trusted. The stage hardlinks the prebuilt
-Aeneas + Mathlib `.olean`s (so it is created in seconds); it lives under `<project>/.verleank/` when
-that is on the same filesystem as the Aeneas checkout, otherwise under `<aeneas>/backends/lean/.lake/`,
+Charon. Checks 7–10 run in a throwaway stage that contains only the fresh translation, the locked
+files, and the proof/spec files; the project's own `.lake` is never trusted. The stage hardlinks the
+prebuilt Aeneas + Mathlib `.olean`s (so it is created in seconds); it lives under `<project>/.verleank/`
+when that is on the same filesystem as the Aeneas checkout, otherwise under `<aeneas>/backends/lean/.lake/`,
 and is always removed afterwards.
 
 ### Why the specification cannot be bypassed
@@ -279,11 +361,13 @@ and is always removed afterwards.
 
 ### Trusted computing base
 
-You trust: the locked specification (`lean/Spec.lean` or `rust/src/spec.rs`, plus `types.rs`),
-`Challenge.lean`, the Lean kernel, and **Charon + Aeneas** as a faithful Rust → Lean translation
-(reported with their versions in the audit's TCB footprint), including the Aeneas Lean library's
-models of the Rust standard library. You do not trust `lib.rs`, the generated Lean files, or
-`Proof.lean`.
+You trust: the locked specification (`lean/Spec.lean`, `rust/src/spec.rs`, or `spec/spec.py` +
+`GeneratedSpec.lean` / `RustBridge.lean` / idiomatic `Spec.lean`, plus `types.rs` and optional
+`TimeM.lean` / `TimedFuns.lean`), `Challenge.lean`, the Lean kernel, **Charon + Aeneas** as a faithful
+Rust → Lean translation (reported with their versions in the audit's TCB footprint, including the Aeneas
+Lean library's models of the Rust standard library), and (when `verleank ffi` is used) the generated
+PyO3 glue (`dist/py_bridge/` + `dist/<pkg>_ffi.py`, which enforces decidable `@requires` preconditions).
+You do not trust `lib.rs`, the generated `<Crate>/*.lean` model, `SpecEquiv.lean`, or `Proof.lean`.
 
 ---
 
@@ -293,8 +377,12 @@ models of the Rust standard library. You do not trust `lib.rs`, the generated Le
   state, interior mutability, concurrency, or unmodelled `std` / external-crate APIs. An unsupported
   item makes Aeneas emit an opaque template, which `verleank` rejects with the offending names.
 - Verification targets must be **monomorphic crate-root functions** (generic helpers are fine).
-- No FFI and no Python packaging: `verleank ffi` rejects Rust projects.
-- Lean `Plausible` and Python Hypothesis suites do not apply; properties run with `cargo test`.
+- `TimeM` complexity proofs currently support at most one top-level loop per timed target (with loop-free
+  O(1) body/setup).
+- Rust PyO3 + `rust-numpy` FFI codegen currently supports integer/bool scalars, 1D C-contiguous `&[T]`,
+  `Vec<T>`, `Option<T>`, `Option<Vec<T>>`, and `()` (no custom Rust structs/enums across PyO3 yet).
+- Lean `Plausible` does not apply to Rust models; properties run via `cargo test` (plus Python Hypothesis
+  on `--spec python` and FFI drop-ins).
 - `--no-compile` has no effect on Rust projects: `sync` needs Lean to read exact signatures.
 
 ## 8. Troubleshooting

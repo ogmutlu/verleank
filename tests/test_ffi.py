@@ -100,7 +100,8 @@ def test_ffi_codegen_deterministic_and_generated_wrapper_passes_ty(tmp_path: Pat
                 "RichDemo.checkedInc",
                 (("x", "int"),),
                 "int",
-                pre_check_fn="RichDemo.Spec.checked_inc_pre",
+                pre_assumption_fn="RichDemo.Spec.checked_inc_pre",
+                py_pre_expr="x > 0",
                 sound_spec_kind="post",
                 sound_spec_fn="RichDemo.Spec.checked_inc_post",
                 sound_proof_thm="RichDemo.Proof.checked_inc_correct",
@@ -116,9 +117,10 @@ def test_ffi_codegen_deterministic_and_generated_wrapper_passes_ty(tmp_path: Pat
     assert lean1 == lean2
     assert "import FFI.Codec" in lean1
     assert "@[export verleank_echo]" in lean1
-    assert "private def dec_pre_checked_inc" in lean1
-    assert "FFI.Codec.encErr 3" in lean1
+    assert "private def dec_pre_checked_inc" not in lean1
+    assert "FFI.Codec.encErr 3" not in lean1
     assert "theorem export_checked_inc_sound" in lean1
+    assert "((RichDemo.Spec.checked_inc_pre _verleank_arg_0) →" in lean1
 
     c_shim = generate_c_shim(rich_spec, "initialize_pkg_RichDemo_Exports")
     assert '#include "verleank_runtime.h"' in c_shim
@@ -471,7 +473,8 @@ end DemoImpl
                 "DemoImpl.positiveInc",
                 (("x", "int"),),
                 "int",
-                pre_check_fn="DemoImpl.positiveInc_pre",
+                pre_assumption_fn="DemoImpl.positiveInc_pre",
+                py_pre_expr="x > 0",
                 sound_spec_kind="post",
                 sound_spec_fn="DemoImpl.positiveInc_post",
                 sound_proof_thm="DemoImpl.positiveInc_correct",
@@ -803,7 +806,8 @@ end AdtImpl
                 "AdtImpl.evalExpr",
                 (("e", "Expr"),),
                 "EvalRes",
-                pre_check_fn="AdtImpl.evalExpr_pre",
+                pre_assumption_fn="AdtImpl.evalExpr_pre",
+                py_pre_expr='not (type(e).__name__ == "Call" and getattr(e, "name", None) == "")',
                 sound_spec_kind="post",
                 sound_spec_fn="AdtImpl.evalExpr_post",
                 sound_proof_thm="AdtImpl.evalExpr_correct",

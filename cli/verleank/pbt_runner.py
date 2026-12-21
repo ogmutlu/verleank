@@ -61,6 +61,33 @@ def _python_env(project_dir: Path) -> dict[str, str]:
     return env
 
 
+def python_runner_cmd(
+    project_dir: Path,
+    *,
+    extra_packages: tuple[str, ...] = (),
+) -> list[str]:
+    """Build the Python invocation prefix respecting `[hunt].python` / `[hunt].packages`."""
+    try:
+        manifest = load_manifest(project_dir)
+    except FileNotFoundError:
+        return [sys.executable]
+    if manifest.hunt_python:
+        return [manifest.hunt_python]
+    pkgs = list(manifest.hunt_packages)
+    if pkgs:
+        uv_bin = shutil.which("uv")
+        if uv_bin is not None:
+            cmd = [uv_bin, "run"]
+            seen: set[str] = set()
+            for p in (*extra_packages, *pkgs):
+                if p not in seen:
+                    seen.add(p)
+                    cmd.extend(["--with", p])
+            cmd.append("python")
+            return cmd
+    return [sys.executable]
+
+
 def run_python_pbt(
     project_dir: Path,
     *,
@@ -79,7 +106,8 @@ def run_python_pbt(
         )
 
     env = _python_env(project_dir)
-    cmd = [sys.executable, "-m", "pytest", "-v", *(str(p) for p in test_files)]
+    py_prefix = python_runner_cmd(project_dir, extra_packages=("pytest", "hypothesis"))
+    cmd = [*py_prefix, "-m", "pytest", "-v", *(str(p) for p in test_files)]
     if ffi_only:
         env["VERLEANK_TEST_FFI"] = "1"
         cmd.extend(["-k", "test_ffi_"])
@@ -255,28 +283,38 @@ def run_pbt(
     if manifest.is_rust_project:
         report = PBTRunReport()
         skipped = "Rust + Aeneas project (properties run with `cargo test`)."
-        for flag, kind in ((python, "python"), (lean, "lean"), (ffi, "ffi")):
-            if flag:
-                report.outcomes.append(PBTSuiteOutcome(kind=kind, passed=True, skipped=True, summary=skipped))
+        has_py_pbt = (proj_dir / "pbt").is_dir() and any((proj_dir / "pbt").glob("test_*.py"))
+        if python:
+            if manifest.effective_spec_source == "python" and has_py_pbt:
+                report.outcomes.append(run_python_pbt(proj_dir, ffi_only=False))
+            else:
+                report.outcomes.append(PBTSuiteOutcome(kind="python", passed=True, skipped=True, summary=skipped))
+        if lean:
+            report.outcomes.append(PBTSuiteOutcome(kind="lean", passed=True, skipped=True, summary=skipped))
+        if ffi:
+            if has_py_pbt:
+                report.outcomes.append(run_python_pbt(proj_dir, ffi_only=True))
+            else:
+                report.outcomes.append(PBTSuiteOutcome(kind="ffi", passed=True, skipped=True, summary=skipped))
         if rust or not (python or lean or ffi):
             report.outcomes.append(run_rust_pbt(proj_dir))
         return report
     if rust:
-        raise ValueError("`--rust` PBT only applies to Rust + Aeneas projects (`--from rust`).")
+        raise ValueError("`--rust` PBT only applies to Rust + Aeneas projects (`--impl rust`).")
 
     if not python and not lean and not ffi:
         lean = True
-        python = manifest.origin == "python"
+        python = manifest.uses_python_files
 
     report = PBTRunReport()
     if python:
-        if manifest.origin == "lean":
+        if not manifest.uses_python_files:
             report.outcomes.append(
                 PBTSuiteOutcome(
                     kind="python",
                     passed=True,
                     skipped=True,
-                    summary="Lean-origin project (no Python spec PBT).",
+                    summary="Pure Lean project (no Python spec PBT).",
                 )
             )
         else:

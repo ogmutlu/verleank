@@ -91,7 +91,7 @@ MUTATING_METHODS: frozenset[str] = frozenset(
 )
 
 PYSPEC_DECORATORS: frozenset[str] = frozenset(
-    {"requires", "ensures", "spec", "inductive", "rule", "lean_spec", "strategy", "target", "oracle"}
+    {"requires", "ensures", "spec", "inductive", "rule", "strategy", "target", "oracle"}
 )
 
 _PYSPEC_MODULES: frozenset[str] = frozenset(
@@ -719,14 +719,14 @@ class _Stage2Analyzer:
             decs = {_decorator_name(d) for d in fn.decorator_list}
             if "oracle" in decs:
                 oracle_roots.add(name)
-                if decs & {"target", "spec", "inductive", "lean_spec"}:
+                if decs & {"target", "spec", "inductive"}:
                     self._err(
                         "E_SOUNDNESS",
-                        f"Function '{name}' cannot combine @oracle with @target, @spec, @inductive, or @lean_spec.",
+                        f"Function '{name}' cannot combine @oracle with @target, @spec, or @inductive.",
                         fn,
                     )
             elif (
-                decs & {"target", "spec", "inductive", "lean_spec", "requires", "ensures"}
+                decs & {"target", "spec", "inductive", "requires", "ensures"}
             ) or not name.startswith("_"):
                 spec_roots.add(name)
         if not oracle_roots:
@@ -1258,12 +1258,6 @@ class _Stage2Analyzer:
                 self._err(
                     "E_SOUNDNESS",
                     f"Decorator '@{dname}' must be the bare name imported from `pyspec` (no attribute access).",
-                    dec,
-                )
-            elif dname == "lean_spec" and isinstance(dec, ast.Call):
-                self._err(
-                    "E_SOUNDNESS",
-                    "`@lean_spec` takes no arguments; use bare `@lean_spec` on a `@target` function.",
                     dec,
                 )
             elif dname in {"requires", "ensures"}:

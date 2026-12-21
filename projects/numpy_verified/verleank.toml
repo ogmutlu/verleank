@@ -1,0 +1,66 @@
+# verleank project manifest — updated by `verleank sync`
+[project]
+name = "numpy_verified"
+spec = "python"
+impl = "rust"
+spec_mode = "idiomatic"
+transpiler = "python"
+has_types = false
+lean_pkg_name = "numpy_verified"
+specs = ["take_wrap_time_bound", "arange_len", "arange_i64_time_bound"]
+oracles = {}
+
+[rust]
+crate_name = "numpy_verified"
+namespace = "NumpyVerified"
+aeneas_dir = ""
+
+[hunt]
+packages = ["numpy"]
+timeout_s = 0.5
+max_examples = 200
+
+[bench]
+timeout_s = 0.5
+sample_ms = 100.0
+native_cpu = true
+lock = true
+min_speedup = { arange_i64 = 1.1, take_wrap = 0.7 }
+
+[[targets]]
+name = "arange_i64"
+body = "stub"
+contract = "bool"
+contract_reason = "fully executable bool @ensures"
+params = [["start", "i64"], ["stop", "i64"], ["step", "i64"], ["_max_len", "usize"]]
+ret_type = "Vec<i64>"
+lean_params = [["start", "I64"], ["stop", "I64"], ["step", "I64"], ["_max_len", "Usize"]]
+lean_ret_type = "alloc.vec.Vec I64"
+spec_lean_params = [["start", "Int"], ["stop", "Int"], ["step", "Int"], ["max_len", "Int"]]
+spec_lean_ret_type = "Array (Int)"
+impl = "rust"
+pbt_relation = "exact"
+ffi = true
+has_pre = true
+pre_decidable = true
+has_post = true
+has_time_bound = true
+
+[[targets]]
+name = "take_wrap"
+body = "stub"
+contract = "bool"
+contract_reason = "fully executable bool @ensures"
+params = [["a", "&[i64]"], ["indices", "&[i64]"]]
+ret_type = "Vec<i64>"
+lean_params = [["a", "Slice I64"], ["indices", "Slice I64"]]
+lean_ret_type = "alloc.vec.Vec I64"
+spec_lean_params = [["a", "Array (Int)"], ["indices", "Array (Int)"]]
+spec_lean_ret_type = "Array (Int)"
+impl = "rust"
+pbt_relation = "exact"
+ffi = true
+has_pre = true
+pre_decidable = true
+has_post = true
+has_time_bound = true

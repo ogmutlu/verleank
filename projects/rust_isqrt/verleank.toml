@@ -1,19 +1,15 @@
 # verleank project manifest — updated by `verleank sync`
 [project]
 name = "rust_isqrt"
-origin = "rust"
-idiomatic_spec = false
-transpiler = "python"
-has_types = false
+spec = "lean"
+impl = "rust"
 lean_pkg_name = "rust_isqrt"
 specs = ["IsIsqrt"]
 oracles = {}
 
 [rust]
-spec_source = "lean"
 crate_name = "rust_isqrt"
 namespace = "RustIsqrt"
-lock_impl = false
 aeneas_dir = ""
 
 [[targets]]
@@ -25,7 +21,6 @@ ret_type = "u64"
 lean_params = [["n", "U64"]]
 lean_ret_type = "U64"
 impl = "rust"
-lean_spec = false
 pbt_relation = "exact"
 ffi = false
 has_pre = false
@@ -41,7 +36,6 @@ ret_type = "u64"
 lean_params = [["x", "U64"]]
 lean_ret_type = "U64"
 impl = "rust"
-lean_spec = false
 pbt_relation = "exact"
 ffi = false
 has_pre = false
@@ -57,7 +51,6 @@ ret_type = "crate::types::SqrtRem"
 lean_params = [["n", "U64"]]
 lean_ret_type = "RustIsqrt.types.SqrtRem"
 impl = "rust"
-lean_spec = false
 pbt_relation = "exact"
 ffi = false
 has_pre = false

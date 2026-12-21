@@ -83,6 +83,8 @@ class FFIFuncSpec:
     doc: str = ""
     pre_check_fn: str = ""
     pre_assumption_fn: str = ""
+    py_pre_check: bool = False
+    py_pre_expr: str = ""
     sound_spec_kind: Literal["none", "post", "eq_spec"] = "none"
     sound_spec_fn: str = ""
     sound_proof_thm: str = ""
@@ -104,6 +106,7 @@ class FFIModuleSpec:
     funcs: tuple[FFIFuncSpec, ...]
     adts: tuple[FFIAdtSpec, ...] = ()
     py_types_module: str = ""
+    py_spec_relpath: str = ""
 
 
 @dataclass(frozen=True)
@@ -937,11 +940,11 @@ def generate_lean_exports(spec: FFIModuleSpec) -> str:
     """Generate a Lean 4.36.0 module exporting functions via `ByteArray -> ByteArray`.
 
     Emits total, zero-`partial` binary ADT codecs for all user ADTs reachable from
-    `spec.funcs`. When `pre_check_fn` is set on a function, the generated export ALWAYS
-    checks the decidable precondition at runtime (returning error tag `3` -> Python
-    `ValueError` on violation). When `sound_proof_thm` and `sound_spec_kind` are set,
-    a kernel-checked `export_<name>_sound` theorem is emitted proving every `ok` response
-    satisfies the spec.
+    `spec.funcs`. Preconditions are enforced on the Python FFI boundary rather than
+    at runtime inside Lean: when `sound_proof_thm` and `sound_spec_kind` are set,
+    a kernel-checked `export_<name>_sound` theorem is emitted proving every `ok`
+    response satisfies the spec (assuming `pre_assumption_fn` / `pre_check_fn` as
+    an implication hypothesis whenever the function has a precondition).
     """
     adt_map, parsed_fields, parsed_funcs = _parse_module_types(spec)
 
@@ -992,23 +995,8 @@ def generate_lean_exports(spec: FFIModuleSpec) -> str:
         lines.append(f"  pure {decode_pat}")
         lines.append("")
 
-        # 2. Optional decidable precondition helper (always enforced at runtime when decidable)
-        pre_call = ""
-        dec_pre_call = ""
-        if fn.pre_check_fn:
-            pre_call = f"{fn.pre_check_fn} {call_args_s}".strip() if call_args else fn.pre_check_fn
-            binders = " ".join(f"({v} : {ty})" for v, ty in zip(raw_vars, raw_types))
-            sig = f"{binders} : Decidable ({pre_call})" if binders else f": Decidable ({pre_call})"
-            lines.append(f"private def dec_pre_{fn.py_name} {sig} := by")
-            lines.append(f"  first | infer_instance | (unfold {fn.pre_check_fn}; infer_instance)")
-            lines.append("")
-            dec_pre_call = (
-                f"dec_pre_{fn.py_name} " + " ".join(raw_vars)
-                if raw_vars
-                else f"dec_pre_{fn.py_name}"
-            )
-
-        # 3. Exported `ByteArray -> ByteArray` entry point
+        # 2. Exported `ByteArray -> ByteArray` entry point (no runtime precondition checks in Lean)
+        eff_pre_fn = fn.pre_assumption_fn or fn.pre_check_fn
         if fn.doc:
             lines.append(f"/-- {fn.doc} -/")
         lines.append(f"@[export {fn.export_symbol}]")
@@ -1016,16 +1004,10 @@ def generate_lean_exports(spec: FFIModuleSpec) -> str:
         lines.append(f"  match decode_{fn.py_name} req with")
         lines.append('  | none => FFI.Codec.encProtocolError "verleank FFI binary decode error"')
         lines.append(f"  | some {decode_pat} =>")
-        if fn.pre_check_fn:
-            lines.append(f"      if @decide ({pre_call}) ({dec_pre_call}) = true then")
-            lines.append(f"        {enc_ok_expr}")
-            lines.append("      else")
-            lines.append("        FFI.Codec.encErr 3")
-        else:
-            lines.append(f"      {enc_ok_expr}")
+        lines.append(f"      {enc_ok_expr}")
         lines.append("")
 
-        # 4. Kernel-checked soundness theorem linking `export_<fn>` back to `<fn>_correct`
+        # 3. Kernel-checked soundness theorem linking `export_<fn>` back to `<fn>_correct`
         if fn.sound_proof_thm and fn.sound_spec_kind != "none" and fn.sound_spec_fn:
             if fn.sound_spec_kind == "post":
                 spec_prop = (
@@ -1038,47 +1020,31 @@ def generate_lean_exports(spec: FFIModuleSpec) -> str:
                 spec_prop = f"({call_s}) = ({ref_s})"
 
             base_thm_app = f"{fn.sound_proof_thm} {call_args_s}".strip() if call_args else fn.sound_proof_thm
-            if fn.pre_check_fn:
+            if eff_pre_fn:
                 if fn.sound_pre_bridge_kind == "iff" and fn.sound_pre_bridge:
                     bridge_app = (
                         f"({fn.sound_pre_bridge} {call_args_s}).mpr hpre"
                         if call_args
                         else f"({fn.sound_pre_bridge}).mpr hpre"
                     )
-                    proof_app = f"{base_thm_app} ({bridge_app})"
+                    proof_app = f"fun hpre => {base_thm_app} ({bridge_app})"
                 elif fn.sound_pre_bridge_kind == "imp" and fn.sound_pre_bridge:
                     bridge_app = (
                         f"{fn.sound_pre_bridge} {call_args_s} hpre"
                         if call_args
                         else f"{fn.sound_pre_bridge} hpre"
                     )
-                    proof_app = f"{base_thm_app} ({bridge_app})"
+                    proof_app = f"fun hpre => {base_thm_app} ({bridge_app})"
                 else:
-                    proof_app = f"{base_thm_app} hpre"
-            elif fn.pre_assumption_fn:
-                proof_app = f"fun hpre => {base_thm_app} hpre"
-            else:
-                proof_app = base_thm_app
-
-            if fn.pre_check_fn:
-                body_clauses = [
-                    f"decode_{fn.py_name} req = some {decode_pat}",
-                    f"({pre_call})",
-                    f"export_{fn.py_name} req = {enc_ok_expr}",
-                    f"({spec_prop})",
-                ]
-            elif fn.pre_assumption_fn:
-                pre_assume = (
-                    f"{fn.pre_assumption_fn} {call_args_s}".strip()
-                    if call_args
-                    else fn.pre_assumption_fn
-                )
+                    proof_app = f"fun hpre => {base_thm_app} hpre"
+                pre_assume = f"{eff_pre_fn} {call_args_s}".strip() if call_args else eff_pre_fn
                 body_clauses = [
                     f"decode_{fn.py_name} req = some {decode_pat}",
                     f"export_{fn.py_name} req = {enc_ok_expr}",
                     f"(({pre_assume}) → ({spec_prop}))",
                 ]
             else:
+                proof_app = base_thm_app
                 body_clauses = [
                     f"decode_{fn.py_name} req = some {decode_pat}",
                     f"export_{fn.py_name} req = {enc_ok_expr}",
@@ -1114,20 +1080,7 @@ def generate_lean_exports(spec: FFIModuleSpec) -> str:
                 witness_prefix = ", ".join(raw_vars) + ", "
             lines.append("    rw [hdec] at h_ok")
             lines.append("    dsimp only at h_ok ⊢")
-            if fn.pre_check_fn:
-                lines.append("    split at h_ok")
-                lines.append("    · rename_i hdec_pre")
-                lines.append(
-                    f"      have hpre : {pre_call} :=\n"
-                    f"        @of_decide_eq_true ({pre_call}) ({dec_pre_call}) hdec_pre"
-                )
-                lines.append(
-                    f"      exact ⟨{witness_prefix}rfl, hpre, by simp only [hdec_pre, ↓reduceIte], {proof_app}⟩"
-                )
-                lines.append("    · rw [FFI.Codec.respTag_encErr] at h_ok")
-                lines.append("      cases h_ok")
-            else:
-                lines.append(f"    exact ⟨{witness_prefix}rfl, rfl, {proof_app}⟩")
+            lines.append(f"    exact ⟨{witness_prefix}rfl, rfl, {proof_app}⟩")
             lines.append("")
 
     lines.append(f"end {spec.lean_module}")
@@ -1419,7 +1372,8 @@ def generate_python_wrapper(spec: FFIModuleSpec, lib_filename: str) -> str:
     uses_i64 = "enc_int" in needed or "enc_list_int" in needed
     uses_u64 = "enc_nat" in needed or "enc_list_nat" in needed
     uses_type_alias = standalone_adts and any(adt_map[n].is_sum for n in em.all_adts)
-    uses_any_typing = standalone_adts and bool(em.dec_adts)
+    uses_spec_pre = bool(spec.py_spec_relpath) and any(fn.py_pre_check for fn in spec.funcs)
+    uses_any_typing = (standalone_adts and bool(em.dec_adts)) or uses_spec_pre
 
     lines: list[str] = [
         f'"""Auto-generated typed Python single-`bytes` C-API facade for `{spec.lean_module}`."""',
@@ -1430,6 +1384,8 @@ def generate_python_wrapper(spec: FFIModuleSpec, lib_filename: str) -> str:
         "import importlib.util",
         "import struct",
     ]
+    if uses_spec_pre:
+        lines.append("import sys")
     if uses_seq:
         lines.append("from collections.abc import Callable, Sequence")
     else:
@@ -2102,6 +2058,51 @@ def generate_python_wrapper(spec: FFIModuleSpec, lib_filename: str) -> str:
         ]
     )
 
+    if uses_spec_pre:
+        lines.extend(
+            [
+                "",
+                "",
+                f"_SPEC_PATH = Path(__file__).resolve().parent / {spec.py_spec_relpath!r}",
+                "_SPEC_MOD: ModuleType | None = None",
+                "_PRE_CACHE: dict[str, tuple[tuple[Any, str], ...]] = {}",
+                "",
+                "",
+                "def _load_spec_mod() -> ModuleType | None:",
+                "    global _SPEC_MOD",
+                "    if _SPEC_MOD is not None:",
+                "        return _SPEC_MOD",
+                "    if not _SPEC_PATH.exists():",
+                "        return None",
+                f'    _mod_name = "_verleank_ffi_spec_{spec.module_name}"',
+                "    _sp = importlib.util.spec_from_file_location(_mod_name, _SPEC_PATH)",
+                "    if _sp is None or _sp.loader is None:",
+                "        return None",
+                "    _mod = importlib.util.module_from_spec(_sp)",
+                "    sys.modules[_mod_name] = _mod",
+                "    _sp.loader.exec_module(_mod)",
+                "    _SPEC_MOD = _mod",
+                "    return _mod",
+                "",
+                "",
+                "def _check_spec_pre(fn_name: str, args: tuple[Any, ...]) -> None:",
+                "    clauses = _PRE_CACHE.get(fn_name)",
+                "    if clauses is None:",
+                "        _mod = _load_spec_mod()",
+                '        _meta = getattr(getattr(_mod, fn_name, None), "__pyspec__", None) if _mod is not None else None',
+                '        clauses = tuple((c.predicate, c.label or "requires") for c in _meta.requires) if _meta is not None else ()',
+                "        _PRE_CACHE[fn_name] = clauses",
+                "    for pred, lbl in clauses:",
+                "        verdict = pred(*args)",
+                "        if verdict is True:",
+                "            continue",
+                '        if type(verdict).__name__ == "Prop":',
+                "            continue",
+                "        if not bool(verdict):",
+                '            raise ValueError(f"Precondition `{lbl}` violated for `{fn_name}`")',
+            ]
+        )
+
     for fn, (p_wts, r_wt) in zip(spec.funcs, parsed_funcs):
         py_params = ", ".join(
             f"{pname}: {_py_type_str(wt, for_param=True)}" for pname, wt in p_wts
@@ -2119,6 +2120,16 @@ def generate_python_wrapper(spec: FFIModuleSpec, lib_filename: str) -> str:
             for pname, wt in p_wts:
                 lines.append(f"    {em.enc_fn_name(wt)}(_buf, {pname})")
             lines.append("    _req = bytes(_buf)")
+        if fn.py_pre_check and spec.py_spec_relpath:
+            arg_tup = (
+                f"({p_wts[0][0]},)"
+                if len(p_wts) == 1
+                else "(" + ", ".join(pname for pname, _ in p_wts) + ")"
+            )
+            lines.append(f"    _check_spec_pre({fn.py_name!r}, {arg_tup})")
+        elif fn.py_pre_expr:
+            lines.append(f"    if not ({fn.py_pre_expr}):")
+            lines.append(f'        raise ValueError("Precondition violated for `{fn.py_name}`")')
         lines.append(f"    _resp = _native_{fn.py_name}(_req)")
         lines.append("    _check_envelope(_resp)")
         dec_fn = em.dec_fn_name(r_wt)

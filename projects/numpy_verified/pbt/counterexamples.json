@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "counterexamples": [
+    {
+      "target": "arange_i64",
+      "kind": "postcondition",
+      "library": "",
+      "args": [
+        -9223372036854775808,
+        0,
+        -9223372036854775808,
+        0
+      ],
+      "sut_outcome": "returned [-9223372036854775808]",
+      "violated": "ensures[0]",
+      "expected": null
+    },
+    {
+      "target": "take_wrap",
+      "kind": "timeout",
+      "library": "",
+      "args": [
+        [
+          4217799621496,
+          8589934591
+        ],
+        [
+          4217799621496
+        ]
+      ],
+      "sut_outcome": "timeout after 0.15s (worker killed via SIGKILL)",
+      "violated": "termination",
+      "expected": null
+    }
+  ]
+}

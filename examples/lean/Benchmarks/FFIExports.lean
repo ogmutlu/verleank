@@ -51,12 +51,9 @@ def verleankBinarySearch (req : ByteArray) : ByteArray :=
     let (a, c) ← FFI.Codec.decArrayInt c
     let (target, c) ← FFI.Codec.decInt c
     FFI.Codec.ensureEOF c
-    if SpecCore.Sorted a then
-      pure (FFI.Codec.encOk
-        (FFI.Codec.encOption FFI.Codec.encNat ByteArray.empty
-          (Benchmarks.BinarySearch.binarySearchImpl a target)))
-    else
-      pure (FFI.Codec.encErr 3))
+    pure (FFI.Codec.encOk
+      (FFI.Codec.encOption FFI.Codec.encNat ByteArray.empty
+        (Benchmarks.BinarySearch.binarySearchImpl a target))))
 
 @[export verleank_sort]
 def verleankSort (req : ByteArray) : ByteArray :=

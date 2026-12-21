@@ -74,13 +74,12 @@ Only the following decorators from `pyspec` are accepted on non-oracle functions
 
 | Decorator | Allowed On | Meaning |
 |---|---|---|
-| `@target` / `@target(impl="lean"\|"python", ffi=bool, pbt_relation=...)` | Top-level `def` | Verification entrypoint (`Challenge.lean`). `impl="python"` verifies the transpiled Python body directly (`requires` executable body + `@ensures` or `@lean_spec`). |
+| `@target` / `@target(impl="lean"\|"python", ffi=bool, pbt_relation=...)` | Top-level `def` | Verification entrypoint (`Challenge.lean`). With `--impl python`, verifies the transpiled Python body directly (`requires` executable body; `@ensures` optional under `--spec-mode extend` or `--spec lean`). |
 | `@spec` | Top-level `def` | Pure mathematical specification helper (`-> bool`, `-> Prop`, `-> PropLike`, or value type). |
 | `@requires(lambda ...: ..., label="...")` | `@target` / `def` | Precondition clause (`bool` or `Prop`). |
 | `@ensures(lambda ..., res: ..., label="...")` | `@target` / `def` | Postcondition clause (`bool` or `Prop`). |
 | `@inductive` | Top-level `def (...) -> Prop` | Inductive predicate whose body contains only `@rule` nested functions (must satisfy strict positivity, `E_POSITIVITY`). |
 | `@rule` | Nested `def` inside `@inductive` | Single `return <Horn clause>` introduction rule. |
-| `@lean_spec` *(bare, no args)* | `@target` | Extends/strengthens ground-truth contract in `lean/Spec.lean` (`GeneratedSpec.pre → Spec.pre`, `Spec.post → GeneratedSpec.post`; requires `idiomatic_spec = true`). |
 | `@strategy(param=...)` | `@target` | Hypothesis PBT generator override; ignored by transpiler. |
 | `@oracle(for_="target")` | Top-level `def` | **Python-only** PBT/benchmark oracle (Section 10). Never transpiled to Lean. |
 
@@ -264,10 +263,10 @@ Functions decorated with `@oracle(for_="target")`—and private (`_`-prefixed) h
 
 1. **Exempt from Stage 2:** Inside `@oracle` and oracle-only `_` helpers, you may write **arbitrary Python**: `set`, `dict`, `.append()`, `.sort()`, `//`, `%`, raw slicing `xs[1:-1]`, unguarded indexing `xs[i]`, `try`/`except`, `raise`, `itertools`, `collections`, local closures, etc.
 2. **Never transpiled to Lean:** `ast_lower.py` and `transpiler.py` skip all oracle-only functions completely. They never appear in `GeneratedSpec.lean` or `Challenge.lean` and are outside the Lean verification TCB.
-3. **Used for Python testing & benchmarking:** `@oracle` powers Step 0 Hypothesis PBT (`verleank pbt --python`), FFI binary differential PBT (`verleank pbt --ffi`), `sandbox.py`, and native speedup benchmarks (`verleank ffi --bench`).
+3. **Used for Python testing & benchmarking:** `@oracle` powers Step 0 Hypothesis PBT (`verleank pbt --python`), FFI binary differential PBT (`verleank pbt --ffi`), `playground.py`, and native speedup benchmarks (`verleank ffi --bench`).
 4. **Strict soundness boundary (`E_SOUNDNESS`):**
    - No `@target`, `@spec`, `@inductive`, contract (`@requires`/`@ensures`), top-level constant, or public non-oracle function may call or reference an `@oracle` function.
-   - `@oracle` may **not** be combined with `@target`, `@spec`, `@inductive`, or `@lean_spec`.
+   - `@oracle` may **not** be combined with `@target`, `@spec`, or `@inductive`.
    - A helper called by **both** a `@target`/`@spec` and an `@oracle` is **not** oracle-only: it is checked as pure `pyspec` and transpiled to Lean.
    - Stage 1 (`ty`) still type-checks the entire `spec/spec.py` file so Python type bugs inside `@oracle` functions are caught early.
 

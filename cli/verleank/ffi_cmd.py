@@ -33,20 +33,23 @@ from verleank.manifest import (
     ffi_source_hash,
     load_locks,
     load_manifest,
+    rust_ffi_source_hash,
     save_locks,
     sha256_file,
 )
-from verleank.pbt_runner import PBTSuiteOutcome, run_python_pbt
+from verleank.pbt_runner import PBTSuiteOutcome, _python_env, python_runner_cmd, run_python_pbt
+from verleank.rust_ffi import build_rust_pyo3_library
 from verleank.scaffold import (
     AUTOGEN_LEAN_HEADER,
     AUTOGEN_PY_HEADER,
     PLACEHOLDER_MARKER,
+    _remove_legacy_sandbox_py,
     _render_lean_sandbox,
-    _render_python_sandbox,
     _write_if_missing_or_marker,
     has_scaffold_marker,
+    render_playground_py,
 )
-from verleank.scanner import scan_banned_constructs
+from verleank.scanner import scan_banned_constructs, validate_rust_crate_policy
 
 _LEAN_ADT_INSPECTOR_PREFIX = "VERLEANK_ADT_JSON:"
 _LEAN_ADT_INSPECTOR_SOURCE = """import Spec
@@ -190,8 +193,8 @@ def _discover_project_adts(
     manifest: ProjectManifest,
     ffi_targets: Sequence[TargetSpec],
 ) -> tuple[FFIAdtSpec, ...]:
-    """Collect user ADT schemas from `spec/spec.py` (Python-origin) or `lean/Spec.lean` (Lean-origin)."""
-    if manifest.origin == "python":
+    """Collect user ADT schemas from `spec/spec.py` (when Python is used) or `lean/Spec.lean`."""
+    if manifest.uses_python_files:
         spec_py = proj_dir / "spec" / "spec.py"
         if not spec_py.exists():
             return ()
@@ -241,17 +244,15 @@ def _target_to_ffi_func(
         params.append((p_name, _to_ffi_type(p_py, p_lean, adts)))
     ret_ffi = _to_ffi_type(t.ret_type, t.lean_ret_type, adts)
 
-    py_origin = manifest.origin == "python"
-    pre_mod = "GeneratedSpec" if py_origin else "Spec"
-    thm_spec_mod = "Spec" if (not py_origin or manifest.idiomatic_spec) else "GeneratedSpec"
+    py_spec = manifest.spec_lang == "python"
+    thm_spec_mod = "Spec" if manifest.uses_spec_lean else "GeneratedSpec"
+    use_gen_pre = py_spec and t.source_has_pre
 
-    pre_check_fn = ""
     pre_assumption_fn = ""
+    py_pre_check = False
     if t.has_pre:
-        if t.pre_decidable:
-            pre_check_fn = f"{pre_mod}.{t.name}_pre"
-        else:
-            pre_assumption_fn = f"{thm_spec_mod}.{t.name}_pre"
+        pre_assumption_fn = f"GeneratedSpec.{t.name}_pre" if use_gen_pre else f"Spec.{t.name}_pre"
+        py_pre_check = use_gen_pre and t.pre_decidable
 
     sound_spec_kind: Literal["none", "post", "eq_spec"] = "none"
     sound_spec_fn = ""
@@ -266,21 +267,20 @@ def _target_to_ffi_func(
         else:
             sound_spec_kind = "eq_spec"
             sound_spec_fn = f"{thm_spec_mod}.{t.name}_spec"
-        if py_origin and manifest.idiomatic_spec and t.has_pre and t.pre_decidable:
-            if t.lean_spec:
-                sound_pre_bridge = f"SpecEquiv.{t.name}_pre_refines"
-                sound_pre_bridge_kind = "imp"
-            else:
-                sound_pre_bridge = f"SpecEquiv.{t.name}_pre_equiv"
-                sound_pre_bridge_kind = "iff"
+        if use_gen_pre and manifest.is_extend:
+            sound_pre_bridge = f"SpecEquiv.{t.name}_pre_implies"
+            sound_pre_bridge_kind = "imp"
+        elif use_gen_pre and manifest.is_idiomatic:
+            sound_pre_bridge = f"SpecEquiv.{t.name}_pre_equiv"
+            sound_pre_bridge_kind = "iff"
 
     return FFIFuncSpec(
         py_name=t.name,
         lean_fn=f"GeneratedSpec.{t.name}_spec" if t.impl == "python" else f"Impl.{t.name}",
         params=tuple(params),
         ret_type=ret_ffi,
-        pre_check_fn=pre_check_fn,
         pre_assumption_fn=pre_assumption_fn,
+        py_pre_check=py_pre_check,
         sound_spec_kind=sound_spec_kind,
         sound_spec_fn=sound_spec_fn,
         sound_proof_thm=sound_proof_thm,
@@ -376,13 +376,13 @@ def project_ffi_module_spec(
         if mod not in lean_imports:
             lean_imports.append(mod)
 
-    if manifest.origin == "python" and manifest.has_types:
+    if manifest.uses_python_files and manifest.has_types:
         _add_imp("GeneratedTypes")
     if uses_lean_impl_ffi:
         _add_imp("Impl")
     if uses_py_impl_ffi:
         _add_imp("GeneratedSpec")
-    if manifest.origin == "lean" and adts:
+    if not manifest.uses_python_files and adts:
         _add_imp("Spec")
     for fn in ffi_funcs:
         for qual in (fn.pre_check_fn, fn.pre_assumption_fn, fn.sound_spec_fn, fn.sound_pre_bridge):
@@ -391,14 +391,224 @@ def project_ffi_module_spec(
     if verified:
         _add_imp("Proof")
 
+    py_spec_relpath = (
+        "../spec/spec.py"
+        if manifest.spec_lang == "python" and any(fn.py_pre_check for fn in ffi_funcs)
+        else ""
+    )
     mod_spec = FFIModuleSpec(
         module_name=manifest.safe_pkg_name,
         lean_module="FFIExports",
         lean_imports=tuple(lean_imports),
         funcs=ffi_funcs,
         adts=adts,
+        py_spec_relpath=py_spec_relpath,
     )
     return mod_spec
+
+
+_RUST_BENCH_DRIVER = """
+import importlib.util, json, sys, time
+from pathlib import Path
+
+proj_dir = Path(sys.argv[1])
+wrapper_path = Path(sys.argv[2])
+target_names = json.loads(sys.argv[3])
+
+def _load(p, name):
+    sp = importlib.util.spec_from_file_location(name, p)
+    mod = importlib.util.module_from_spec(sp)
+    sys.modules[name] = mod
+    sp.loader.exec_module(mod)
+    return mod
+
+native_mod = _load(wrapper_path, "_vl_bench_native")
+sut_path = proj_dir / "pbt" / "sut.py"
+sut_mod = _load(sut_path, "_vl_bench_sut") if sut_path.exists() else None
+spec_path = proj_dir / "spec" / "spec.py"
+spec_mod = _load(spec_path, "_vl_bench_spec") if spec_path.exists() else None
+
+results = []
+iters = 30
+for name in target_names:
+    nat_fn = getattr(native_mod, name, None)
+    if nat_fn is None:
+        continue
+    ref_fn = (
+        getattr(sut_mod, f"bench_sut_{name}", None) or getattr(sut_mod, f"sut_{name}", None)
+        if sut_mod is not None
+        else None
+    )
+    if ref_fn is None and spec_mod is not None:
+        ref_fn = getattr(spec_mod, f"{name}_oracle", None)
+    if ref_fn is None:
+        continue
+    args_fn = getattr(sut_mod, f"bench_args_{name}", None) if sut_mod is not None else None
+    if not callable(args_fn):
+        continue
+    args = args_fn()
+    try:
+        ref_fn(*args)
+        nat_fn(*args)
+    except Exception:
+        continue
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        ref_fn(*args)
+    py_ms = (time.perf_counter() - t0) * 1000.0 / iters
+    t1 = time.perf_counter()
+    for _ in range(iters):
+        nat_fn(*args)
+    nat_ms = (time.perf_counter() - t1) * 1000.0 / iters
+    results.append({"target": name, "native_ms": nat_ms, "python_ms": py_ms, "speedup": py_ms / max(nat_ms, 1e-9)})
+
+print("VERLEANK_BENCH_JSON:" + json.dumps(results))
+"""
+
+
+def _run_rust_ffi_benchmarks(
+    project_dir: Path,
+    built: BuiltFFILibrary,
+    targets: list[TargetSpec],
+) -> list[BenchEntry]:
+    cmd = [
+        *python_runner_cmd(project_dir),
+        "-c",
+        _RUST_BENCH_DRIVER,
+        str(project_dir),
+        str(built.wrapper_path),
+        json.dumps([t.name for t in targets]),
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=project_dir,
+        env=_python_env(project_dir),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    line = next(
+        (ln[len("VERLEANK_BENCH_JSON:") :].strip() for ln in proc.stdout.splitlines() if ln.startswith("VERLEANK_BENCH_JSON:")),
+        None,
+    )
+    if line is None:
+        return []
+    return [
+        BenchEntry(
+            target=str(item["target"]),
+            native_ms=float(item["native_ms"]),
+            python_ms=float(item["python_ms"]),
+            speedup=float(item["speedup"]),
+        )
+        for item in json.loads(line)
+    ]
+
+
+def _build_rust_project_ffi(
+    proj_dir: Path,
+    manifest: ProjectManifest,
+    *,
+    allow_unverified: bool,
+    run_pbt: bool,
+    bench: bool,
+    native_cpu: bool = False,
+) -> FFIBuildReport:
+    """Compile verified safe Rust crate into zero-copy PyO3 (+ rust-numpy) `.so` + Python facade."""
+    ffi_targets = [t for t in manifest.targets if t.ffi]
+    if not ffi_targets:
+        raise FFIBuildError(
+            "No targets have `ffi = true` in `verleank.toml` "
+            "(for Rust + Aeneas projects, use `--spec python` or set `ffi = true` on a `[[targets]]` entry)."
+        )
+    rust_dir = proj_dir / "rust"
+    lean_dir = proj_dir / "lean"
+
+    violations = validate_rust_crate_policy(rust_dir, allow_todo=allow_unverified)
+    if violations:
+        details = "; ".join(f"{v.file}:{v.line}[{v.rule}]" for v in violations)
+        raise FFIBuildError(
+            f"Refusing to build Rust PyO3 FFI from crate violating safe-Rust policy ({details})."
+        )
+
+    if not allow_unverified:
+        check_files = ["lean/Proof.lean"]
+        if manifest.uses_spec_lean:
+            check_files.insert(0, "lean/Spec.lean")
+        if manifest.needs_spec_equiv:
+            check_files.insert(1 if "lean/Spec.lean" in check_files else 0, "lean/SpecEquiv.lean")
+        for rel in check_files:
+            fpath = proj_dir / rel
+            if not fpath.exists() or has_scaffold_marker(
+                fpath.read_text(encoding="utf-8"), PLACEHOLDER_MARKER
+            ):
+                raise FFIBuildError(
+                    f"Refusing to build Rust PyO3 FFI before `{rel}` is completed "
+                    "(pass `--allow-unverified` to bypass for early testing)."
+                )
+            f_violations = scan_banned_constructs(fpath.read_text(encoding="utf-8"), rel)
+            if f_violations:
+                details = "; ".join(f"L{v.line}:{v.rule}" for v in f_violations)
+                raise FFIBuildError(
+                    f"Refusing to build Rust PyO3 FFI from unverified `{rel}` ({details})."
+                )
+        lake_bin = shutil.which("lake")
+        if lake_bin is None:
+            raise FFIBuildError("`lake` executable not found on PATH.")
+        proc = subprocess.run(
+            [lake_bin, "build", "Proof"],
+            cwd=lean_dir,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise FFIBuildError(
+                f"`lake build Proof` failed before Rust PyO3 FFI build:\n{proc.stdout}\n{proc.stderr}"
+            )
+
+    built = build_rust_pyo3_library(
+        proj_dir,
+        manifest,
+        ffi_targets,
+        offline=False,
+        python_bin=manifest.hunt_python or None,
+        native_cpu=native_cpu,
+    )
+
+    try:
+        locks = load_locks(proj_dir)
+    except FileNotFoundError:
+        locks = LockState()
+    if allow_unverified:
+        # Never mark an unverified exploratory build as verified in `locks.json`.
+        locks.ffi_impl_sha256 = None
+        locks.ffi_artifacts = {}
+    else:
+        locks.ffi_impl_sha256 = rust_ffi_source_hash(rust_dir)
+        bridge_toml = proj_dir / "dist" / "py_bridge" / "Cargo.toml"
+        artifact_paths: list[Path] = [built.so_path, built.wrapper_path, built.c_shim_path, bridge_toml]
+        locks.ffi_artifacts = {
+            p.resolve().relative_to(proj_dir).as_posix(): sha256_file(p)
+            for p in artifact_paths
+            if p.exists()
+        }
+    save_locks(proj_dir, locks)
+
+    pbt_outcome: PBTSuiteOutcome | None = None
+    if run_pbt and manifest.effective_spec_source == "python":
+        pbt_outcome = run_python_pbt(proj_dir, ffi_only=True)
+
+    benchmarks = _run_rust_ffi_benchmarks(proj_dir, built, ffi_targets) if bench else []
+    _write_if_missing_or_marker(
+        proj_dir / "playground.py",
+        render_playground_py(manifest, proj_dir),
+        AUTOGEN_PY_HEADER,
+    )
+    return FFIBuildReport(built=built, pbt_outcome=pbt_outcome, benchmarks=benchmarks)
 
 
 def build_project_ffi(
@@ -407,16 +617,21 @@ def build_project_ffi(
     allow_unverified: bool = False,
     run_pbt: bool = True,
     bench: bool = False,
+    native_cpu: bool = False,
 ) -> FFIBuildReport:
-    """Compile verified `lean/Impl.lean` to `dist/_<pkg>_capi.so` + typed Python wrapper."""
+    """Compile verified `lean/Impl.lean` or safe Rust crate to native `.so` + typed Python wrapper."""
     proj_dir = project_dir.resolve()
     manifest = load_manifest(proj_dir)
     lean_dir = proj_dir / "lean"
 
     if manifest.is_rust_project:
-        raise FFIBuildError(
-            "`verleank ffi` does not apply to Rust + Aeneas projects: the verified artifact is the "
-            "safe Rust crate in `rust/` itself (consume it with cargo; no Lean FFI is generated)."
+        return _build_rust_project_ffi(
+            proj_dir,
+            manifest,
+            allow_unverified=allow_unverified,
+            run_pbt=run_pbt,
+            bench=bench,
+            native_cpu=native_cpu,
         )
 
     ffi_targets = [t for t in manifest.targets if t.ffi]
@@ -496,30 +711,35 @@ def build_project_ffi(
         locks = load_locks(proj_dir)
     except FileNotFoundError:
         locks = LockState()
-    locks.ffi_impl_sha256 = ffi_source_hash(manifest, lean_dir)
-    artifact_paths: list[Path] = [built.so_path, built.wrapper_path, built.c_shim_path]
-    if built.lean_export_path is not None and built.lean_export_path.exists():
-        artifact_paths.append(built.lean_export_path)
-    locks.ffi_artifacts = {
-        p.resolve().relative_to(proj_dir).as_posix(): sha256_file(p)
-        for p in artifact_paths
-    }
+    if allow_unverified:
+        locks.ffi_impl_sha256 = None
+        locks.ffi_artifacts = {}
+    else:
+        locks.ffi_impl_sha256 = ffi_source_hash(manifest, lean_dir)
+        artifact_paths: list[Path] = [built.so_path, built.wrapper_path, built.c_shim_path]
+        if built.lean_export_path is not None and built.lean_export_path.exists():
+            artifact_paths.append(built.lean_export_path)
+        locks.ffi_artifacts = {
+            p.resolve().relative_to(proj_dir).as_posix(): sha256_file(p)
+            for p in artifact_paths
+        }
     save_locks(proj_dir, locks)
 
     pbt_outcome: PBTSuiteOutcome | None = None
-    if run_pbt and manifest.origin == "python":
+    if run_pbt and manifest.uses_python_files:
         pbt_outcome = run_python_pbt(proj_dir, ffi_only=True)
 
     benchmarks = _run_ffi_benchmarks(proj_dir, built, ffi_targets) if bench else []
-    # Refresh autogenerated playgrounds so `Sandbox.lean` imports `Impl` (when present) and `sandbox.py` sees `dist/`
+    # Refresh autogenerated playgrounds so `Sandbox.lean` imports `Impl` (when present) and `playground.py` sees `dist/`
     _write_if_missing_or_marker(
         lean_dir / "Sandbox.lean",
         _render_lean_sandbox(manifest, impl_ready=manifest.needs_lean_impl),
         AUTOGEN_LEAN_HEADER,
     )
+    _remove_legacy_sandbox_py(proj_dir)
     _write_if_missing_or_marker(
-        proj_dir / "sandbox.py",
-        _render_python_sandbox(manifest),
+        proj_dir / "playground.py",
+        render_playground_py(manifest, proj_dir),
         AUTOGEN_PY_HEADER,
     )
 

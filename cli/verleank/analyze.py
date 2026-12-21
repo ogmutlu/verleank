@@ -17,14 +17,22 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from verleank.lean_sandbox import LeanRunner
 
 from pyspec.checker import FunctionEffects, _decorator_name, _is_ellipsis_body, check_file
 from verleank.manifest import (
     BodyKind,
     ContractKind,
+    ImplLang,
     ImplSource,
     PBTRelationKind,
     ProjectManifest,
+    PropSpec,
+    SpecLang,
+    SpecMode,
     TargetSpec,
 )
 from verleank.scanner import strip_lean_comments_and_strings
@@ -271,19 +279,6 @@ def _extract_oracle_target(fn: ast.FunctionDef) -> str | None:
     return None
 
 
-def _has_lean_spec_decorator(fn: ast.FunctionDef) -> bool:
-    """Return True if `fn` carries bare `@lean_spec`; reject arguments."""
-    for dec in fn.decorator_list:
-        if _decorator_name(dec) != "lean_spec":
-            continue
-        if isinstance(dec, ast.Call):
-            raise AnalysisError(
-                f"`@lean_spec` on '{fn.name}' takes no arguments; use bare `@lean_spec` on a `@target`."
-            )
-        return True
-    return False
-
-
 def _find_prop_cause_in_expr(
     node: ast.AST,
     *,
@@ -355,7 +350,9 @@ def analyze_python_spec(
     spec_path: Path,
     *,
     project_name: str,
-    idiomatic_spec: bool = True,
+    spec_lang: SpecLang = "python",
+    impl_lang: ImplLang = "lean",
+    spec_mode: SpecMode | None = "idiomatic",
     existing_manifest: ProjectManifest | None = None,
     run_stage1: bool = True,
 ) -> AnalysisResult:
@@ -380,34 +377,28 @@ def analyze_python_spec(
     prop_helpers = _compute_prop_helpers(funcs, effects, spec_rel)
 
     explicit_targets: list[str] = []
-    target_opts: dict[str, tuple[ImplSource, bool, PBTRelationKind | None]] = {}
-    lean_spec_targets: dict[str, bool] = {}
+    target_opts: dict[str, tuple[ImplSource | None, bool, PBTRelationKind | None]] = {}
     oracles: dict[str, str] = {}  # oracle_fn -> target_name
     specs: list[str] = []
 
     for name in func_order:
         fn = funcs[name]
         eff = effects.get(name)
-        is_tgt, impl_src, ffi_ok, pbt_rel = _extract_target_options(fn)
-        has_ls = _has_lean_spec_decorator(fn)
+        is_tgt, raw_impl_src, ffi_ok, pbt_rel = _extract_target_options(fn)
         ora_for = _extract_oracle_target(fn)
         if is_tgt and ora_for is not None:
             raise AnalysisError(
                 f"Function '{name}' cannot be decorated with both @target and @oracle."
             )
-        if has_ls and not is_tgt:
-            raise AnalysisError(
-                f"`@lean_spec` on '{name}' can only be used on a `@target` function."
-            )
         if is_tgt:
-            if has_ls and not idiomatic_spec:
-                raise AnalysisError(
-                    f"`@lean_spec` on '{name}' requires `idiomatic_spec = true` "
-                    "(cannot be used with `--direct`)."
-                )
+            # Check if `@target(impl=...)` was explicitly passed on the decorator
+            explicit_impl = False
+            for dec in fn.decorator_list:
+                if isinstance(dec, ast.Call) and _decorator_name(dec) == "target":
+                    if any(kw.arg == "impl" for kw in dec.keywords):
+                        explicit_impl = True
             explicit_targets.append(name)
-            target_opts[name] = (impl_src, ffi_ok, pbt_rel)
-            lean_spec_targets[name] = has_ls
+            target_opts[name] = (raw_impl_src if explicit_impl else None, ffi_ok, pbt_rel)
         elif ora_for is not None:
             if _is_ellipsis_body(fn.body):
                 raise AnalysisError(
@@ -490,7 +481,7 @@ def analyze_python_spec(
         ensures_decs = [
             d for d in fn.decorator_list if isinstance(d, ast.Call) and _decorator_name(d) == "ensures"
         ]
-        has_pre = bool(requires_decs) or body == "stub"
+        has_pre = bool(requires_decs) or (spec_lang == "python" and body == "stub")
         has_post = bool(ensures_decs)
         pre_decidable = True
         if requires_decs:
@@ -500,8 +491,6 @@ def analyze_python_spec(
                 ) is not None:
                     pre_decidable = False
                     break
-
-        is_lean_spec = lean_spec_targets.get(name, False)
 
         contract: ContractKind = "none"
         contract_reason = ""
@@ -518,45 +507,37 @@ def analyze_python_spec(
             if prop_cause is not None:
                 contract = "prop"
                 contract_reason, prop_tip = prop_cause
-                if is_lean_spec:
-                    contract_reason = f"{contract_reason} + @lean_spec (extended in lean/Spec.lean)"
             else:
                 contract = "bool"
-                contract_reason = (
-                    "executable bool @ensures + @lean_spec (extended in lean/Spec.lean)"
-                    if is_lean_spec
-                    else "fully executable bool @ensures"
-                )
-        elif is_lean_spec:
-            contract = "prop"
-            contract_reason = "@lean_spec (contract defined in lean/Spec.lean)"
+                contract_reason = "fully executable bool @ensures"
 
         params = [(a.arg, _ann_to_str(a.annotation)) for a in fn.args.args]
         ret_type = _ann_to_str(fn.returns)
         lean_params = [(p_name, _py_base_type_to_lean(p_ty)) for p_name, p_ty in params]
         lean_ret = _py_type_to_lean(ret_type)
 
-        impl_src, ffi_ok, dec_pbt_rel = target_opts.get(name, ("lean", True, None))
+        opt_impl, ffi_ok, dec_pbt_rel = target_opts.get(name, (None, True, None))
+        impl_src: ImplLang = opt_impl if opt_impl is not None else impl_lang
         prev = existing_by_name.get(name)
         oracle_name = target_to_oracle.get(name)
 
         if impl_src == "python":
             if body != "executable":
                 raise AnalysisError(
-                    f"@target(impl='python') on '{name}' requires a fully executable Python body "
+                    f"Target '{name}' with `--impl python` requires a fully executable Python body "
                     "(no `...` stubs or calls to `...` stubs)."
                 )
-            if not has_post and not is_lean_spec:
+            if spec_lang == "python" and spec_mode != "extend" and not has_post:
                 raise AnalysisError(
-                    f"@target(impl='python') on '{name}' requires at least one `@ensures` contract "
-                    "or `@lean_spec` to verify the Python implementation against."
+                    f"Target '{name}' with `--spec python --impl python` requires at least one `@ensures` "
+                    "contract (or use `--spec-mode extend` / `--spec lean --impl python` to specify in `lean/Spec.lean`)."
                 )
 
         if dec_pbt_rel is not None:
             pbt_rel: PBTRelationKind = dec_pbt_rel
         elif prev is not None:
             pbt_rel = prev.pbt_relation
-        elif (contract == "prop" or is_lean_spec) and oracle_name is not None:
+        elif contract == "prop" and oracle_name is not None:
             pbt_rel = "contract_and_status"
         else:
             pbt_rel = "exact"
@@ -575,25 +556,39 @@ def analyze_python_spec(
                 lean_params=lean_params,
                 lean_ret_type=lean_ret,
                 impl=impl_src,
-                lean_spec=is_lean_spec,
                 oracle=oracle_name,
                 pbt_relation=pbt_rel,
                 ffi=ffi_ok,
                 has_pre=has_pre,
                 pre_decidable=pre_decidable,
                 has_post=has_post,
+                has_source_pre=has_pre,
+                has_source_post=has_post,
                 prop_tip=prop_tip,
             )
         )
 
     manifest = ProjectManifest(
         name=project_name,
-        origin="python",
-        idiomatic_spec=idiomatic_spec,
+        spec_lang=spec_lang,
+        impl_lang=impl_lang,
+        spec_mode=None if spec_lang == "lean" else spec_mode,
         targets=targets,
         specs=specs,
         oracles=oracles,
         lean_pkg_name=existing_manifest.lean_pkg_name if existing_manifest else "",
+        lock_impl=existing_manifest.lock_impl if existing_manifest else False,
+        hunt_python=existing_manifest.hunt_python if existing_manifest else "",
+        hunt_packages=list(existing_manifest.hunt_packages) if existing_manifest else [],
+        hunt_timeout_s=existing_manifest.hunt_timeout_s if existing_manifest else 1.0,
+        hunt_max_examples=existing_manifest.hunt_max_examples if existing_manifest else 300,
+        bench_timeout_s=existing_manifest.bench_timeout_s if existing_manifest else 1.0,
+        bench_samples=existing_manifest.bench_samples if existing_manifest else 15,
+        bench_warmup_ms=existing_manifest.bench_warmup_ms if existing_manifest else 50.0,
+        bench_sample_ms=existing_manifest.bench_sample_ms if existing_manifest else 80.0,
+        bench_min_speedup=dict(existing_manifest.bench_min_speedup) if existing_manifest else {},
+        bench_native_cpu=existing_manifest.bench_native_cpu if existing_manifest else False,
+        bench_lock=existing_manifest.bench_lock if existing_manifest else False,
     )
     return AnalysisResult(manifest=manifest, notes=notes, used_fallback_targets=used_fallback)
 
@@ -755,8 +750,12 @@ def analyze_lean_spec(
     project_name: str,
     existing_manifest: ProjectManifest | None = None,
     use_lean: bool = True,
+    allow_empty_targets: bool = False,
 ) -> AnalysisResult:
-    """Analyze a Lean-origin `lean/Spec.lean` via Lean's `Environment` (with static fallback)."""
+    """Analyze a Lean `lean/Spec.lean` via Lean's `Environment` (with static fallback).
+
+    Discovers `<t>_post` / `<t>_spec` / `<t>_pre` targets AND standalone `<name>_prop : Prop` obligations.
+    """
     if not spec_path.exists():
         raise AnalysisError(f"Lean spec file not found: {spec_path}")
     source = spec_path.read_text(encoding="utf-8")
@@ -767,9 +766,14 @@ def analyze_lean_spec(
     defs: dict[str, _LeanSpecDecl] = {}
     def_order: list[str] = []
     ind_props: set[str] = set()
+    props: list[PropSpec] = []
+    prop_names: set[str] = set()
     for d in decls:
         if d.kind == "inductive_prop":
             ind_props.add(d.name)
+        elif d.name.endswith("_prop") and d.is_prop:
+            props.append(PropSpec(name=d.name, lean_params=list(d.params)))
+            prop_names.add(d.name)
         else:
             defs[d.name] = d
             def_order.append(d.name)
@@ -781,8 +785,15 @@ def analyze_lean_spec(
     existing_targets = existing_manifest.targets if existing_manifest else []
     existing_by_name = {t.name: t for t in existing_targets}
 
-    if existing_targets:
+    if existing_targets and not allow_empty_targets:
         target_names = [t.name for t in existing_targets]
+        # Also pick up newly added `<name>_post` / `<name>_spec` targets in `Spec.lean`
+        for d_name in def_order:
+            for suffix in ("_post", "_spec"):
+                if d_name.endswith(suffix):
+                    base = d_name[: -len(suffix)]
+                    if base and base not in target_names:
+                        target_names.append(base)
     else:
         # Infer from `<name>_post` or `<name>_spec` or public non-helper defs
         inferred: list[str] = []
@@ -795,18 +806,21 @@ def analyze_lean_spec(
                 base = d_name[:-5]
                 if base not in inferred:
                     inferred.append(base)
-        if not inferred:
+        if not inferred and not allow_empty_targets:
             inferred = [
                 d_name
                 for d_name in def_order
-                if not d_name.endswith("_pre") and d_name not in oracle_to_target and d_name not in ind_props
+                if not d_name.endswith("_pre")
+                and d_name not in oracle_to_target
+                and d_name not in ind_props
+                and d_name not in prop_names
             ]
         target_names = inferred
 
-    if not target_names:
+    if not target_names and not props and not allow_empty_targets:
         raise AnalysisError(
-            f"No targets found in {spec_path}. Define `<name>_post` / `<name>_spec` or list "
-            "`[[targets]]` in `verleank.toml`."
+            f"No targets or `_prop` theorems found in {spec_path}. Define `<name>_post` / `<name>_spec` "
+            "or `<name>_prop : Prop`, or list `[[targets]]` in `verleank.toml`."
         )
 
     targets: list[TargetSpec] = []
@@ -845,10 +859,6 @@ def analyze_lean_spec(
                 contract = "prop"
                 contract_reason = f"`{post_key}` is a non-decidable `Prop` (unbounded quantifier / inductive)"
 
-        if prev is not None and prev.impl == "python":
-            raise AnalysisError(
-                f"Target '{name}' sets `impl = \"python\"`, which is only supported in Python-origin projects."
-            )
         oracle_name = (
             prev.oracle
             if (prev is not None and prev.oracle is not None)
@@ -892,18 +902,184 @@ def analyze_lean_spec(
         if d_name not in target_names
         and not any(d_name in {f"{t}_pre", f"{t}_post", f"{t}_spec"} for t in target_names)
         and d_name not in oracle_to_target
+        and d_name not in prop_names
     ]
 
     manifest = ProjectManifest(
         name=project_name,
-        origin="lean",
-        idiomatic_spec=False,
+        spec_lang="lean",
+        impl_lang="lean",
+        spec_mode=None,
         targets=targets,
+        props=props,
         specs=specs,
         oracles=oracles,
         lean_pkg_name=existing_manifest.lean_pkg_name if existing_manifest else "",
+        lock_impl=existing_manifest.lock_impl if existing_manifest else False,
+        hunt_python=existing_manifest.hunt_python if existing_manifest else "",
+        hunt_packages=list(existing_manifest.hunt_packages) if existing_manifest else [],
+        hunt_timeout_s=existing_manifest.hunt_timeout_s if existing_manifest else 1.0,
+        hunt_max_examples=existing_manifest.hunt_max_examples if existing_manifest else 300,
+        bench_timeout_s=existing_manifest.bench_timeout_s if existing_manifest else 1.0,
+        bench_samples=existing_manifest.bench_samples if existing_manifest else 15,
+        bench_warmup_ms=existing_manifest.bench_warmup_ms if existing_manifest else 50.0,
+        bench_sample_ms=existing_manifest.bench_sample_ms if existing_manifest else 80.0,
+        bench_min_speedup=dict(existing_manifest.bench_min_speedup) if existing_manifest else {},
+        bench_native_cpu=existing_manifest.bench_native_cpu if existing_manifest else False,
+        bench_lock=existing_manifest.bench_lock if existing_manifest else False,
     )
     return AnalysisResult(manifest=manifest)
+
+
+def merge_lean_spec_extension(
+    py_result: AnalysisResult,
+    lean_spec_path: Path,
+    *,
+    use_lean: bool = True,
+) -> AnalysisResult:
+    """Merge user-owned locked `lean/Spec.lean` into a Python-backed project (`--spec-mode extend` or `--spec lean --impl python`).
+
+    Validates that every Python `@target` has a matching `Spec.<t>_post` (and `Spec.<t>_pre` when
+    Python has `@requires`), attaches optional Lean-only `Spec.<t>_pre`, appends any extra
+    `Spec.<extra>_post` targets (for `--impl lean`), and collects standalone `Spec.<name>_prop` theorems.
+    """
+    m = py_result.manifest
+    lean_res = analyze_lean_spec(
+        lean_spec_path,
+        project_name=m.name,
+        existing_manifest=None,
+        use_lean=use_lean,
+        allow_empty_targets=True,
+    )
+    lean_m = lean_res.manifest
+    lean_by_name = {t.name: t for t in lean_m.targets}
+    py_names = {t.name for t in m.targets}
+
+    merged_targets: list[TargetSpec] = []
+    for pt in m.targets:
+        lt = lean_by_name.get(pt.name)
+        binders = " ".join(f"({p} : {ty})" for p, ty in pt.lean_params)
+        post_sig = f"def {pt.name}_post {binders} (res : {pt.lean_ret_type}) : Prop".replace("  ", " ")
+        if lt is None or not lt.has_post:
+            raise AnalysisError(
+                f"Locked `{lean_spec_path.name}` is missing `{post_sig}` for target `{pt.name}`."
+            )
+        if len(lt.lean_params) != len(pt.lean_params):
+            raise AnalysisError(
+                f"Arity mismatch for `Spec.{pt.name}_post` in `{lean_spec_path.name}`: "
+                f"expected {len(pt.lean_params)} parameter(s) plus `(res : {pt.lean_ret_type})`, "
+                f"got {len(lt.lean_params)}."
+            )
+        source_has_pre = pt.has_pre and m.spec_lang == "python"
+        if source_has_pre and not lt.has_pre:
+            pre_sig = f"def {pt.name}_pre {binders} : Prop".replace("  ", " ")
+            raise AnalysisError(
+                f"Target `{pt.name}` declares `@requires` in `spec/spec.py`, so locked "
+                f"`{lean_spec_path.name}` must also define `{pre_sig}`."
+            )
+        has_pre = lt.has_pre
+        pre_decidable = pt.pre_decidable if source_has_pre else lt.pre_decidable
+        source_has_post = pt.has_post and m.spec_lang == "python"
+        merged_contract: ContractKind = (
+            lt.contract
+            if m.spec_lang == "lean"
+            else ("prop" if (pt.contract == "prop" or lt.contract == "prop") else "bool")
+        )
+        merged_reason = (
+            lt.contract_reason
+            if m.spec_lang == "lean"
+            else (
+                f"{pt.contract_reason} + extended in locked lean/Spec.lean"
+                if pt.contract_reason
+                else lt.contract_reason
+            )
+        )
+        merged_targets.append(
+            TargetSpec(
+                name=pt.name,
+                body=pt.body,
+                contract=merged_contract,
+                contract_reason=merged_reason,
+                params=list(pt.params),
+                ret_type=pt.ret_type,
+                lean_params=list(pt.lean_params),
+                lean_ret_type=pt.lean_ret_type,
+                impl=pt.impl,
+                oracle=pt.oracle,
+                pbt_relation=pt.pbt_relation,
+                ffi=pt.ffi,
+                has_pre=has_pre,
+                pre_decidable=pre_decidable,
+                has_post=True,
+                lean_only=False,
+                has_source_pre=source_has_pre,
+                has_source_post=source_has_post,
+                prop_tip=pt.prop_tip,
+            )
+        )
+
+    # Extra `Spec.<extra>_post` targets defined only in locked `lean/Spec.lean`
+    for lt in lean_m.targets:
+        if lt.name in py_names:
+            continue
+        if m.impl_lang == "python":
+            raise AnalysisError(
+                f"Extra target `Spec.{lt.name}_post` in `{lean_spec_path.name}` has no matching "
+                f"executable `@target def {lt.name}(...)` in `spec/spec.py` (required for `--impl python`)."
+            )
+        merged_targets.append(
+            TargetSpec(
+                name=lt.name,
+                body=lt.body,
+                contract=lt.contract,
+                contract_reason=lt.contract_reason,
+                params=list(lt.params),
+                ret_type=lt.ret_type,
+                lean_params=list(lt.lean_params),
+                lean_ret_type=lt.lean_ret_type,
+                impl="lean",
+                oracle=None,
+                pbt_relation="exact",
+                ffi=False,
+                has_pre=lt.has_pre,
+                pre_decidable=lt.pre_decidable,
+                has_post=lt.has_post,
+                lean_only=True,
+                has_source_pre=False,
+                has_source_post=False,
+            )
+        )
+
+    merged_manifest = ProjectManifest(
+        name=m.name,
+        spec_lang=m.spec_lang,
+        impl_lang=m.impl_lang,
+        spec_mode=m.spec_mode,
+        transpiler=m.transpiler,
+        has_types=m.has_types,
+        targets=merged_targets,
+        props=list(lean_m.props),
+        specs=list(m.specs),
+        oracles=dict(m.oracles),
+        lean_pkg_name=m.lean_pkg_name,
+        lock_impl=m.lock_impl,
+        hunt_python=m.hunt_python,
+        hunt_packages=list(m.hunt_packages),
+        hunt_timeout_s=m.hunt_timeout_s,
+        hunt_max_examples=m.hunt_max_examples,
+        bench_timeout_s=m.bench_timeout_s,
+        bench_samples=m.bench_samples,
+        bench_warmup_ms=m.bench_warmup_ms,
+        bench_sample_ms=m.bench_sample_ms,
+        bench_min_speedup=dict(m.bench_min_speedup),
+        bench_native_cpu=m.bench_native_cpu,
+        bench_lock=m.bench_lock,
+    )
+    return AnalysisResult(
+        manifest=merged_manifest,
+        notes=list(py_result.notes),
+        used_fallback_targets=py_result.used_fallback_targets,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1031,13 +1207,22 @@ class RustEnvDecl:
         return any(not explicit for _, _, explicit in self.params)
 
 
-def render_rust_env_inspector(namespace: str, *, with_spec: bool, with_challenge: bool) -> str:
+def render_rust_env_inspector(
+    namespace: str,
+    *,
+    with_spec: bool,
+    with_challenge: bool,
+    with_python_spec: bool = False,
+) -> str:
     """Render the Lean script that dumps signatures + dependency edges as one JSON line."""
     imports = [f"import {namespace}.Types", f"import {namespace}.Funs"]
     extra: list[str] = []
     if with_spec:
         imports.append("import Spec")
         extra.append("`Spec")
+    if with_python_spec:
+        imports.extend(["import GeneratedSpec", "import RustBridge"])
+        extra.extend(["`GeneratedSpec", "`RustBridge"])
     if with_challenge:
         imports.append("import Challenge")
         extra.append("`Challenge")
@@ -1088,39 +1273,50 @@ def inspect_rust_lean_env(
     *,
     with_spec: bool,
     with_challenge: bool = False,
+    with_python_spec: bool = False,
     timeout_s: float = 300.0,
+    runner: LeanRunner | None = None,
 ) -> list[RustEnvDecl]:
-    """Build the translated crate (+ `Spec` / `Challenge`) and dump its elaborated environment."""
+    """Build the translated crate (+ `Spec` / `GeneratedSpec` / `Challenge`) and dump its elaborated environment."""
     lake_bin = shutil.which("lake")
     if lake_bin is None:
         raise AnalysisError("`lake` executable not found on PATH (required for Rust + Aeneas projects).")
-    build_targets = [namespace, *(["Spec"] if with_spec else []), *(["Challenge"] if with_challenge else [])]
-    build_proc = subprocess.run(
-        [lake_bin, "build", *build_targets],
-        cwd=lean_dir,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-    )
-    if build_proc.returncode != 0:
-        details = (build_proc.stdout + "\n" + build_proc.stderr).strip()
-        raise AnalysisError(f"`lake build {' '.join(build_targets)}` failed in {lean_dir}:\n{details}")
 
-    inspector_path = lean_dir / _RUST_ENV_INSPECTOR_FILE
-    inspector_path.write_text(
-        render_rust_env_inspector(namespace, with_spec=with_spec, with_challenge=with_challenge),
-        encoding="utf-8",
-    )
-    try:
-        proc = subprocess.run(
-            [lake_bin, "env", "lean", str(inspector_path)],
+    def _run_lake(args: list[str]) -> subprocess.CompletedProcess[str]:
+        if runner is not None:
+            return runner.run(["lake", *args], cwd=lean_dir, timeout_s=timeout_s)
+        return subprocess.run(
+            [lake_bin, *args],
             cwd=lean_dir,
             capture_output=True,
             text=True,
             timeout=timeout_s,
             check=False,
         )
+
+    build_targets = [
+        namespace,
+        *(["Spec"] if with_spec else []),
+        *(["GeneratedSpec", "RustBridge"] if with_python_spec else []),
+        *(["Challenge"] if with_challenge else []),
+    ]
+    build_proc = _run_lake(["build", *build_targets])
+    if build_proc.returncode != 0:
+        details = (build_proc.stdout + "\n" + build_proc.stderr).strip()
+        raise AnalysisError(f"`lake build {' '.join(build_targets)}` failed in {lean_dir}:\n{details}")
+
+    inspector_path = lean_dir / _RUST_ENV_INSPECTOR_FILE
+    inspector_path.write_text(
+        render_rust_env_inspector(
+            namespace,
+            with_spec=with_spec,
+            with_challenge=with_challenge,
+            with_python_spec=with_python_spec,
+        ),
+        encoding="utf-8",
+    )
+    try:
+        proc = _run_lake(["env", "lean", str(inspector_path)])
     finally:
         inspector_path.unlink(missing_ok=True)
     decls = parse_rust_env_payload(proc.stdout) if proc.returncode == 0 else None
@@ -1156,6 +1352,205 @@ def _sig_text(decl: RustEnvDecl) -> str:
     return f"{decl.name} {binders} : {decl.ret}".replace("  ", " ")
 
 
+def _extract_rust_spec_props(env_decls: list[RustEnvDecl]) -> list[PropSpec]:
+    """Extract standalone `Spec.<name>_prop (args...) : Prop` obligations from Lean's `Environment`."""
+    props: list[PropSpec] = []
+    seen: set[str] = set()
+    for d in sorted(env_decls, key=lambda x: x.name):
+        if not d.has_signature or not d.name.startswith("Spec."):
+            continue
+        short = d.name[len("Spec.") :]
+        if not short.endswith("_prop") or "." in short or short in seen:
+            continue
+        if d.is_generic or not d.is_prop:
+            raise AnalysisError(
+                f"`Spec.{short}` in `lean/Spec.lean` must be a monomorphic `: Prop` definition "
+                f"(got `{_sig_text(d)}`)."
+            )
+        seen.add(short)
+        lean_params = _rust_binder_names(tuple(p for p in d.params if p[2]))
+        props.append(PropSpec(name=short, lean_params=lean_params))
+    return props
+
+
+def _validate_and_merge_rust_lean_extension(
+    targets: list[TargetSpec],
+    *,
+    env_decls: list[RustEnvDecl],
+    by_name: dict[str, RustEnvDecl],
+    namespace: str,
+    root_set: set[str],
+    rust_type_of: Callable[[str], str | None],
+    existing_manifest: ProjectManifest,
+) -> tuple[list[TargetSpec], list[PropSpec]]:
+    """Validate user-locked `lean/Spec.lean` under `--impl rust --spec-mode extend`, adding extra targets & `_prop`s."""
+    spec_shorts = [
+        d.name[len("Spec.") :]
+        for d in env_decls
+        if d.has_signature and d.name.startswith("Spec.") and "." not in d.name[len("Spec.") :]
+    ]
+    spec_short_set = set(spec_shorts)
+    primary_names = {t.name for t in targets}
+
+    def _check_spec_decls(
+        tname: str,
+        fn: RustEnvDecl,
+        fn_types: list[str],
+        ret_inner: str,
+        *,
+        require_pre: bool,
+        require_time: bool,
+    ) -> tuple[bool, bool]:
+        fn_shape = " ".join(f"({t})" for t in fn_types)
+        post = by_name.get(f"Spec.{tname}_post")
+        if post is None:
+            raise AnalysisError(
+                f"Locked `lean/Spec.lean` is missing `def {tname}_post {fn_shape} (res : {ret_inner}) : Prop` "
+                f"for target `{tname}`."
+            )
+        if post.is_generic or post.explicit_param_types != [*fn_types, ret_inner] or not post.is_prop:
+            raise AnalysisError(
+                f"Signature mismatch for `Spec.{tname}_post`:\n"
+                f"  implementation: {_sig_text(fn)}\n"
+                f"  contract:       {_sig_text(post)}\n"
+                f"  expected `{post.name}` to have shape `{fn_shape} (res : {ret_inner}) : Prop`."
+            )
+        pre = by_name.get(f"Spec.{tname}_pre")
+        if require_pre and pre is None:
+            raise AnalysisError(
+                f"Target `{tname}` declares a precondition in the primary spec, so locked `lean/Spec.lean` "
+                f"must also define `def {tname}_pre {fn_shape} : Prop`."
+            )
+        if pre is not None and (pre.is_generic or pre.explicit_param_types != fn_types or not pre.is_prop):
+            raise AnalysisError(
+                f"Signature mismatch for `Spec.{tname}_pre`:\n"
+                f"  implementation: {_sig_text(fn)}\n"
+                f"  contract:       {_sig_text(pre)}\n"
+                f"  expected `{pre.name}` to have shape `{fn_shape} : Prop`."
+            )
+        time_decl = by_name.get(f"Spec.{tname}_time_bound")
+        if require_time and time_decl is None:
+            raise AnalysisError(
+                f"Target `{tname}` declares `{tname}_time_bound` in the primary spec, so locked `lean/Spec.lean` "
+                f"must also define `def {tname}_time_bound {fn_shape} : Nat`."
+            )
+        if time_decl is not None and (
+            time_decl.is_generic or time_decl.explicit_param_types != fn_types or time_decl.ret != "Nat"
+        ):
+            raise AnalysisError(
+                f"Signature mismatch for `Spec.{tname}_time_bound`:\n"
+                f"  implementation: {_sig_text(fn)}\n"
+                f"  contract:       {_sig_text(time_decl)}\n"
+                f"  expected `{time_decl.name}` to have shape `{fn_shape} : Nat`."
+            )
+        return pre is not None, time_decl is not None
+
+    merged: list[TargetSpec] = []
+    for t in targets:
+        fn = by_name[f"{namespace}.{t.name}"]
+        assert fn.result_inner is not None
+        spec_has_pre, spec_has_time = _check_spec_decls(
+            t.name,
+            fn,
+            fn.explicit_param_types,
+            fn.result_inner,
+            require_pre=t.has_pre,
+            require_time=t.has_time_bound,
+        )
+        merged.append(
+            TargetSpec(
+                name=t.name,
+                body=t.body,
+                contract=t.contract,
+                contract_reason=(
+                    f"{t.contract_reason} + extended in locked lean/Spec.lean"
+                    if t.contract_reason
+                    else "extended in locked lean/Spec.lean"
+                ),
+                params=list(t.params),
+                ret_type=t.ret_type,
+                lean_params=list(t.lean_params),
+                lean_ret_type=t.lean_ret_type,
+                spec_lean_params=list(t.spec_lean_params),
+                spec_lean_ret_type=t.spec_lean_ret_type,
+                impl="rust",
+                oracle=t.oracle,
+                pbt_relation=t.pbt_relation,
+                ffi=t.ffi,
+                has_pre=spec_has_pre,
+                pre_decidable=t.pre_decidable if t.has_pre else False,
+                has_post=True,
+                has_time_bound=spec_has_time,
+                lean_only=False,
+                has_source_pre=t.has_pre,
+                has_source_post=t.has_post,
+                has_source_time_bound=t.has_time_bound,
+                prop_tip=t.prop_tip,
+            )
+        )
+
+    # Extra `Spec.<extra>_post` targets defined only in locked `lean/Spec.lean`
+    extra_names = sorted(
+        short[:-5]
+        for short in spec_shorts
+        if short.endswith("_post") and short[:-5] and short[:-5] not in primary_names
+    )
+    for short in spec_shorts:
+        if short.endswith("_pre"):
+            base = short[:-4]
+            if base not in primary_names and base not in extra_names:
+                raise AnalysisError(
+                    f"`Spec.{short}` in `lean/Spec.lean` has no matching `Spec.{base}_post` contract."
+                )
+    for ename in extra_names:
+        fn = by_name.get(f"{namespace}.{ename}")
+        if fn is None or ename not in root_set:
+            raise AnalysisError(
+                f"Extra target `Spec.{ename}_post` in `lean/Spec.lean` has no matching crate-root function "
+                f"`pub fn {ename}(...)` in `rust/src/lib.rs` (translated name `{namespace}.{ename}`)."
+            )
+        if fn.is_generic or fn.result_inner is None:
+            raise AnalysisError(
+                f"Extra target `{ename}` must be a monomorphic function returning `Result _` "
+                f"(got `{_sig_text(fn)}`)."
+            )
+        spec_has_pre, spec_has_time = _check_spec_decls(
+            ename,
+            fn,
+            fn.explicit_param_types,
+            fn.result_inner,
+            require_pre=False,
+            require_time=False,
+        )
+        lean_params = _rust_binder_names(tuple(p for p in fn.params if p[2]))
+        prev_target = next((pt for pt in existing_manifest.targets if pt.name == ename), None)
+        merged.append(
+            TargetSpec(
+                name=ename,
+                body="stub",
+                contract="prop",
+                contract_reason="Lean-only target in locked lean/Spec.lean",
+                params=[(n, rust_type_of(ty) or ty) for n, ty in lean_params],
+                ret_type=rust_type_of(fn.result_inner) or fn.result_inner,
+                lean_params=lean_params,
+                lean_ret_type=fn.result_inner,
+                impl="rust",
+                ffi=prev_target.ffi if prev_target is not None else False,
+                has_pre=spec_has_pre,
+                pre_decidable=False,
+                has_post=True,
+                has_time_bound=spec_has_time,
+                lean_only=True,
+                has_source_pre=False,
+                has_source_post=False,
+                has_source_time_bound=False,
+            )
+        )
+
+    _ = spec_short_set
+    return merged, _extract_rust_spec_props(env_decls)
+
+
 def analyze_rust_project(
     env_decls: list[RustEnvDecl],
     existing_manifest: ProjectManifest,
@@ -1164,23 +1559,152 @@ def analyze_rust_project(
     crate_name: str,
     root_functions: list[str],
     rust_type_of: Callable[[str], str | None],
+    python_analysis: AnalysisResult | None = None,
 ) -> AnalysisResult:
     """Match locked contracts with translated Rust functions and classify every target.
 
-    `--spec lean` : `Spec.<t>_post` (+ optional `Spec.<t>_pre`) in `lean/Spec.lean`.
-    `--spec rust` : `spec::<t>_post` / `spec::<t>_spec` (+ optional `spec::<t>_pre`) in
-                    `rust/src/spec.rs`, translated to `<Namespace>.spec.<t>_*`.
+    `--spec lean`   : `Spec.<t>_post` (+ optional `Spec.<t>_pre`, `<t>_time_bound`, `<name>_prop`) in `lean/Spec.lean`.
+    `--spec rust`   : `spec::<t>_post` / `spec::<t>_spec` (+ optional `spec::<t>_pre`) in `rust/src/spec.rs`
+                      (with optional `idiomatic` or locked `extend` `lean/Spec.lean`).
+    `--spec python` : `@target` contracts in `spec/spec.py`, transpiled to `GeneratedSpec.<t>_*`
+                      and bridged from `Aeneas.Std` machine types via `RustBridge`
+                      (with `idiomatic`, locked `extend`, or `direct` mode).
     The verified implementation is always the crate-root function `<Namespace>.<t>`.
     """
-    spec_source = existing_manifest.effective_spec_source
+    spec_source = existing_manifest.spec_lang
+    spec_mode = existing_manifest.effective_spec_mode
     by_name = {d.name: d for d in env_decls if d.has_signature}
+    root_set = set(root_functions)
+
+    if spec_source == "python":
+        from verleank.aeneas import AeneasError, rust_bridge_fn
+
+        if python_analysis is None:
+            raise AnalysisError("Internal error: `--spec python` requires `python_analysis`.")
+        py_m = python_analysis.manifest
+        if not py_m.targets:
+            raise AnalysisError("No `@target` verification targets found in `spec/spec.py`.")
+        py_targets: list[TargetSpec] = []
+        for pt in sorted(py_m.targets, key=lambda x: x.name):
+            tname = pt.name
+            fn = by_name.get(f"{namespace}.{tname}")
+            if fn is None or tname not in root_set:
+                raise AnalysisError(
+                    f"`@target` `{tname}` in `spec/spec.py` has no matching crate-root function "
+                    f"`pub fn {tname}(...)` in `rust/src/lib.rs` (translated name `{namespace}.{tname}`)."
+                )
+            if fn.is_generic:
+                raise AnalysisError(
+                    f"Target `{tname}` is generic; verification targets must be monomorphic."
+                )
+            if fn.result_inner is None:
+                raise AnalysisError(
+                    f"`{namespace}.{tname}` does not return `Result _` (unexpected Aeneas translation: `{_sig_text(fn)}`)."
+                )
+            fn_types = fn.explicit_param_types
+            ret_inner = fn.result_inner
+            if len(fn_types) != len(pt.lean_params):
+                raise AnalysisError(
+                    f"Arity mismatch for target `{tname}`: `spec/spec.py` has {len(pt.lean_params)} "
+                    f"parameter(s), but `rust/src/lib.rs` (`{_sig_text(fn)}`) has {len(fn_types)}."
+                )
+            for idx, (r_ty, (p_name, s_ty)) in enumerate(zip(fn_types, pt.lean_params, strict=True)):
+                try:
+                    rust_bridge_fn(r_ty, s_ty)
+                except AeneasError as exc:
+                    raise AnalysisError(
+                        f"Parameter #{idx + 1} (`{p_name}`) of `{tname}` cannot bridge from Rust `{r_ty}` "
+                        f"to Python spec `{s_ty}`: {exc}"
+                    ) from exc
+            try:
+                rust_bridge_fn(ret_inner, pt.lean_ret_type)
+            except AeneasError as exc:
+                raise AnalysisError(
+                    f"Return type of `{tname}` cannot bridge from Rust `{ret_inner}` "
+                    f"to Python spec `{pt.lean_ret_type}`: {exc}"
+                ) from exc
+
+            lean_params = _rust_binder_names(tuple(p for p in fn.params if p[2]))
+            has_time = f"{tname}_time_bound" in set(py_m.specs)
+            py_targets.append(
+                TargetSpec(
+                    name=tname,
+                    body=pt.body,
+                    contract=pt.contract,
+                    contract_reason=pt.contract_reason,
+                    params=[(n, rust_type_of(ty) or ty) for n, ty in lean_params],
+                    ret_type=rust_type_of(ret_inner) or ret_inner,
+                    lean_params=lean_params,
+                    lean_ret_type=ret_inner,
+                    spec_lean_params=list(pt.lean_params),
+                    spec_lean_ret_type=pt.lean_ret_type,
+                    impl="rust",
+                    oracle=pt.oracle,
+                    pbt_relation=pt.pbt_relation,
+                    ffi=pt.ffi,
+                    has_pre=pt.has_pre,
+                    pre_decidable=pt.pre_decidable,
+                    has_post=pt.has_post,
+                    has_time_bound=has_time,
+                    has_source_pre=pt.has_pre,
+                    has_source_post=pt.has_post,
+                    has_source_time_bound=has_time,
+                    prop_tip=pt.prop_tip,
+                )
+            )
+        props: list[PropSpec] = []
+        if spec_mode == "extend":
+            py_targets, props = _validate_and_merge_rust_lean_extension(
+                py_targets,
+                env_decls=env_decls,
+                by_name=by_name,
+                namespace=namespace,
+                root_set=root_set,
+                rust_type_of=rust_type_of,
+                existing_manifest=existing_manifest,
+            )
+        manifest = ProjectManifest(
+            name=existing_manifest.name,
+            spec_lang="python",
+            impl_lang="rust",
+            spec_mode=spec_mode,
+            transpiler=existing_manifest.transpiler,
+            has_types=py_m.has_types,
+            targets=py_targets,
+            props=props,
+            specs=list(py_m.specs),
+            oracles=dict(py_m.oracles),
+            lean_pkg_name=existing_manifest.lean_pkg_name,
+            lock_impl=existing_manifest.lock_impl,
+            rust_crate_name=crate_name,
+            rust_namespace=namespace,
+            aeneas_dir=existing_manifest.aeneas_dir,
+            hunt_python=existing_manifest.hunt_python,
+            hunt_packages=list(existing_manifest.hunt_packages),
+            hunt_timeout_s=existing_manifest.hunt_timeout_s,
+            hunt_max_examples=existing_manifest.hunt_max_examples,
+            bench_timeout_s=existing_manifest.bench_timeout_s,
+            bench_samples=existing_manifest.bench_samples,
+            bench_warmup_ms=existing_manifest.bench_warmup_ms,
+            bench_sample_ms=existing_manifest.bench_sample_ms,
+            bench_min_speedup=dict(existing_manifest.bench_min_speedup),
+            bench_native_cpu=existing_manifest.bench_native_cpu,
+            bench_lock=existing_manifest.bench_lock,
+        )
+        return AnalysisResult(manifest=manifest, notes=list(python_analysis.notes))
+
     spec_prefix = f"{namespace}.spec." if spec_source == "rust" else "Spec."
     spec_file = "rust/src/spec.rs" if spec_source == "rust" else "lean/Spec.lean"
     contract_names = [d.name[len(spec_prefix) :] for d in env_decls if d.has_signature and d.name.startswith(spec_prefix)]
     contract_set = set(contract_names)
 
+    lean_props: list[PropSpec] = _extract_rust_spec_props(env_decls) if spec_source == "lean" else []
+    lean_prop_names = {p.name for p in lean_props}
+
     target_names: list[str] = []
     for short in contract_names:
+        if short in lean_prop_names:
+            continue
         for suffix in ("_post", "_spec") if spec_source == "rust" else ("_post",):
             if short.endswith(suffix) and "." not in short:
                 tname = short[: -len(suffix)]
@@ -1193,16 +1717,15 @@ def analyze_rust_project(
                 f"`{spec_prefix}{short}` in `{spec_file}` has no matching {expected} contract "
                 f"for target `{short[: -len('_pre')]}`."
             )
-    if not target_names:
+    if not target_names and not lean_props:
         hint = (
-            "`def <target>_post (args...) (res : T) : Prop` inside `namespace Spec`"
+            "`def <target>_post (args...) (res : T) : Prop` (or `def <name>_prop : Prop`) inside `namespace Spec`"
             if spec_source == "lean"
             else "`pub fn <target>_post(args..., res: &T) -> bool` or `pub fn <target>_spec(args...) -> T`"
         )
         raise AnalysisError(f"No verification targets found in `{spec_file}`: declare {hint}.")
 
     target_names.sort()  # stable, toolchain-independent order for `Challenge.lean`
-    root_set = set(root_functions)
     targets: list[TargetSpec] = []
     for tname in target_names:
         fn = by_name.get(f"{namespace}.{tname}")
@@ -1264,9 +1787,19 @@ def analyze_rust_project(
                 raise _mismatch(ref, f"`{fn_shape} : Result ({ret_inner})`")
 
         lean_params = _rust_binder_names(tuple(p for p in fn.params if p[2]))
+        time_decl = (
+            by_name.get(f"{spec_prefix}{tname}_time_bound")
+            if spec_source == "lean" and f"{tname}_time_bound" in contract_set
+            else None
+        )
+        if time_decl is not None and (
+            time_decl.is_generic or time_decl.explicit_param_types != fn_types or time_decl.ret != "Nat"
+        ):
+            raise _mismatch(time_decl, f"`{fn_shape} : Nat`")
         contract: ContractKind = (
             "prop" if spec_source == "lean" else ("bool" if post is not None else "none")
         )
+        prev_target = next((pt for pt in existing_manifest.targets if pt.name == tname), None)
         targets.append(
             TargetSpec(
                 name=tname,
@@ -1277,27 +1810,54 @@ def analyze_rust_project(
                 lean_params=lean_params,
                 lean_ret_type=ret_inner,
                 impl="rust",
-                ffi=False,
+                ffi=prev_target.ffi if prev_target is not None else False,
                 has_pre=pre is not None,
                 pre_decidable=spec_source == "rust",
                 has_post=post is not None,
+                has_time_bound=time_decl is not None,
+                has_source_pre=pre is not None,
+                has_source_post=post is not None,
+                has_source_time_bound=time_decl is not None,
             )
         )
 
-    reserved = {f"{t}{s}" for t in target_names for s in ("_pre", "_post", "_spec")}
+    if spec_source == "rust" and spec_mode == "extend":
+        targets, lean_props = _validate_and_merge_rust_lean_extension(
+            targets,
+            env_decls=env_decls,
+            by_name=by_name,
+            namespace=namespace,
+            root_set=root_set,
+            rust_type_of=rust_type_of,
+            existing_manifest=existing_manifest,
+        )
+
+    reserved = {f"{t}{s}" for t in target_names for s in ("_pre", "_post", "_spec", "_time_bound")} | lean_prop_names
     specs = [short for short in contract_names if short not in reserved and "." not in short]
     manifest = ProjectManifest(
         name=existing_manifest.name,
-        origin="rust",
-        idiomatic_spec=False,
+        spec_lang=spec_source,
+        impl_lang="rust",
+        spec_mode=spec_mode,
         targets=targets,
+        props=lean_props,
         specs=specs,
         lean_pkg_name=existing_manifest.lean_pkg_name,
-        spec_source=spec_source,
+        lock_impl=existing_manifest.lock_impl,
         rust_crate_name=crate_name,
         rust_namespace=namespace,
-        lock_impl=existing_manifest.lock_impl,
         aeneas_dir=existing_manifest.aeneas_dir,
+        hunt_python=existing_manifest.hunt_python,
+        hunt_packages=list(existing_manifest.hunt_packages),
+        hunt_timeout_s=existing_manifest.hunt_timeout_s,
+        hunt_max_examples=existing_manifest.hunt_max_examples,
+        bench_timeout_s=existing_manifest.bench_timeout_s,
+        bench_samples=existing_manifest.bench_samples,
+        bench_warmup_ms=existing_manifest.bench_warmup_ms,
+        bench_sample_ms=existing_manifest.bench_sample_ms,
+        bench_min_speedup=dict(existing_manifest.bench_min_speedup),
+        bench_native_cpu=existing_manifest.bench_native_cpu,
+        bench_lock=existing_manifest.bench_lock,
     )
     return AnalysisResult(manifest=manifest)
 
@@ -1329,6 +1889,11 @@ def check_locked_spec_closure(
         return decl_sources[owner][0] if owner is not None else None
 
     target_consts = {f"{namespace}.{t}" for t in target_names}
+    for t in target_names:
+        target_consts.add(f"{namespace}.{t}_loop")
+        target_consts.add(f"{namespace}.{t}_loop.body")
+        target_consts.add(f"{namespace}.Timed.{t}")
+        target_consts.add(f"{namespace}.Timed.{t}_loop")
     errors: list[str] = []
     seen: set[tuple[str, str]] = set()
     for decl in env_decls:
@@ -1337,8 +1902,8 @@ def check_locked_spec_closure(
             if owner_source(decl.name) not in locked_sources:
                 continue
             origin = f"locked `rust/{owner_source(decl.name)}`"
-        elif decl.module == "Spec":
-            origin = "locked `lean/Spec.lean`"
+        elif decl.module in ("Spec", "GeneratedSpec", "GeneratedTypes", "RustBridge", "TimeM"):
+            origin = f"locked `lean/{decl.module}.lean`"
         elif decl.module == "Challenge" and with_challenge:
             if decl.kind != "theorem":
                 continue

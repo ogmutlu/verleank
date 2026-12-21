@@ -1,6 +1,6 @@
 # STATUS.md — verleank Progress & Handoff State
 
-* **Active phase** Phases 1–4, Transpiler Slice 2, the native backend, the CLI, the optional Rust + Aeneas frontend (ADR-030), and the pyspec/FFI soundness audit (ADR-031) are complete. SAT Step 1 is ready to start.
+* **Active phase** Phases 1–4, Transpiler Slice 2, the native backend, the CLI, the optional Rust + Aeneas frontend (ADR-030), the pyspec/FFI soundness audit (ADR-031), sandboxed audit elaboration (ADR-032), the NumPy bug-hunt → Python-spec Rust verification → `TimeM` complexity → PyO3/`rust-numpy` FFI pipeline (ADR-033), and verified-optimization benchmarking (`verleank bench`, ADR-034) are complete.
 * **Pinned Toolchain:** `leanprover/lean4:v4.36.0` (commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`, Lake `5.0.0-src+611c117`)
 * **Pinned `Plausible`:** `leanprover-community/plausible` @ `v4.36.0` (`054b228ce0ac61d767c6e71ba73a24728f191b72`)
 * **Python Environment:** root `uv 0.12.21` (`pyproject.toml` + `uv.lock` -> `.venv`, Python 3.13.5, `ty 1.1.0`, `hypothesis 6.170.28`, `pytest 9.2.0`; no `mypy`/`pyright`)
@@ -344,9 +344,97 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
   - `lean_verify` on `execWhile_unfold`, `lower_stmt_preserves_semantics` and `transpile_func_preserves_semantics` shows standard axioms only.
   - `uv run verleank audit` PASS for `projects/sat_solver` and `projects/rust_isqrt`, both sandboxed.
 
+## Bug-Hunting (`verleank hunt`), Rust + Python Specs (`RustBridge`), `TimeM` Complexity Proofs & PyO3/`rust-numpy` FFI (ADR-033 — COMPLETE)
+
+- [x] **M1 (`verleank hunt`):** Added `cli/verleank/hunt.py`, `[hunt]` config in `manifest.py`, boundary strategies + `pbt/counterexamples.json` persistence in `pbt.py`, `verleank hunt` CLI (`--save`, `--repro`, `--with`, `--python-bin`, `--timeout`), and automatic FFI counterexample replay in `pbt/test_spec_pbt.py`. Runs untrusted `pbt/sut.py` inside a warm isolated worker subprocess with per-call `SIGKILL` watchdog timeouts. (`tests/test_hunt.py`: 5/5 passed.)
+- [x] **M2 (`--from rust --spec python` + `RustBridge.lean`):** Transpiles `spec/spec.py` → locked `lean/GeneratedSpec.lean` + locked `lean/RustBridge.lean` bridging `Aeneas.Std` machine scalars, `Slice`, `alloc.vec.Vec`, `Option`, and tuples to mathematical `pyspec` Lean types, with dual all-`path` Lake dependencies (`aeneas` + staged `verleank/SpecCore`) and `retranspile_determinism` in `verleank audit`. (`tests/test_rust_python_spec.py`: 3/3 passed including full E2E.)
+- [x] **M3 (Self-contained CSLib-compatible `TimeM` + complexity anti-cheat):** Added `cli/verleank/time_spec.py` emitting locked `lean/TimeM.lean` (`TimeM T α`, `TimeM.loopIter`, kernel-verified `TimeM.loopIter_spec_decr`) and mechanically derived `lean/TimedFuns.lean` from `Funs.lean` whenever `<target>_time_bound` is declared; added `time_complexity_policy` Environment audit rejecting hidden inner loops or recursion in loop bodies/setup. (`tests/test_time_m.py`: 3/3 passed including E2E + hidden-loop rejection.)
+- [x] **M4 (Zero-copy Rust PyO3 + `rust-numpy` FFI):** Added `cli/verleank/rust_ffi.py` generating `dist/py_bridge/` (`pyo3 = "0.25"`, `numpy = "0.25"` when slices/`Vec`s are present, zero handwritten `unsafe`) and `dist/<pkg>_ffi.py` enforcing decidable `@requires` (`ValueError`); wired into `verleank ffi [--bench]`, `verleank pbt --ffi`, and `verleank audit` (`ffi_binary_integrity` checking source-hash freshness, byte-for-byte bridge/wrapper determinism, artifact SHA-256 locks, and FFI binary PBT + counterexample replay). (`tests/test_rust_ffi.py`: 4/4 passed including E2E build/precondition/audit/tamper.)
+- [x] **M5 (`projects/numpy_verified/` showcase):**
+  - `verleank hunt projects/numpy_verified --save` automatically discovered and saved both real same-dtype `int64` NumPy bugs against pure `spec/spec.py`:
+    1. `arange_i64`: `np.arange(-9223372036854775808, 0, -9223372036854775808, dtype=np.int64)` returned `[-9223372036854775808]` instead of `[]` (`ensures[0]`), alongside the `2^53 + 1` float64 precision drop bug.
+    2. `take_wrap`: `np.take([4217799621496, 8589934591], [4217799621496], mode="wrap")` hung past timeout and was killed via `SIGKILL` (C-level `while (tmp >= max_item) tmp -= max_item` DoS loop).
+  - `verleank hunt projects/numpy_verified --repro` reproduced 2/2 saved bugs cleanly.
+  - Verified safe Rust in `projects/numpy_verified/rust/src/lib.rs` (zero `unsafe`, zero overflow, O(1) Euclidean wrap modulo, exact integer `arange_len` with guarded `cur += step`) + `projects/numpy_verified/lean/Proof.lean`:
+    - `lean_verify` on `take_wrap_correct`, `take_wrap_time_bound`, `arange_i64_correct`, `arange_i64_time_bound` → all `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, `warnings: []`.
+  - `verleank ffi projects/numpy_verified --bench`: built `_numpy_verified_py.cpython-313-x86_64-linux-gnu.so` + `numpy_verified_ffi.py`, passed 4/4 FFI binary PBT + NumPy counterexample replay in 0.55s (`take_wrap`: 0.46ms on 200k elements vs NumPy 0.24ms and infinite speedup on `±2^63`; `arange_i64`: 0.14ms on 167k elements vs NumPy 0.07ms).
+  - `verleank audit projects/numpy_verified`: **PASS** across all 12 checks (`spec_fingerprint`: `34db98ad…`).
+- Verification (2026-12-20):
+  - `./scripts/verify_lean.sh` exited `0` (`core/lean` 29 jobs + `core_pbt` 21/21 + kernel replay; `examples/lean` 76 jobs + `benchmark_pbt` 16/16 + staged kernel replay; axioms `{Classical.choice, Quot.sound, propext}`).
+  - `uv run --offline --frozen --no-sync ty check --error-on-warning core/python/pyspec cli/verleank scripts tests`: `All checks passed!`.
+  - `tests/test_hunt.py` (5/5), `tests/test_rust_python_spec.py` (3/3), `tests/test_time_m.py` (3/3), `tests/test_rust_ffi.py` (4/4), `tests/test_rust_aeneas.py` (25/25), `tests/test_lean_sandbox.py` (3/3), `tests/test_cli.py` (11/11), and offline checker/scanner/PBT suites (154/154) all passed.
+  - `uv run --offline --frozen --no-sync verleank audit projects/rust_isqrt`: PASS (fingerprint `eee640c7…`).
+  - `uv run --offline --frozen --no-sync verleank audit projects/numpy_verified`: PASS (fingerprint `34db98ad…`).
+
+## Verified-Optimization Benchmarking (`verleank bench`) & `projects/numpy_verified/` Optimization (ADR-034 — COMPLETE)
+
+- [x] **`verleank bench` engine & CLI (`cli/verleank/bench.py`, `cli.py`, `manifest.py`, `analyze.py`, `prompt_gen.py`):**
+  - Multi-scenario benchmark discovery (`pbt/bench.py` → `pbt/sut.py` → Python `@oracle`), isolated subprocess worker with `SIGKILL` timeout watchdog (reporting external SUT hangs as `∞x`), `gc.disable()`, adaptive warmup/batching, median/min/p95/IQR stats, pre-timing output equivalence checks, and explicit `verified (wrap)` vs `verified (raw)` `_NATIVE` overhead split.
+  - Strict verification checks (`check_verified_ffi_state`) stamping `[VERIFIED]` only when FFI locks, source hashes, locked specs/benchmarks, and `Proof.lean` are clean; `--allow-unverified` marks output `[UNVERIFIED]` and disables `--save-baseline` / `--check`; `verleank ffi --allow-unverified` clears `locks.ffi_impl_sha256` and `locks.ffi_artifacts`.
+  - Baseline persistence (`.verleank/bench_baseline.json` via `--save-baseline` / `--compare`), speedup goals (`[bench].min_speedup` via `--check`), lockable `pbt/bench.py` + `pbt/sut.py` (`[bench].lock = true` enforced in `verleank sync` + `verleank audit`), release ASM inspection (`--asm` reporting instruction counts and `DIV/REM` vs `SIMD` ops), `--json`, and `verleank prompt --optimize` (`prompts/optimize_task.md`).
+- [x] **Rust PyO3 Release & Wrapper Optimization (`cli/verleank/rust_ffi.py`, `ffi_cmd.py`):**
+  - Added `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`) and opt-in `--native-cpu` / `[bench].native_cpu = true` (`RUSTFLAGS="-C target-cpu=native"` scoped to `dist/py_bridge/` only).
+  - Cached `np.dtype` (`_DTYPE_CACHE`), `flags.c_contiguous`, and `@requires` callables (`_PRE_CACHE`) in `dist/<pkg>_ffi.py`, reducing Python wrapper overhead from ~60–80 µs to ~1–3 µs.
+- [x] **Dogfooded end-to-end on `projects/numpy_verified/` (safe Rust, zero `unsafe`, locked `pbt/bench.py`):**
+  - **`arange_i64`:** Pre-sized `vec![0; count]` + branch-free `wrapping_add` unlocked AVX2 SIMD auto-vectorization → **`1.32x` wrap / `1.34x` raw faster than NumPy C** (`1.23x`–`1.43x` across `step1_200k`, `step3_500k`, `neg_step_200k`; **`3.62x` vs pre-optimization baseline**).
+  - **`take_wrap`:** Precomputed 128-bit Barrett reciprocal (`fast_rem_u64`, formally proved exact in Lean) + `[-n, n)` fast path + pre-sized `vec![0; m]` eliminated all `DIV/REM` instructions from the loop (`no DIV/REM, SIMD vector ops`) → **`0.83x` wrap/raw geomean vs NumPy C** (`0.94x` raw on `small_wrap_200k`, **`∞x`** on `adversarial_i64min` at `0.0023ms` raw vs NumPy `SIGKILL`; **`1.61x` vs pre-optimization baseline**).
+  - Re-proved all 4 theorems in `projects/numpy_verified/lean/Proof.lean` (`take_wrap_correct`, `take_wrap_time_bound`, `arange_i64_correct`, `arange_i64_time_bound`); all 4 passed `lean_verify` (`trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, `warnings: []`).
+- Verification (2026-12-20):
+  - `./scripts/verify_lean.sh` exited `0` (`core/lean` 29 jobs + `core_pbt` 21/21 + kernel replay; `examples/lean` 76 jobs + `benchmark_pbt` 16/16 + staged kernel replay; axioms `{Classical.choice, propext, Quot.sound}`).
+  - `uv run --offline --frozen --no-sync ty check --error-on-warning core/python/pyspec cli/verleank scripts tests`: `All checks passed!`.
+  - `tests/test_bench.py` (4/4) + `tests/test_hunt.py` (10/10, including PEP 669 `--coverage` / `--coverage-module` in isolated & in-process modes, `SIGKILL` coverage survival, offline-first + online fallback, and `--offline` strict mode): `14 passed`.
+  - `tests/test_rust_ffi.py` (4/4) + `tests/test_rust_python_spec.py` (3/3) + `tests/test_time_m.py` (3/3): `10 passed in 271.75s` (0 skipped).
+  - `uv run --offline --frozen --no-sync verleank audit projects/numpy_verified`: PASS across all 12 checks (`spec_fingerprint`: `6613f568…`).
+  - `uv run --offline --frozen --no-sync verleank audit projects/rust_isqrt`: PASS (`spec_fingerprint`: `eee640c7…`).
+  - `uv run --offline --frozen --no-sync verleank bench projects/numpy_verified --save-baseline --check`: exit `0` (`[VERIFIED]`, both goals `[PASS]`).
+
+## Python-Only FFI Precondition Enforcement & Conditional `export_<fn>_sound` (ADR-035 — COMPLETE)
+
+- [x] Removed runtime precondition checking (`dec_pre_*`, `if @decide ...`, `FFI.Codec.encErr 3`) from `generate_lean_exports` (`core/python/pyspec/ffi_gen.py`) and `verleankBinarySearch` (`examples/lean/Benchmarks/FFIExports.lean`), unifying Lean FFI and Rust PyO3 FFI so neither Lean nor Rust checks preconditions at runtime.
+- [x] Weakened `theorem export_<fn>_sound` to prove the conditional implication `((Pre args) → (Spec.post args (Impl args)))` (bridged via `SpecEquiv.*_pre_equiv` / `*_pre_refines` under standard axioms `{propext, Classical.choice, Quot.sound}`).
+- [x] Added cached Python-side precondition enforcement (`_check_spec_pre` via `py_spec_relpath` + `py_pre_check`, and `py_pre_expr` for standalone specs such as `examples/python/benchmarks/ffi_spec.py`) in `generate_python_wrapper`, updated `cli/verleank/ffi_cmd.py` and `cli/verleank/audit.py` (`tcb.ffi_preconditions`), rebuilt `projects/sat_solver` FFI, and updated `tests/test_ffi.py` + `tests/test_cli.py`.
+- Verification (2026-12-20):
+  - `lean_verify` on `projects/sat_solver/lean/FFIExports.lean` (`export_solve_sat_sound`, `export_solve_dimacs_sound`): both `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, `warnings: []`.
+  - `uv run --offline --frozen --no-sync verleank audit projects/sat_solver`: PASS across all 10 checks (`spec_fingerprint`: `fbca2e60…`).
+  - `ty check --error-on-warning core/python/pyspec cli/verleank scripts tests`: `All checks passed!`.
+  - `tests/test_ffi.py` (15/15) + `tests/test_cli.py` (11/11): all 26 passed (0 skipped).
+  - `./scripts/verify_lean.sh`: exited `0` (`core/lean` 29 jobs + `core_pbt` 21/21 + kernel replay; `examples/lean` 76 jobs + `benchmark_pbt` 16/16 + staged kernel replay; axioms `{Classical.choice, propext, Quot.sound}`).
+
+## Idiomatic `Spec.lean` for Rust Python Specs, Readable Drop-In PBT & Auto-Generated `playground.py` (ADR-036 — COMPLETE)
+
+- [x] **Idiomatic Aeneas `Spec.lean` + `RustBridge`-adapted `SpecEquiv.lean` for `--from rust --spec python`:**
+  - Enabled `idiomatic_spec = true` by default for `verleank init --from rust --spec python` (with `--direct` opting out to `idiomatic_spec = false`) across `manifest.py`, `aeneas.py`, `analyze.py`, `rust_scaffold.py`, `rust_audit.py`, `ffi_cmd.py`, `cli.py`, and `prompt_gen.py`.
+  - `Spec.lean` is written directly in **Aeneas types** (`I64`, `Usize`, `Slice`, `alloc.vec.Vec`, `<Crate>.Types` — identical in style to `--spec lean`, forbidding `GeneratedSpec`, `RustBridge`, `<Crate>.Funs`, `TimedFuns`, `TimeM`, `SpecEquiv`, and `Proof`), `SpecEquiv.lean` isolates all `RustBridge` adapter proofs (`_pre_equiv`, `_post_equiv`, `_time_bound_equiv`), and `Challenge.lean` states all main theorems (`*_correct`, `*_time_bound`) purely in `Spec` language (`Proof.lean` requires no `GeneratedSpec` or `RustBridge` import). `rust_audit.py` runs `bwrap`-sandboxed Environment closure checking on `Spec.lean` as well as `#print axioms`, `SpecEquiv` signature verification, and `bwrap` `lake comparator`.
+  - Upgraded `projects/numpy_verified/` with a 54-line Aeneas-typed `lean/Spec.lean` (including `take_wrap_time_bound` and `arange_i64_time_bound`), proved all 6 adapter equivalences in `lean/SpecEquiv.lean`, and simplified `lean/Proof.lean` (all 10 theorems passed `lean_verify` with `trust: "standard"`, axioms subset of `{propext, Classical.choice, Quot.sound}`, `warnings: []`).
+- [x] **Readable drop-in `pbt/test_spec_pbt.py`:** Moved boilerplate PBT runtime helpers into `cli/verleank/pbt.py` (`DEFAULT_PBT_SETTINGS`, `load_spec_module`, `assume_requires`, `check_result`, `ffi_strategy`, `unpack_args`, `replay_counterexamples`) and simplified `_render_python_pbt` to import `<pkg>_ffi as verified` directly and call `verified.<target>(...)` cleanly.
+- [x] **Unified `playground.py` (retiring `sandbox.py`):** Consolidated `_render_python_sandbox` / `sandbox.py` into `render_playground_py` in `cli/verleank/scaffold.py`, wired into `verleank sync` and `verleank ffi` for both Lean and Rust projects (automatically removing obsolete autogenerated `sandbox.py` while preserving user-edited files). Emits clean drop-in imports (`import <pkg>_ffi as verified`, optional pre-FFI fallback when Python callables exist in `spec/spec.py`), side-by-side Python/FFI demo calls, counterexample replay, and `python -i` REPL support. Refreshed `projects/sat_solver/` (removed `sandbox.py`, updated `playground.py`) and verified `projects/numpy_verified/playground.py` parity.
+- [x] **Docs & repo cleanup:** Removed obsolete planning drafts (`PLAN.md`, `docs/rust_aeneas_plan.md`) and updated `README.md`, `docs/rust_aeneas_guide.md`, `docs/spec_guide.md`, `docs/pyspec_subset.md`, `AGENTS.md`, and `DECISIONS.md` to document `--from rust --spec python` (Aeneas-typed `Spec.lean`), `verleank hunt`, `TimeM`, PyO3/`rust-numpy` FFI, `verleank bench`, Python-only FFI precondition enforcement, and unified `playground.py`.
+- Verification (2026-12-21):
+  - `lean_verify` on all 10 theorems in `projects/numpy_verified/lean/{SpecEquiv,Proof}.lean` (`SpecEquiv.{arange_i64,take_wrap}_{pre,post,time_bound}_equiv`, `{arange_i64,take_wrap}_{correct,time_bound}`): all `trust: "standard"`, axioms subset of `{propext, Classical.choice, Quot.sound}`, `warnings: []`.
+  - `uv run --offline --frozen --no-sync verleank audit projects/numpy_verified`: PASS across all 12 checks (`spec_fingerprint`: `6f51c6b4…`, `SpecEquiv` ↔ + `bwrap` closure on `Spec.lean` + `lake_comparator` + `time_complexity_policy` + PyO3 FFI 4/4 PASS).
+  - `uv run --offline --frozen --no-sync verleank audit projects/sat_solver`: PASS across all 10 checks (`spec_fingerprint`: `fbca2e60…`).
+  - `uv run --offline --frozen --no-sync ty check --error-on-warning core/python/pyspec cli/verleank scripts tests`: `All checks passed!`.
+  - `uv run --offline --frozen --no-sync pytest -v tests/test_rust_python_spec.py`: `5 passed in 137.84s` (0 failed, 0 skipped; plus earlier `tests/test_cli.py` + `tests/test_rust_ffi.py` + `tests/test_rust_python_spec.py` 20/20 passed).
+  - `./scripts/verify_lean.sh`: exited `0` (`core/lean` 29 jobs + kernel replay + `core_pbt` 21/21; `examples/lean` 76 jobs + staged kernel replay + `benchmark_pbt` 16/16; axioms `{Classical.choice, propext, Quot.sound}`).
+
+## Unified Orthogonal CLI (`--spec` × `--impl` × `--spec-mode`), User-Locked `extend` Mode & `Spec.<name>_prop` (ADR-037 — COMPLETE)
+
+- [x] **Retired overlapping flags & decorator:** Removed `--from`, `--direct`, and `@lean_spec` (`core/python/pyspec/{__init__,decorators,checker}.py`) in favor of three orthogonal options on `verleank init`: `--spec {python,lean,rust}` (default `python`), `--impl {lean,rust,python}` (default `lean`), and `--spec-mode {idiomatic,extend,direct}` (`idiomatic` default for `--spec python`, `direct` default for `--spec rust`, N/A/rejected for `--spec lean`), plus `--spec-mode` override on `verleank sync` (to graduate `idiomatic` → `extend`). Generalized `--lock-impl` to support both `--impl rust` and `--impl lean`.
+- [x] **7 valid `(--spec, --impl)` workflows & clean manifest format (`cli/verleank/manifest.py`):** Serializes clean `spec`, `impl`, `spec_mode`, `lock_impl`, and `[[props]]` in `verleank.toml` (with backward-compatible reader for legacy `origin`/`idiomatic_spec`/`[rust].spec_source`), adding `--spec lean --impl python` (executable Python verified directly against locked `lean/Spec.lean` with no `Impl.lean` or `SpecEquiv.lean`) and `--spec rust --impl rust --spec-mode idiomatic|extend`.
+- [x] **First-class `--spec-mode extend` with direct `import Spec` (`cli/verleank/{analyze,scaffold,audit,ffi_cmd,rust_scaffold,rust_audit,aeneas,prompt_gen}.py`):**
+  - Under `--spec-mode extend` and `--spec lean`, `lean/Spec.lean` is user-owned and SHA-256 locked, `Challenge.lean` directly does `import Spec` (zero `Spec.* := sorry` holes, zero `Spec.*` in `comparator.json` `definition_names`), and `SpecEquiv.lean` proves one-way Hoare-consequence implications (`primary.pre → Spec.pre`, `Spec.post → primary.post` / `→ res = primary.spec`, `Spec.time_bound ≤ primary.time_bound`).
+  - Supports extra Lean-only `Spec.<extra>_post` targets (for `--impl lean` and `--impl rust`, no `SpecEquiv` needed) and standalone `Spec.<name>_prop (args...) : Prop` theorem obligations (`PropSpec`), audited via `#print axioms` and `bwrap` `lake comparator`.
+- [x] **Migrated showcase projects, tests & docs:** Re-synced `projects/{sat_solver,rust_isqrt,numpy_verified}` to the unified manifest schema; updated `README.md`, `docs/spec_guide.md`, `docs/rust_aeneas_guide.md`, `docs/pyspec_subset.md`, `AGENTS.md`, and `DECISIONS.md` (ADR-037); added full E2E tests for `--spec-mode extend` (Lean & Rust with extra targets + `Spec.*_prop` + tamper checks), `--spec lean --impl python` + FFI, and `--spec lean --impl lean --lock-impl`.
+- Verification (2026-12-21):
+  - `uv run --offline --frozen --no-sync ty check --error-on-warning core/python/pyspec cli/verleank scripts tests`: `All checks passed!`.
+  - `./scripts/verify_lean.sh`: exited `0` (`core/lean` 29 jobs + kernel replay + `core_pbt` 21/21; `examples/lean` 76 jobs + staged kernel replay + `benchmark_pbt` 16/16; axioms `{Classical.choice, propext, Quot.sound}`).
+  - `uv run --offline --frozen --no-sync verleank audit projects/sat_solver`: PASS (`python->lean`, fingerprint `fbca2e60…`).
+  - `uv run --offline --frozen --no-sync verleank audit projects/rust_isqrt`: PASS (`lean->rust`, fingerprint `eee640c7…`).
+  - `uv run --offline --frozen --no-sync verleank audit projects/numpy_verified`: PASS (`python->rust`, fingerprint `6f51c6b4…`).
+  - `uv run --offline --frozen --no-sync pytest -v tests`: **294 passed in 963.41s** (0 failed, 0 skipped).
+
 ## Concrete Starting Task for Next Session
 
-Nothing is committed yet: review the working tree, which holds the Rust frontend (ADR-030), the soundness audit (ADR-031) and the audit sandbox (ADR-032), and commit it in logical milestones. Then consider:
-1. Make `verleank sync` print the spec fingerprint, so users record it at spec-review time.
-2. Sandbox the remaining agent-code execution in the audit (Python Hypothesis PBT importing the FFI `.so`, Rust `cargo test`) and freeze trusted build outputs while agent modules build (ADR-032).
-3. Audit the remaining `ast_lower.py` paths flagged as hardening only: `len(str)`, string indexing, and `Inhabited` for sums.
+1. Review and commit the ADR-033 + ADR-034 working tree (`verleank hunt`, Python-spec Rust + `RustBridge`, `TimeM`, PyO3/`rust-numpy` FFI, `verleank bench`, and verified + optimized `projects/numpy_verified/`).
+2. Next optional frontend milestone: `--from c` (Meta `proofcert` + `lean-compcert` verified C-to-x86-64 assembly → `.so` → Python `ctypes`/PyO3).
+3. Remaining hardening items: print spec fingerprint during `verleank sync`, sandbox FFI PBT / `cargo test` in `verleank audit`, and audit `len(str)` / string indexing / `Inhabited` for generated sums.

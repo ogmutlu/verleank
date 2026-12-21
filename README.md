@@ -24,7 +24,22 @@ Agent writes: Spec.lean (idiomatic), SpecEquiv.lean (↔), Impl.lean, Proof.lean
 Zero-trust gate: locks + re-transpile + escape scan + bwrap lake comparator + PBT + TCB report
 ```
 
-`verleank` can also verify **safe Rust** directly through Charon + Aeneas (`verleank init --from rust`): the Rust crate itself is the verified artifact, with no FFI and nothing from `core/` involved. See [§4](#4-rust--aeneas-workflow---from-rust) and the [Rust + Aeneas Guide](docs/rust_aeneas_guide.md).
+`verleank` unifies Python, Lean, and safe Rust verification under three orthogonal flags on `verleank init`:
+- **`--spec {python,lean,rust}`** (default `python`) — where you write the primary specification.
+- **`--impl {lean,rust,python}`** (default `lean`) — where the verified implementation lives (Rust uses Charon + Aeneas, living solely in `cli/verleank/` without touching `core/`).
+- **`--spec-mode {idiomatic,extend,direct}`** — how `lean/Spec.lean` relates to a Python/Rust spec (`idiomatic` default for `--spec python`; `direct` default for `--spec rust`; N/A for `--spec lean`).
+
+| `--spec` | `--impl` | `--spec-mode` (default first) | Who owns `lean/Spec.lean`? | `Challenge.lean` imports `Spec`? | `SpecEquiv.lean` |
+|---|---|---|---|---|---|
+| `python` | `lean` | `idiomatic` / `extend` / `direct` | Agent / **User (locked)** / none | Holes / **Yes** / N/A | `↔` / **`→`** / none |
+| `python` | `rust` | `idiomatic` / `extend` / `direct` | Agent / **User (locked)** / none | Holes / **Yes** / N/A | `↔` (RustBridge) / **`→`** / none |
+| `python` | `python` | `idiomatic` / `extend` / `direct` | Agent / **User (locked)** / none | Holes / **Yes** / N/A | `↔` / **`→`** / none |
+| `lean` | `lean` | *(N/A)* | **User (locked)** | **Yes** | none |
+| `lean` | `rust` | *(N/A)* | **User (locked)** | **Yes** | none |
+| `lean` | `python` | *(N/A)* | **User (locked)** | **Yes** | none |
+| `rust` | `rust` | `direct` / `idiomatic` / `extend` | none / Agent / **User (locked)** | N/A / Holes / **Yes** | none / `↔` / **`→`** |
+
+Under **`--spec-mode extend`** (or `--spec lean`), you own and SHA-256-lock `lean/Spec.lean`, `Challenge.lean` directly imports `Spec` (zero `Spec.* := sorry` holes), `SpecEquiv.lean` proves only **one-way Hoare-consequence implication** (`Gen.pre → Spec.pre`, `Spec.post → Gen.post`, `Spec.time_bound ≤ Gen.time_bound`), and you may freely add extra Lean-only `Spec.<extra>_post` targets and standalone `Spec.<name>_prop : Prop` theorem obligations. See [§4](#4-rust--aeneas-workflow---impl-rust) and the [Rust + Aeneas Guide](docs/rust_aeneas_guide.md).
 
 ---
 
@@ -35,7 +50,7 @@ Required system tools:
 - **Bubblewrap (`bwrap`)** — used by Lean 4.36's `lake comparator` for sandboxed kernel replay.
 - **`uv`** — manages the Python 3.13+ environment (`ty`, `hypothesis`, `pytest`).
 - **C compiler (`cc`, `gcc`, or `clang`)** — required for `verleank ffi` and `--transpiler native`.
-- *(Optional, only for `--from rust`)* **`cargo`** and a built **[Aeneas](https://github.com/AeneasVerif/aeneas)** checkout (with its bundled Charon) pinned to Lean `v4.36.0` — see [docs/rust_aeneas_guide.md](docs/rust_aeneas_guide.md#1-prerequisites).
+- *(Optional, only for `--impl rust`)* **`cargo`** and a built **[Aeneas](https://github.com/AeneasVerif/aeneas)** checkout (with its bundled Charon) pinned to Lean `v4.36.0` — see [docs/rust_aeneas_guide.md](docs/rust_aeneas_guide.md#1-prerequisites).
 
 Install the `verleank` CLI onto your `PATH` (editable, so repo edits take effect immediately) and build the Lean core & example libraries once:
 
@@ -62,13 +77,16 @@ This walkthrough creates a project under `projects/tri_sum` where you specify an
 ### Step 1 — Initialize a project
 
 ```bash
-verleank init projects/tri_sum --from python
+verleank init projects/tri_sum --spec python --impl lean
+# (defaults to `--spec python --impl lean --spec-mode idiomatic`, so `verleank init projects/tri_sum` is equivalent)
 ```
 
 Useful flags on `init`:
-- `--from lean` — start directly from a handwritten `lean/Spec.lean` instead of Python.
+- `--spec {python,lean,rust}` — choose the specification language (`python` default).
+- `--impl {lean,rust,python}` — choose the implementation language (`lean` default; `--impl python` verifies the transpiled Python body in `spec/spec.py` directly without `Impl.lean`).
+- `--spec-mode {idiomatic,extend,direct}` — control `lean/Spec.lean`: `idiomatic` (default for `--spec python`: agent writes `Spec.lean` + biconditional `↔` `SpecEquiv.lean`), `extend` (user owns & locks `Spec.lean` + one-way `→` `SpecEquiv.lean` + extra Lean-only targets & `Spec.<name>_prop` theorems), or `direct` (no `Spec.lean`; default for `--spec rust`). Graduate an `idiomatic` project to `extend` later via `verleank sync <dir> --spec-mode extend`.
+- `--lock-impl` — lock an existing `lean/Impl.lean` or `rust/src/` implementation and verify it as-is.
 - `--transpiler native` — use the compiled Lean `TranspilerCore` `.so` binary instead of the Python reference lowering pass (both produce byte-for-byte identical Lean output).
-- `--direct` — skip `Spec.lean` / `SpecEquiv.lean` and prove `Impl.lean` directly against `GeneratedSpec.lean` (by default, Python-origin projects enable `idiomatic_spec = true`).
 
 `init` does **not** copy `SpecCore` or `Plausible` into your project—it writes Lake `[[require]] path` dependencies to `core/lean` in `lean/lakefile.toml` so your project stays clean and reuses prebuilt `.olean` caches.
 
@@ -179,9 +197,9 @@ verleank pbt projects/tri_sum --lean
 verleank ffi projects/tri_sum --bench
 ```
 
-This compiles `lean/Impl.lean` and its transitive C IR into `dist/_tri_sum_capi.*.so` + a `ty`-clean Python wrapper `dist/tri_sum_ffi.py`, records `Impl.lean` and FFI artifact SHA-256 hashes in `.verleank/locks.json`, enforces decidable `@requires` preconditions at runtime (with kernel-checked `export_<fn>_sound`), runs Hypothesis binary PBT on the compiled `.so`, and benchmarks native vs. Python speed.
+This compiles `lean/Impl.lean` and its transitive C IR into `dist/_tri_sum_capi.*.so` + a `ty`-clean Python wrapper `dist/tri_sum_ffi.py`, records `Impl.lean` and FFI artifact SHA-256 hashes in `.verleank/locks.json`, enforces decidable `@requires` preconditions in the Python wrapper (`ValueError`, assumed in conditional kernel-checked `export_<fn>_sound`), generates/refreshes an interactive `playground.py`, runs Hypothesis binary PBT on the compiled `.so`, and benchmarks native vs. Python speed.
 
-*(Supported FFI types: primitives `int`, `nat`, `bool`, `str`, `None`, arbitrarily nested `list[T]`, `Optional[T]` / `T | None`, `tuple[...]`, `Graph`, and user-defined frozen `@dataclass` records & tagged-union ADTs — including recursive ADTs — automatically discovered from `spec/spec.py` or `lean/Spec.lean`. Use `@target(ffi=False)` to opt out of FFI for a specific target.)*
+*(Supported Lean FFI types: primitives `int`, `nat`, `bool`, `str`, `None`, arbitrarily nested `list[T]`, `Optional[T]` / `T | None`, `tuple[...]`, `Graph`, and user-defined frozen `@dataclass` records & tagged-union ADTs — including recursive ADTs — automatically discovered from `spec/spec.py` or `lean/Spec.lean`. Use `@target(ffi=False)` to opt out of FFI for a specific target.)*
 
 ### Step 8 — Run the zero-trust final audit
 
@@ -204,52 +222,74 @@ verleank audit projects/tri_sum
 
 ---
 
-## 3. Lean-Origin Workflow (`--from lean`)
+## 3. Lean-Spec Workflows (`--spec lean`)
 
-If you prefer writing your specification directly in Lean 4:
+Write your specification directly in locked `lean/Spec.lean` (including optional standalone `def <name>_prop (args...) : Prop` obligations) and choose any implementation target:
 
 ```bash
-verleank init projects/my_algo --from lean
+# Lean spec -> Lean impl (or add --lock-impl to verify existing lean/Impl.lean)
+verleank init projects/my_algo --spec lean --impl lean
 # Edit projects/my_algo/lean/Spec.lean
 verleank sync projects/my_algo
 verleank prompt projects/my_algo --copy
 # Agent writes lean/Impl.lean and lean/Proof.lean
 verleank pbt projects/my_algo
 verleank audit projects/my_algo
+
+# Lean spec -> executable Python impl (verifies spec/spec.py directly; no Impl.lean or SpecEquiv.lean)
+verleank init projects/my_py_algo --spec lean --impl python
 ```
 
 ---
 
-## 4. Rust + Aeneas Workflow (`--from rust`)
+## 4. Rust + Aeneas Workflow (`--impl rust`)
 
-Verify a safe Rust crate directly. [Charon](https://github.com/AeneasVerif/charon) + [Aeneas](https://github.com/AeneasVerif/aeneas) translate the crate into a pure Lean 4 model (`lean/<Crate>/{Types,Funs}.lean`); the proof is about that model, and the compiled artifact is the Rust crate itself — no FFI, no `SpecCore`, no `pyspec`.
+Verify a safe Rust crate directly via [Charon](https://github.com/AeneasVerif/charon) + [Aeneas](https://github.com/AeneasVerif/aeneas), which translate the crate into a pure Lean 4 model (`lean/<Crate>/{Types,Funs}.lean`). All Rust tooling lives inside `cli/verleank/` without touching `core/`.
 
 ```bash
-# Lean specification (default): you write lean/Spec.lean over Aeneas machine types
-verleank init projects/my_crate --from rust
-# Rust specification: you write executable contracts in rust/src/spec.rs
-verleank init projects/my_crate --from rust --spec rust
-# Verify existing code: lock every file under rust/src/ and only write the proof
-verleank init projects/my_crate --from rust --lock-impl
+# 1. Pick a specification language (and optional --spec-mode / --lock-impl):
+verleank init projects/my_crate --spec lean --impl rust                       # Locked Lean spec over Aeneas types
+verleank init projects/my_crate --spec rust --impl rust                       # Locked executable rust/src/spec.rs (default: direct)
+verleank init projects/my_crate --spec python --impl rust                     # Locked spec/spec.py + idiomatic Spec.lean (default)
+verleank init projects/my_crate --spec python --impl rust --spec-mode extend  # Locked spec/spec.py + user-locked Spec.lean (→)
+verleank init projects/my_crate --spec lean --impl rust --lock-impl           # Verify existing rust/src/ as-is
 
-verleank sync projects/my_crate          # Charon + Aeneas, locked Challenge.lean, PBT scaffolds, prompt
-verleank prompt projects/my_crate --copy # agent writes rust/src/lib.rs + lean/Proof.lean
-verleank pbt projects/my_crate           # dependency-free `cargo test` property tests
-verleank translate projects/my_crate     # refresh the Lean model after every Rust edit
-verleank audit projects/my_crate
+# 2. Optional: fuzz an external Python/C library (`pbt/sut.py`) against `spec/spec.py` to find & save bugs
+verleank hunt projects/my_crate --with numpy --coverage --save
+
+# 3. Sync, implement, test, translate, build zero-copy Python drop-in, optimize & audit
+verleank sync projects/my_crate             # Charon + Aeneas, locked Challenge.lean, PBT scaffolds, playground.py, prompt
+verleank prompt projects/my_crate --copy    # Agent writes rust/src/lib.rs + lean/Proof.lean (+ Spec/SpecEquiv if needed)
+verleank pbt projects/my_crate              # `cargo test` (-F unsafe-code) + Python Hypothesis PBT (if --spec python)
+verleank translate projects/my_crate        # Refresh the Lean model after every Rust edit
+verleank ffi projects/my_crate --native-cpu --bench   # Optional zero-copy PyO3 + rust-numpy `.so` drop-in
+verleank bench projects/my_crate --compare --asm      # Optional multi-scenario benchmarks, baselines & release ASM inspection
+verleank prompt projects/my_crate --optimize --copy   # Optional verified-optimization prompt targeting `verleank bench`
+verleank audit projects/my_crate            # Zero-trust gate: locks, safe Rust, re-translation, TimeM, bwrap comparator, FFI
 ```
 
-| | `--spec lean` (default) | `--spec rust` |
-|---|---|---|
-| You write (locked) | `lean/Spec.lean`: `def <t>_post (args) (res) : Prop`, optional `<t>_pre` | `rust/src/spec.rs`: `fn <t>_post(args, res: &R) -> bool`, `fn <t>_spec(args) -> R`, optional `<t>_pre` |
-| Obligation | `<Crate>.<t> args ⦃ res => Spec.<t>_post args res ⦄` | `<Crate>.<t> args ⦃ res => <Crate>.spec.<t>_post args res ⦃ holds => holds = true ⦄ ⦄` |
-| Shared types (locked) | `rust/src/types.rs` | `rust/src/types.rs` |
+| | `--spec lean --impl rust` | `--spec rust --impl rust` | `--spec python --impl rust` |
+|---|---|---|---|
+| You write (locked) | `lean/Spec.lean`: `def <t>_post (args) (res) : Prop`, optional `<t>_pre`, `<t>_time_bound`, `<name>_prop` | `rust/src/spec.rs`: `fn <t>_post`, `fn <t>_spec`, optional `fn <t>_pre` (+ locked `lean/Spec.lean` in `extend` mode) | `spec/spec.py` (`@target`, `@requires`, `@ensures`, optional `<t>_time_bound`; + locked `lean/Spec.lean` in `extend` mode) |
+| Default `--spec-mode` | *(N/A — direct locked `Spec.lean`)* | `direct` (`idiomatic` and `extend` opt-in) | `idiomatic` (`extend` and `direct` opt-in) |
+| Obligation | `<Crate>.<t> args ⦃ res => Spec.<t>_post args res ⦄` | Direct: nested `<Crate>.spec.*` triple; `idiomatic`/`extend`: pure `Spec.*` triple + `SpecEquiv` (`↔`/`→`) | `idiomatic`/`extend`: pure `Spec.*` triple + `RustBridge`-adapted `SpecEquiv` (`↔`/`→`); `direct`: `GeneratedSpec` + `RustBridge` |
+| Shared types (locked) | `rust/src/types.rs` | `rust/src/types.rs` | `rust/src/types.rs` |
+
+Key capabilities built on top of `--impl rust`:
+- **External bug hunting (`verleank hunt`):** Fuzzes an untrusted SUT in `pbt/sut.py` inside a warm isolated worker subprocess with a hard `SIGKILL` watchdog timeout (catching uninterruptible C hangs), zero-dependency PEP 669 line & branch coverage (`--coverage`, `--coverage-module`), offline-first `uv` package resolution, and saved shrunk counterexamples in `pbt/counterexamples.json` (`--save` / `--repro`) that are automatically replayed against the verified FFI drop-in.
+- **Worst-case complexity bounds (`TimeM`):** Declaring `@spec def <t>_time_bound(...) -> int` in `spec/spec.py` (or `Spec.<t>_time_bound` in `lean/Spec.lean`) unlocks locked `lean/TimeM.lean` + mechanically derived `lean/TimedFuns.lean`, requiring a kernel-verified loop-iteration upper bound `<t>_time_bound` alongside an Environment-level `time_complexity_policy` check rejecting hidden inner loops or recursion.
+- **Zero-copy PyO3 + `rust-numpy` FFI (`verleank ffi`):** Generates an isolated `dist/py_bridge/` `cdylib` (`lto = "thin"`, optional `--native-cpu`) borrowing 1D C-contiguous NumPy arrays zero-copy as `&[T]` and returning `Vec<T>` zero-copy, while keeping `rust/` dependency-free and `-F unsafe-code`. The Python facade `dist/<pkg>_ffi.py` enforces decidable `@requires` preconditions (`ValueError`) and wires directly into `playground.py`.
+- **Verified-optimization benchmarking (`verleank bench` & `verleank prompt --optimize`):** Runs multi-scenario benchmarks from `pbt/bench.py` (optionally SHA-256 locked via `[bench].lock = true`) with a `SIGKILL` watchdog, output-equivalence checks, wrapper vs. raw `_NATIVE` overhead split, verified-only baselines (`--save-baseline` / `--compare`), speedup gates (`--check`), and release assembly DIV/SIMD inspection (`--asm`).
 
 `f args ⦃ res => P res ⦄` is Aeneas's total-correctness triple: the Rust function terminates without panicking or overflowing and its result satisfies `P`.
 
-`verleank audit` for Rust projects checks the SHA-256 locks, a **safe-Rust policy** (no `unsafe`, raw pointers, `extern`, `build.rs`, proc macros, `.cargo/config*`, or conditional compilation other than `#[cfg(test)]`; `cargo check` with `-F unsafe-code`), **byte-for-byte re-translation** of the crate (including locked snapshots of every Lean declaration generated from `types.rs` / `spec.rs`), the Lean source-escape scan, `#print axioms`, that the locked specification never depends on agent-editable Rust, the `bwrap`-sandboxed `lake comparator` in a workspace rebuilt from scratch, and `cargo test`. Charon + Aeneas are reported as trusted translators in the TCB footprint.
+`verleank audit` for Rust projects checks SHA-256 locks, a **safe-Rust policy** (no `unsafe`, raw pointers, `extern`, `build.rs`, proc macros, `.cargo/config*`, or conditional compilation other than `#[cfg(test)]`; `cargo check` with `-F unsafe-code`), **deterministic re-transpilation** (`--spec python`), **byte-for-byte re-translation** of the crate (including locked snapshots of every Lean declaration generated from `types.rs` / `spec.rs`), `time_complexity_policy` (when timed), the Lean source-escape scan, `#print axioms` + biconditional `SpecEquiv`, locked-spec closure, `bwrap`-sandboxed `lake comparator` in a workspace rebuilt from scratch, `cargo test` + Python Hypothesis PBT, and PyO3 FFI binary integrity (if `dist/` was built). Charon + Aeneas are reported as trusted translators in the TCB footprint.
 
-The complete worked example is [`projects/rust_isqrt/`](projects/rust_isqrt); details, proof idioms, and limitations are in [docs/rust_aeneas_guide.md](docs/rust_aeneas_guide.md).
+Worked examples:
+- [`projects/rust_isqrt/`](projects/rust_isqrt) — pure `--spec lean --impl rust` verification (`isqrt` loop, `&mut u64`, locked `struct`).
+- [`projects/numpy_verified/`](projects/numpy_verified) — full `verleank hunt` → `--spec python --impl rust` (idiomatic `Spec.lean` + `SpecEquiv.lean`) → `TimeM` complexity → zero-copy PyO3/`rust-numpy` FFI → `verleank bench` optimization pipeline replacing real NumPy `arange_i64` (1.32× faster than NumPy C via AVX2 auto-vectorization) and `take_wrap` (eliminating NumPy's `O(|idx|/n)` C infinite-loop hang via formally proved Barrett reduction).
+
+Details, proof idioms, and limitations are in [docs/rust_aeneas_guide.md](docs/rust_aeneas_guide.md).
 
 ---
 
@@ -257,12 +297,14 @@ The complete worked example is [`projects/rust_isqrt/`](projects/rust_isqrt); de
 
 | Command | Description | Key Flags |
 |---|---|---|
-| `verleank init <dir>` | Create a new project workspace | `--from {python,lean,rust}`, `--name NAME`, `--transpiler {python,native}`, `--direct`, `--force`; Rust only: `--spec {lean,rust}`, `--lock-impl`, `--aeneas-dir PATH` |
-| `verleank sync [dir]` | Check spec, generate & lock Lean artifacts, scaffolds, and prompt | `--transpiler {python,native}`, `--no-compile`, `--no-stage1`, `--aeneas-dir PATH` |
-| `verleank translate [dir]` | Rust projects: re-run Charon + Aeneas after a Rust edit and check the result against the locks | `--aeneas-dir PATH`, `--no-compile` |
-| `verleank pbt [dir]` | Run Hypothesis / Plausible / FFI PBT (Rust projects: `cargo test`) | `--python`, `--lean`, `--ffi`, `--rust` |
-| `verleank prompt [dir]` | Refresh and display/copy `prompts/agent_task.md` | `--print`, `--copy` |
-| `verleank ffi [dir]` | Compile verified Lean `Impl` to `.so` + typed Python wrapper (not applicable to Rust projects) | `--bench`, `--allow-unverified`, `--no-pbt` |
+| `verleank init <dir>` | Create a new project workspace | `--spec {python,lean,rust}`, `--impl {lean,rust,python}`, `--spec-mode {idiomatic,extend,direct}`, `--lock-impl`, `--name NAME`, `--transpiler {python,native}`, `--aeneas-dir PATH` (`--impl rust`), `--force` |
+| `verleank hunt [dir]` | Fuzz an external SUT (`pbt/sut.py`) against `spec/spec.py` with `SIGKILL` timeouts & PEP 669 coverage | `--target NAME`, `--with PKG`, `--coverage`, `--coverage-module MOD`, `--save`, `--repro`, `--timeout-s SEC`, `--max-examples N`, `--seed N`, `--offline`, `--json` |
+| `verleank sync [dir]` | Check spec, generate & lock Lean artifacts, PBT scaffolds, `playground.py`, and prompt | `--spec-mode {idiomatic,extend,direct}`, `--transpiler {python,native}`, `--no-compile`, `--no-stage1`, `--aeneas-dir PATH` |
+| `verleank translate [dir]` | Rust projects: re-run Charon + Aeneas after a Rust edit and check against locks | `--aeneas-dir PATH`, `--no-compile` |
+| `verleank pbt [dir]` | Run Hypothesis (Python / FFI), Plausible (Lean), and/or `cargo test` (Rust) PBT | `--python`, `--lean`, `--ffi`, `--rust` |
+| `verleank prompt [dir]` | Refresh and display/copy `prompts/agent_task.md` (or `prompts/optimize_task.md`) | `--optimize`, `--print`, `--copy` |
+| `verleank ffi [dir]` | Compile verified Lean `Impl` (`<Python.h>`) or safe Rust crate (zero-copy PyO3 + `rust-numpy`) to `.so` + Python drop-in | `--native-cpu`, `--bench`, `--allow-unverified`, `--no-pbt` |
+| `verleank bench [dir]` | Multi-scenario benchmarking of compiled FFI vs. SUT/oracle with baselines, speedup gates & Rust release ASM | `--target NAME`, `--compare`, `--save-baseline`, `--check`, `--asm`, `--native-cpu`, `--allow-unverified`, `--json` |
 | `verleank audit [dir]` | Run full zero-trust audit & TCB footprint report | `--json`, `--skip-pbt`, `--transpiler {python,native}`, `--no-stage1`, `--aeneas-dir PATH`, `--expect-fingerprint SHA256`, `--allow-unsandboxed` |
 | `verleank guide` | Print the Spec Writing Guide (`docs/spec_guide.md`) | — |
 
@@ -274,15 +316,20 @@ The complete worked example is [`projects/rust_isqrt/`](projects/rust_isqrt); de
 projects/<name>/
 ├── verleank.toml              # Project manifest (updated by `verleank sync`)
 ├── .verleank/
-│   └── locks.json             # SHA-256 locks for read-only TCB files & FFI Impl hash
+│   ├── locks.json             # SHA-256 locks for read-only TCB files & FFI artifacts
+│   └── bench_baseline.json    # Optional verified-only baseline timings (`verleank bench --save-baseline`)
 ├── spec/
-│   └── spec.py                # [USER / LOCKED] Ground-truth Python spec (`--from python`)
+│   └── spec.py                # [USER / LOCKED] Python spec/impl (`--spec python` or `--impl python`)
 ├── pbt/
-│   ├── test_spec_pbt.py       # Auto-generated `@given` Hypothesis suite (managed by `verleank sync`)
-│   └── test_domain_pbt.py     # [AGENT / USER] Optional domain-specific Hypothesis PBT & edge cases
+│   ├── test_spec_pbt.py       # Auto-generated `@given` Hypothesis suite importing `<name>_ffi as verified`
+│   ├── test_domain_pbt.py     # [AGENT / USER] Optional domain-specific Hypothesis PBT & edge cases
+│   ├── sut.py                 # [USER] Optional untrusted external SUT adapter for `verleank hunt` / `bench`
+│   ├── bench.py               # [USER] Optional multi-scenario benchmarks (lockable via `[bench].lock = true`)
+│   └── counterexamples.json   # Saved bug-hunt counterexamples replayed by `ffi`, `pbt --ffi`, `playground.py`, `audit`
 ├── prompts/
-│   └── agent_task.md          # Generated handoff prompt for coding agents
-├── sandbox.py                 # Auto-generated Python playground (imports spec, oracle & FFI `.so`)
+│   ├── agent_task.md          # Generated handoff prompt for verification
+│   └── optimize_task.md       # Generated handoff prompt for verified optimization (`verleank prompt --optimize`)
+├── playground.py              # Auto-generated Python playground (imports `spec` & verified FFI `.so`)
 ├── dist/                      # Optional compiled native `.so` + `<name>_ffi.py` wrapper
 └── lean/
     ├── lean-toolchain         # Pinned Lean v4.36.0
@@ -291,16 +338,16 @@ projects/<name>/
     ├── GeneratedSpec.lean     # [LOCKED] Pure `py2lean` spec (TCB; `@oracle` skipped)
     ├── Challenge.lean         # [LOCKED] Exact obligations (`Spec`, `SpecEquiv`, `Impl`, `*_correct`)
     ├── comparator.json        # [LOCKED] `lake comparator` config
-    ├── Spec.lean              # [AGENT] Idiomatic Lean spec (or [USER / LOCKED] if `--from lean`)
-    ├── SpecEquiv.lean         # [AGENT] Biconditional `Spec ↔ GeneratedSpec` proofs
-    ├── Impl.lean              # [AGENT] Fast verified Lean implementation
+    ├── Spec.lean              # [AGENT] Idiomatic spec (`idiomatic`), or [USER / LOCKED] (`--spec lean` / `extend`)
+    ├── SpecEquiv.lean         # [AGENT] Biconditional (`↔`) or one-way (`→`) proofs to primary spec
+    ├── Impl.lean              # [AGENT] Fast verified Lean implementation (or [USER / LOCKED] if `--lock-impl`)
     ├── Proof.lean             # [AGENT] Correctness proofs importing `SpecEquiv`
     ├── PBT.lean               # Auto-generated Lean `Plausible` runner (runs auto + `DomainPBT.checks`)
     ├── DomainPBT.lean         # [AGENT / USER] Domain-specific Lean `Plausible` PBT & mutant checks
     └── Sandbox.lean           # Auto-generated Lean `#eval` playground importing verified `Impl`
 ```
 
-Rust + Aeneas projects (`--from rust`) use a different layout (`rust/` crate + `lean/<Crate>/` generated model + `lean/Proof.lean`); see [docs/rust_aeneas_guide.md](docs/rust_aeneas_guide.md#3-project-layout--ownership).
+Rust + Aeneas projects (`--impl rust`) add `rust/` + `lean/<Crate>/` (plus `RustBridge.lean` / `TimeM.lean` / `TimedFuns.lean` when using `--spec python` / complexity bounds); see [docs/rust_aeneas_guide.md](docs/rust_aeneas_guide.md#3-project-layout--ownership).
 
 ---
 
@@ -318,21 +365,22 @@ The repository strictly separates the **Trusted Computing Base (`core/`)** from 
 │   │   ├── TranspilerProof.lean # Kernel-verified big-step semantic preservation proof
 │   │   └── Tests/CorePBT.lean   # Plausible PBT for SpecCore + TranspilerCore
 │   └── python/pyspec/         # Pure total immutable Python DSL, 2-stage checker, transpiler & FFI codegen
-├── cli/verleank/              # Project workflow CLI (`init`, `sync`, `translate`, `pbt`, `prompt`, `ffi`, `audit`, `guide`)
-│   └── aeneas.py, rust_scaffold.py, rust_audit.py   # Optional Rust + Aeneas frontend (never touches `core/`)
+├── cli/verleank/              # Project workflow CLI (`init`, `hunt`, `sync`, `translate`, `pbt`, `prompt`, `ffi`, `bench`, `audit`, `guide`)
+│   └── aeneas.py, rust_scaffold.py, rust_audit.py, rust_ffi.py, time_spec.py, hunt.py, bench.py
 ├── examples/                  # === EXAMPLE BENCHMARKS (outside TCB) ===
 │   ├── lean/                  # Lean package `verleank_examples` (`require verleank`)
 │   │   ├── Benchmarks/        # 6 verified benchmarks, `PyRoundtrip.lean` & `FFIExports.lean`
 │   │   ├── GeneratedSpecs/    # Auto-generated Lean specs for the 6 Python benchmarks
 │   │   └── Tests/BenchmarkPBT.lean
 │   └── python/benchmarks/     # 6 reference Python benchmark specs + `ffi_spec.py`
-├── projects/                  # Showcase projects (`sat_solver`, `rust_isqrt`, ...)
-├── tests/                     # Checker, PBT, round-trip, differential, self-host, FFI, CLI & Rust + Aeneas suites
+├── projects/                  # Showcase projects (`sat_solver`, `rust_isqrt`, `numpy_verified`)
+├── tests/                     # Checker, PBT, round-trip, differential, self-host, FFI, CLI, hunt, bench, TimeM & Rust suites
 ├── docs/
 │   ├── pyspec_subset.md       # Exact normative Python subset & 1-to-1 Lean 4 translation reference
 │   ├── spec_guide.md          # Practical Spec Writing Guide
-│   ├── rust_aeneas_guide.md   # Rust + Aeneas workflow, proof idioms & trust model
-│   └── lean_style_guide.md    # Lean 4.36.0 performance & `vcgen` / `grind` style guide
+│   ├── rust_aeneas_guide.md   # Rust + Aeneas workflow, Python specs, TimeM, PyO3 FFI, benchmarking & trust model
+│   ├── lean_style_guide.md    # Lean 4.36.0 performance & `vcgen` / `grind` style guide
+│   └── numpy_bug_hunt.md      # NumPy 2.5.5 / `main` bug-hunt findings discovered via `verleank hunt --coverage`
 └── scripts/
     ├── verify_lean.sh         # core/lean & examples/lean build, kernel check & Plausible PBT
     └── generate_specs.py      # Regenerate `core/lean/{TranspilerCore,FFI/Transpiler}.lean` & `examples/lean/GeneratedSpecs/*.lean`
@@ -347,7 +395,7 @@ Run the repository verification gates:
 # Strict static type check (`ty`, zero warnings allowed)
 uv run ty check --error-on-warning core/python/pyspec cli/verleank scripts tests
 
-# Full Python, differential, transpiler, FFI & CLI test suites
+# Full Python, differential, transpiler, FFI, hunt, bench & CLI test suites
 uv run pytest -v tests
 ```
 
@@ -356,6 +404,7 @@ Further reading:
 - [Spec Writing Guide](docs/spec_guide.md)
 - [Rust + Aeneas Guide](docs/rust_aeneas_guide.md)
 - [Lean 4.36.0 Performance & Verification Style Guide](docs/lean_style_guide.md)
+- [NumPy Bug Hunt Report](docs/numpy_bug_hunt.md)
 - [Engineering & Verification Contract](AGENTS.md)
 - [Architecture Decision Log](DECISIONS.md)
 - [Project Status](STATUS.md)

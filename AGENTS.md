@@ -1,6 +1,6 @@
 # AGENTS.md — verleank Engineering & Verification Contract
 
-Read `PLAN.md`, `STATUS.md`, and `DECISIONS.md` before modifying any file. Every agent working in this repository owns code quality, proof soundness, and clean handoff state.
+Read `STATUS.md` and `DECISIONS.md` before modifying any file. Every agent working in this repository owns code quality, proof soundness, and clean handoff state.
 
 ---
 
@@ -27,11 +27,12 @@ Read `PLAN.md`, `STATUS.md`, and `DECISIONS.md` before modifying any file. Every
   * Static type check (`ty`, Stage 1 & repo-wide): `uv run ty check --error-on-warning core/python/pyspec cli/verleank scripts tests`
   * Unit, checker, PBT, round-trip, differential, FFI & CLI suite: `uv run pytest -v tests`
   * Regenerate Lean specs & binary `FFI/Transpiler.lean` from `transpiler_core.py` & Python benchmarks: `uv run python scripts/generate_specs.py`
-* **Optional Rust + Aeneas frontend (`verleank init --from rust`; `cli/verleank/{aeneas,rust_scaffold,rust_audit}.py`, never `core/`):**
+* **Unified CLI & optional Rust + Aeneas frontend (`verleank init --spec {python,lean,rust} --impl {lean,rust,python} [--spec-mode {idiomatic,extend,direct}] [--lock-impl]`; Rust modules in `cli/verleank/{aeneas,rust_scaffold,rust_audit,time_spec,rust_ffi,hunt,bench}.py`, never `core/`):**
   * Toolchain: a built Aeneas checkout on Lean `v4.36.0` (verified locally: sibling `../aeneas` @ `f23089f4`, Charon `0.1.336` at `<aeneas>/charon/bin/charon`), resolved via `--aeneas-dir` → `[rust].aeneas_dir` → `VERLEANK_AENEAS_DIR` / `AENEAS_HOME` → `aeneas` on `PATH` → sibling `../aeneas`. Never rebuild or modify the Aeneas checkout from `verleank`.
-  * Loop: `uv run verleank sync <dir>` → edit `rust/src/lib.rs` → `uv run verleank pbt <dir>` (`cargo test`, `-F unsafe-code`) → `uv run verleank translate <dir>` → prove `lean/Proof.lean` (`step*`, `scalar_tac`, `loop.spec_decr_nat`) → `uv run verleank audit <dir>`.
+  * Spec modes: `--spec python` (default `--spec-mode idiomatic`, opt-in `extend` or `direct`), `--spec rust` (`--impl rust` only; default `--spec-mode direct`, opt-in `idiomatic` or `extend`), or `--spec lean` (`--spec-mode` N/A; locked `lean/Spec.lean`). Under `--spec-mode extend` and `--spec lean`, `lean/Spec.lean` is user-owned & SHA-256 locked, `Challenge.lean` directly imports `Spec` (zero `Spec.* := sorry` holes), `SpecEquiv.lean` proves one-way Hoare-consequence implication (`→` / `≤`), and `Spec.lean` may add extra Lean-only `Spec.<extra>_post` targets and standalone `Spec.<name>_prop : Prop` obligations. Optional `<target>_time_bound` unlocks locked `TimeM.lean` + derived `TimedFuns.lean` + `time_complexity_policy` anti-cheat.
+  * Loop: optional `uv run verleank hunt <dir> [--coverage] [--coverage-module M] [--offline] --save` (fuzzes external `pbt/sut.py` with offline-first `uv` fallback, `SIGKILL` watchdog, and PEP 669 line/branch coverage → `pbt/counterexamples.json`) → `uv run verleank sync <dir>` → edit `rust/src/lib.rs` → `uv run verleank pbt <dir>` (`cargo test`, `-F unsafe-code`) → `uv run verleank translate <dir>` → prove `lean/Proof.lean` (`step*`, `scalar_tac`, `loop.spec_decr_nat`, `TimeM.loopIter_spec_decr`) → optional `uv run verleank ffi <dir> [--native-cpu] [--bench]` (zero-copy PyO3 + `rust-numpy` drop-in, `lto = "thin"`) → optional `uv run verleank bench <dir> [--compare] [--check] [--save-baseline] [--asm] [--json]` & `uv run verleank prompt <dir> --optimize` (verified-optimization loop with `SIGKILL` watchdog, wrapper vs raw `_NATIVE` split, lockable `pbt/bench.py`, and release ASM inspection) → `uv run verleank audit <dir>`.
   * `verleank audit` runs every step that elaborates or executes agent Lean code inside `bwrap` (`cli/verleank/lean_sandbox.py`); it refuses without a working `bwrap` unless `--allow-unsandboxed` (report marked TAINTED). Gate: `uv run pytest -v tests/test_lean_sandbox.py`.
-  * Gates: `uv run pytest -v tests/test_rust_aeneas.py` (offline unit tests always run; E2E tests skip without `cargo` + `lake` + `bwrap` + Aeneas) and `uv run verleank audit projects/rust_isqrt`.
+  * Gates: `uv run pytest -v tests/test_bench.py tests/test_hunt.py tests/test_rust_python_spec.py tests/test_time_m.py tests/test_rust_ffi.py tests/test_rust_aeneas.py` (offline unit tests always run; E2E tests skip without `cargo` + `lake` + `bwrap` + Aeneas), `uv run verleank audit projects/rust_isqrt`, and `uv run verleank audit projects/numpy_verified`.
 
 ### Lean 4.36.0 Toolchain Notes
 * **Do not switch toolchains with `elan`.** Pin `core/lean/lean-toolchain` and `examples/lean/lean-toolchain` to `leanprover/lean4:v4.36.0` and use the system-installed Lean 4.36.0.
@@ -85,7 +86,7 @@ Never mark a task complete without running `lean_verify` on new theorems and obs
 ## 4. Multi-Agent Handoff Protocol
 
 * **Check state first:** Read `STATUS.md` and `DECISIONS.md` before writing code so you do not duplicate work or undo an intentional design choice.
-* **Log decisions:** Whenever you deviate from `PLAN.md`, work around a Lean 4.36.0 quirk, or change a `SpecCore` API, append a concise ADR to `DECISIONS.md` (Context, Decision, Consequence).
+* **Log decisions:** Whenever you change architecture, work around a Lean 4.36.0 quirk, or change a `SpecCore` API, append a concise ADR to `DECISIONS.md` (Context, Decision, Consequence).
 * **Atomic commits:** Commit logical milestones with clear messages (e.g., `feat(SpecCore): add Order predicates with Decidable and grind lemmas`). Leave zero untracked scratch files, debug `#eval` noise, or dead code.
 * **Before stopping:**
   1. Run `lean_verify` on every benchmark theorem and run `./scripts/verify_lean.sh` (and Python tests once Phase 2 exists) to confirm 100% pass.

@@ -7,7 +7,7 @@ Runs seven independent verification checks:
 4. Full `lake build` + fast-fail `#print axioms` & biconditional (`↔`) `SpecEquiv` check.
 5. `bwrap`-sandboxed `lake comparator` (independent Lean kernel replay, axiom check, and exact
    theorem / definition-hole matching against locked `Challenge.lean`, including `Spec` &
-   biconditional `SpecEquiv` when `idiomatic_spec = true`).
+   `SpecEquiv` in `idiomatic` (`↔`) or `extend` (`→`) mode).
 6. Lean `Plausible` (`lake test`) and Python `Hypothesis` PBT suites.
 7. FFI binary integrity (matches audited `Impl.lean` hash), `ty` check on wrapper, and binary PBT.
 """
@@ -48,7 +48,12 @@ from verleank.scaffold import (
     has_scaffold_marker,
     resolve_transpiler_backend,
 )
-from verleank.scanner import ALLOWED_STANDARD_AXIOMS, parse_print_axioms, scan_banned_constructs
+from verleank.scanner import (
+    ALLOWED_STANDARD_AXIOMS,
+    parse_print_axioms,
+    scan_banned_constructs,
+    strip_lean_comments_and_strings,
+)
 
 _SPECCORE_PREDICATES: tuple[str, ...] = (
     "Sorted",
@@ -464,9 +469,9 @@ def _render_equiv_and_axiom_audit_file(
 ) -> tuple[str, list[str]]:
     """Build a scratch Lean file verifying exact `SpecEquiv` (`↔` / `→`) signatures and `#print axioms`."""
     imports = ["import Proof"]
-    if manifest.origin == "python" and (manifest.idiomatic_spec or manifest.has_python_impl):
+    if manifest.uses_python_files and (manifest.uses_spec_lean or manifest.has_python_impl):
         imports.append("import GeneratedSpec")
-    if manifest.origin == "python" and manifest.idiomatic_spec:
+    if manifest.uses_spec_lean:
         imports.append("import Spec")
     if manifest.needs_spec_equiv:
         imports.append("import SpecEquiv")
@@ -477,34 +482,44 @@ def _render_equiv_and_axiom_audit_file(
     decls_to_audit: list[str] = []
 
     if manifest.needs_spec_equiv:
+        mode = manifest.effective_spec_mode
         if manifest.has_types:
             lines.append("open GeneratedTypes")
         lines.append("open GeneratedSpec")
         lines.append("")
-        # Type-check exact SpecEquiv signatures (`↔` for standard targets, `→` for `@lean_spec` targets)
+        # Type-check exact SpecEquiv signatures (`↔` in idiomatic mode, `→` in extend mode)
         for t in manifest.targets:
+            if not t.has_spec_equiv_for(mode):
+                continue
             binders = _lean_binders(t.lean_params)
             args = _lean_args(t.lean_params)
-            pre_hyp = f" (h_pre : GeneratedSpec.{t.name}_pre {args})" if t.has_pre else ""
-            pre_arg = " h_pre" if t.has_pre else ""
-            if t.lean_spec:
-                if t.has_pre:
-                    decl = f"SpecEquiv.{t.name}_pre_refines"
+            if mode == "extend":
+                if t.source_has_pre:
+                    decl = f"SpecEquiv.{t.name}_pre_implies"
                     decls_to_audit.append(decl)
                     lines.append(
                         f"example {binders} : GeneratedSpec.{t.name}_pre {args} → Spec.{t.name}_pre {args} :="
                     )
                     lines.append(f"  {decl} {args}")
-                if t.has_post:
-                    decl = f"SpecEquiv.{t.name}_post_refines"
+                if t.source_has_pre:
+                    pre_hyp = f" (h_pre : GeneratedSpec.{t.name}_pre {args})"
+                    pre_arg = " h_pre"
+                elif t.has_pre:
+                    pre_hyp = f" (h_pre : Spec.{t.name}_pre {args})"
+                    pre_arg = " h_pre"
+                else:
+                    pre_hyp = ""
+                    pre_arg = ""
+                if t.source_has_post:
+                    decl = f"SpecEquiv.{t.name}_post_implies"
                     decls_to_audit.append(decl)
                     lines.append(
                         f"example {binders} (res : {t.lean_ret_type}){pre_hyp} : "
                         f"Spec.{t.name}_post {args} res → GeneratedSpec.{t.name}_post {args} res :="
                     )
                     lines.append(f"  {decl} {args} res{pre_arg}")
-                elif t.body == "executable" and t.impl == "lean":
-                    decl = f"SpecEquiv.{t.name}_post_refines"
+                elif t.body == "executable" and t.impl != "python":
+                    decl = f"SpecEquiv.{t.name}_post_implies"
                     decls_to_audit.append(decl)
                     lines.append(
                         f"example {binders} (res : {t.lean_ret_type}){pre_hyp} : "
@@ -512,6 +527,8 @@ def _render_equiv_and_axiom_audit_file(
                     )
                     lines.append(f"  {decl} {args} res{pre_arg}")
             else:
+                pre_hyp = f" (h_pre : GeneratedSpec.{t.name}_pre {args})" if t.has_pre else ""
+                pre_arg = " h_pre" if t.has_pre else ""
                 if t.has_pre:
                     decl = f"SpecEquiv.{t.name}_pre_equiv"
                     decls_to_audit.append(decl)
@@ -542,6 +559,9 @@ def _render_equiv_and_axiom_audit_file(
         else:
             decls_to_audit.append(f"Impl.{t.name}")
         decls_to_audit.append(f"{t.name}_correct")
+
+    for p in manifest.props:
+        decls_to_audit.append(p.name)
 
     if has_ffi_exports:
         for t in manifest.targets:
@@ -575,72 +595,78 @@ def audit_project(
         return audit_rust_project(
             proj_dir,
             skip_pbt=skip_pbt,
+            run_stage1=run_stage1,
+            transpiler=transpiler,
             aeneas_dir=aeneas_dir,
             timeout_s=max(timeout_s, 900.0),
             allow_unsandboxed=allow_unsandboxed,
         )
     if aeneas_dir is not None:
-        raise ValueError("`--aeneas-dir` only applies to Rust + Aeneas projects (`--from rust`).")
+        raise ValueError("`--aeneas-dir` only applies to Rust + Aeneas projects (`--impl rust`).")
     transpiler_mode: TranspilerMode = transpiler if transpiler is not None else manifest.transpiler
     lean_dir = proj_dir / "lean"
-    report = AuditReport(project_name=manifest.name, origin=manifest.origin)
+    report = AuditReport(
+        project_name=manifest.name,
+        origin=f"{manifest.spec_lang}->{manifest.impl_lang}",
+    )
 
     # Populate TCB footprint
     tcb = report.tcb
-    if manifest.origin == "python":
-        gen_path = lean_dir / "GeneratedSpec.lean"
-        types_path = lean_dir / "GeneratedTypes.lean"
-        sp_path = lean_dir / "Spec.lean"
-        tcb.tcb_files = [
-            ("spec/spec.py", _count_lines(proj_dir / "spec" / "spec.py")),
-            *(
-                [("lean/GeneratedTypes.lean", _count_lines(types_path))]
-                if manifest.has_types or types_path.exists()
-                else []
-            ),
-            ("lean/GeneratedSpec.lean", _count_lines(gen_path)),
-            *(
-                [("lean/Spec.lean", _count_lines(sp_path))]
-                if manifest.idiomatic_spec
-                else []
-            ),
-            ("lean/Challenge.lean", _count_lines(lean_dir / "Challenge.lean")),
-        ]
+    gen_path = lean_dir / "GeneratedSpec.lean"
+    types_path = lean_dir / "GeneratedTypes.lean"
+    sp_path = lean_dir / "Spec.lean"
+
+    tcb_files: list[tuple[str, int]] = []
+    if manifest.uses_python_files:
+        tcb_files.append(("spec/spec.py", _count_lines(proj_dir / "spec" / "spec.py")))
+        if manifest.has_types or types_path.exists():
+            tcb_files.append(("lean/GeneratedTypes.lean", _count_lines(types_path)))
+        tcb_files.append(("lean/GeneratedSpec.lean", _count_lines(gen_path)))
         if gen_path.exists():
             tcb.speccore_symbols_in_tcb = _find_speccore_symbols(gen_path.read_text(encoding="utf-8"))
-        untrusted: list[str] = []
-        if manifest.idiomatic_spec:
-            tcb.auditable_spec_file = ("lean/Spec.lean", _count_lines(sp_path))
-            if sp_path.exists():
-                tcb.speccore_symbols_in_idiomatic = _find_speccore_symbols(
-                    sp_path.read_text(encoding="utf-8")
-                )
-            tcb.spec_relations = [
-                (
-                    t.name,
-                    "extended via @lean_spec: Spec → GeneratedSpec"
-                    if t.lean_spec
-                    else "biconditional: Spec ↔ GeneratedSpec",
-                )
-                for t in manifest.targets
-            ]
-            if manifest.needs_spec_equiv:
-                untrusted.append("lean/SpecEquiv.lean")
-        if manifest.needs_lean_impl:
-            untrusted.append("lean/Impl.lean")
-        untrusted.append("lean/Proof.lean")
-        tcb.untrusted_verified_files = untrusted
-    else:
-        sp_path = lean_dir / "Spec.lean"
-        tcb.tcb_files = [
-            ("lean/Spec.lean", _count_lines(sp_path)),
-            ("lean/Challenge.lean", _count_lines(lean_dir / "Challenge.lean")),
-        ]
-        if sp_path.exists():
+    if manifest.uses_spec_lean:
+        tcb_files.append(("lean/Spec.lean", _count_lines(sp_path)))
+        if not manifest.uses_python_files and sp_path.exists():
             tcb.speccore_symbols_in_tcb = _find_speccore_symbols(sp_path.read_text(encoding="utf-8"))
-        tcb.untrusted_verified_files = (
-            ["lean/Impl.lean", "lean/Proof.lean"] if manifest.needs_lean_impl else ["lean/Proof.lean"]
-        )
+    if manifest.lock_impl and manifest.needs_lean_impl:
+        tcb_files.append(("lean/Impl.lean", _count_lines(lean_dir / "Impl.lean")))
+    tcb_files.append(("lean/Challenge.lean", _count_lines(lean_dir / "Challenge.lean")))
+    tcb.tcb_files = tcb_files
+
+    untrusted: list[str] = []
+    if manifest.is_idiomatic:
+        tcb.auditable_spec_file = ("lean/Spec.lean", _count_lines(sp_path))
+        if sp_path.exists():
+            tcb.speccore_symbols_in_idiomatic = _find_speccore_symbols(sp_path.read_text(encoding="utf-8"))
+        tcb.spec_relations = [
+            (t.name, "biconditional: Spec ↔ GeneratedSpec") for t in manifest.targets
+        ]
+        if manifest.needs_spec_equiv:
+            untrusted.append("lean/SpecEquiv.lean")
+    elif manifest.is_extend:
+        tcb.auditable_spec_file = ("lean/Spec.lean", _count_lines(sp_path))
+        if sp_path.exists():
+            tcb.speccore_symbols_in_idiomatic = _find_speccore_symbols(sp_path.read_text(encoding="utf-8"))
+        tcb.spec_relations = [
+            (
+                t.name,
+                "Lean-only in locked Spec.lean"
+                if t.lean_only
+                else (
+                    "extended (locked Spec.lean): Spec → GeneratedSpec"
+                    if t.has_spec_equiv_for("extend")
+                    else "locked Spec.lean (direct)"
+                ),
+            )
+            for t in manifest.targets
+        ]
+        if manifest.needs_spec_equiv:
+            untrusted.append("lean/SpecEquiv.lean")
+
+    if manifest.needs_lean_impl and not manifest.lock_impl:
+        untrusted.append("lean/Impl.lean")
+    untrusted.append("lean/Proof.lean")
+    tcb.untrusted_verified_files = untrusted
 
     tcb.ffi_preconditions = [
         (
@@ -648,9 +674,9 @@ def audit_project(
             "none (unconditional)"
             if not t.has_pre
             else (
-                "runtime-enforced in FFIExports.lean (kernel-verified)"
-                if t.pre_decidable
-                else "non-decidable (caller-assumed)"
+                "enforced in Python FFI wrapper (assumed in export_sound)"
+                if (manifest.spec_lang == "python" and t.source_has_pre and t.pre_decidable)
+                else "caller-assumed (not enforced in Lean)"
             ),
         )
         for t in manifest.targets
@@ -674,6 +700,18 @@ def audit_project(
     try:
         locks = load_locks(proj_dir)
         lock_errs = verify_locks(proj_dir, locks)
+        required_locks = ["lean/Challenge.lean", "lean/comparator.json"]
+        if manifest.uses_python_files:
+            required_locks.extend(["spec/spec.py", "lean/GeneratedSpec.lean"])
+            if manifest.has_types:
+                required_locks.append("lean/GeneratedTypes.lean")
+        if manifest.has_user_locked_spec_lean:
+            required_locks.append("lean/Spec.lean")
+        if manifest.lock_impl and manifest.needs_lean_impl:
+            required_locks.append("lean/Impl.lean")
+        for rel in required_locks:
+            if rel not in locks.files:
+                lock_errs.append(f"Required file missing from `.verleank/locks.json`: {rel}")
         if lock_errs:
             report.checks.append(
                 AuditCheck(
@@ -696,9 +734,9 @@ def audit_project(
         report.checks.append(AuditCheck(name="spec_locks", passed=False, summary=str(exc)))
 
     # ------------------------------------------------------------------
-    # Check 2: Deterministic re-transpilation (Python-origin)
+    # Check 2: Deterministic re-transpilation (when Python `spec/spec.py` is used)
     # ------------------------------------------------------------------
-    if manifest.origin == "python":
+    if manifest.uses_python_files:
         spec_py = proj_dir / "spec" / "spec.py"
         gen_lean = lean_dir / "GeneratedSpec.lean"
         types_lean = lean_dir / "GeneratedTypes.lean"
@@ -758,16 +796,18 @@ def audit_project(
                 name="retranspile_determinism",
                 passed=True,
                 skipped=True,
-                summary="Lean-origin project (no Python transpilation).",
+                summary="Pure Lean project (no Python transpilation).",
             )
         )
 
     # ------------------------------------------------------------------
-    # Check 3: Static source-escape scan across all agent/editable Lean files
+    # Check 3: Static source-escape scan across all agent/editable + Spec Lean files
     # ------------------------------------------------------------------
     scan_files = list(tcb.untrusted_verified_files)
-    if manifest.origin == "python" and manifest.idiomatic_spec and "lean/Spec.lean" not in scan_files:
+    if manifest.uses_spec_lean and "lean/Spec.lean" not in scan_files:
         scan_files.insert(0, "lean/Spec.lean")
+    if manifest.lock_impl and manifest.needs_lean_impl and "lean/Impl.lean" not in scan_files:
+        scan_files.append("lean/Impl.lean")
     if (lean_dir / "FFIExports.lean").exists() and "lean/FFIExports.lean" not in scan_files:
         scan_files.append("lean/FFIExports.lean")
     all_violations: list[str] = []
@@ -782,6 +822,25 @@ def audit_project(
         viols = scan_banned_constructs(src, rel)
         for v in viols:
             all_violations.append(f"{v.file}:{v.line} [{v.rule}] {v.snippet}")
+        if rel == "lean/Spec.lean":
+            stripped = strip_lean_comments_and_strings(src)
+            forbidden = (
+                {"GeneratedSpec", "Impl", "Proof", "SpecEquiv", "Challenge"}
+                if manifest.is_idiomatic
+                else {"Impl", "Proof", "SpecEquiv", "Challenge"}
+            )
+            for m_imp in re.finditer(r"(?m)^\s*import\s+([A-Za-z0-9_.']+)", stripped):
+                mod = m_imp.group(1)
+                root_mod = mod.split(".", 1)[0]
+                if root_mod in forbidden:
+                    all_violations.append(
+                        f"lean/Spec.lean: must not `import {mod}` "
+                        + (
+                            "(idiomatic `Spec.lean` must not depend on `GeneratedSpec`, `Impl`, `SpecEquiv`, or `Proof`)."
+                            if manifest.is_idiomatic
+                            else "(locked `Spec.lean` must not depend on `Impl`, `SpecEquiv`, or `Proof`)."
+                        )
+                    )
 
     if all_violations:
         report.checks.append(
@@ -797,7 +856,7 @@ def audit_project(
             AuditCheck(
                 name="source_escape_scan",
                 passed=True,
-                summary=f"Scanned {len(scan_files)} agent Lean files — zero forbidden tokens.",
+                summary=f"Scanned {len(scan_files)} Lean files — zero forbidden tokens.",
             )
         )
 
@@ -903,13 +962,11 @@ def audit_project(
             return report
         else:
             if manifest.needs_spec_equiv:
-                has_bicond = any(not t.lean_spec for t in manifest.targets)
-                if manifest.has_lean_spec and has_bicond:
-                    equiv_note = " + `SpecEquiv` (↔ / →) verified"
-                elif manifest.has_lean_spec:
-                    equiv_note = " + `@lean_spec` strengthening (`SpecEquiv` →) verified"
-                else:
-                    equiv_note = " + biconditional `SpecEquiv` (↔) verified"
+                equiv_note = (
+                    " + one-way `SpecEquiv` (→) verified"
+                    if manifest.is_extend
+                    else " + biconditional `SpecEquiv` (↔) verified"
+                )
             else:
                 equiv_note = ""
             report.checks.append(
@@ -951,7 +1008,7 @@ def audit_project(
     # ------------------------------------------------------------------
     # Check 5: `bwrap`-sandboxed `lake comparator` against locked Challenge.lean
     # (independent Lean kernel replay, permitted axioms, exact `*_correct`,
-    #  and `Spec` / biconditional `SpecEquiv.*_equiv` when `idiomatic_spec = true`)
+    #  and `Spec` / `SpecEquiv` when `spec_mode` is `idiomatic` or `extend`)
     # ------------------------------------------------------------------
     cmp_cfg = lean_dir / "comparator.json"
     if not cmp_cfg.exists():
@@ -1037,7 +1094,7 @@ def audit_project(
                 details="" if lean_pbt.passed else lean_pbt.output,
             )
         )
-        if manifest.origin == "python":
+        if manifest.uses_python_files:
             py_pbt = run_python_pbt(proj_dir, ffi_only=False, timeout_s=timeout_s)
             report.checks.append(
                 AuditCheck(

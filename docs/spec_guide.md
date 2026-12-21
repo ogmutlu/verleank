@@ -14,28 +14,27 @@ Every public function in `spec/spec.py` declares its role with one decorator (ze
 | **`@target`** | Main entrypoint(s) to implement in Lean (`impl="lean"`, default) or verify directly from Python (`impl="python"`), and optionally export via `verleank ffi`. | **Yes** (ground truth) | Yes (body acts as oracle if recursively executable) |
 | **`@spec`** | Pure mathematical helper/predicate used inside `@requires`/`@ensures` (e.g., `valid_cnf`, `eval_cnf`). | No (part of spec definitions) | Executed if `-> bool` |
 | **`@oracle(for_="...")`** | Optional **Python-only** executable PBT/benchmark oracle for a `@target` (e.g., `brute_force_sat`). Arbitrary Python (`set`, `dict`, `.append`, `//`, `%`, stdlib) is allowed; never transpiled to Lean and cannot be called by `@target`/`@spec`/contracts. | **No** (Python-only; outside Lean TCB) | Yes (Step 0 Hypothesis PBT + FFI differential PBT + `--bench`) |
-| **`@lean_spec`** *(on `@target`)* | Marks a `@target` whose full ground-truth spec is extended/strengthened in `lean/Spec.lean` (requires `idiomatic_spec = true`). | **Yes** (`Spec` proves one-way strengthening of `GeneratedSpec`) | Python `bool` clauses / oracles still run |
 
 Optional `@target` arguments: `@target(impl="python")`, `@target(ffi=False)`, `@target(pbt_relation="contract_and_status")`.
 
 ---
 
-## 2. Picking Your Spec Style
+## 2. Picking Your Spec Style (`--spec` × `--impl` × `--spec-mode`)
 
 | Problem Shape | Recommended Pattern | Example |
 |---|---|---|
-| **Simple deterministic naive algorithm** | `@target` with executable body (recursively no `...` stubs). Its own body automatically serves as the Step 0, `Plausible`, and FFI oracle. | `prefix_sums`, `max_window_sum` |
-| **Easy-to-check output property** | `@target` with `...` stub + executable `bool` `@ensures`. Add `@oracle` if you want Step 0 spec sanity-checking and FFI speedup baselines. | `isqrt`, `sort` |
-| **Verify a Python implementation directly** | `@target(impl="python")` with executable body + `@requires`/`@ensures` (or `@lean_spec` to write the contract purely in `lean/Spec.lean`). Skips `Impl.lean` and can still export to a native `.so` via `verleank ffi`. | Verified Python algorithm |
-| **Hybrid Python executable + Lean `Prop` spec** | `@target` + `@lean_spec` with executable `bool` `@requires`/`@ensures` (or none) in Python and full Lean `Prop` contract in `lean/Spec.lean`. `SpecEquiv` proves `GeneratedSpec.pre → Spec.pre` and `Spec.post → GeneratedSpec.post`. | Rich `Prop` + Python PBT |
+| **Simple deterministic naive algorithm** | `--spec python --impl lean` with an executable `@target` body (recursively no `...` stubs). Its own body automatically serves as the Step 0, `Plausible`, and FFI oracle. | `prefix_sums`, `max_window_sum` |
+| **Easy-to-check output property** | `--spec python --impl lean` (or `--impl rust`) with `...` stub + executable `bool` `@ensures`. Add `@oracle` if you want Step 0 spec sanity-checking and FFI speedup baselines. | `isqrt`, `sort`, `numpy_verified` |
+| **Verify a Python implementation directly** | `--spec python --impl python` (executable `@target` + `@requires`/`@ensures`) or `--spec lean --impl python` (executable `@target` in `spec/spec.py` + locked `lean/Spec.lean`). Skips `Impl.lean` and can still export to a native `.so` via `verleank ffi`. | Verified Python algorithm |
+| **Extend a Python or Rust spec in Lean** | **`--spec-mode extend`**: user owns & locks **both** `spec/spec.py` (or `rust/src/spec.rs`) AND `lean/Spec.lean`. `Challenge.lean` directly imports `Spec`, `SpecEquiv.lean` proves only one-way implication (`Gen.pre → Spec.pre`, `Spec.post → Gen.post`), and `Spec.lean` may add extra Lean-only `Spec.<extra>_post` targets and standalone `Spec.<name>_prop : Prop` obligations. | Rich Lean `Prop` + Python/Rust PBT |
+| **Pure Lean ground-truth spec** | `--spec lean --impl lean` or `--spec lean --impl rust` (locked `lean/Spec.lean`, optional `Spec.<name>_prop : Prop`, optional `--lock-impl`). | `rust_isqrt` |
 | **Search / non-deterministic / unbounded property** | `@target` with `...` stub + `Prop` `@ensures` (`forall`/`exists`/`@inductive`) + Python-only `@oracle(for_=...)` for small-domain PBT & benchmarks. | `sat_solver`, `graph_reachability` |
-| **Mixed spec (both executable targets & stubs)** | Decorate each entrypoint with `@target`; attach `@oracle` to any stub target where you want differential PBT. | Preprocessor + solver |
 
 ---
 
 ## 3. `bool` vs. `Prop` Cheat Sheet
 
-A contract is **`bool`** (fully executable by Hypothesis and `Plausible`) unless it uses one of **two explicit `Prop` constructs** in Python (or is extended via bare **`@lean_spec`** in `lean/Spec.lean`):
+A contract is **`bool`** (fully executable by Hypothesis and `Plausible`) unless it uses one of **two explicit `Prop` constructs** in Python (or is extended in locked `lean/Spec.lean` under `--spec-mode extend` / `--spec lean`):
 
 1. **`forall(T, ...)` / `exists(T, ...)`** *(unbounded quantifiers)*
 2. **`@inductive`** *(inductive relations like graph reachability)*
@@ -66,20 +65,27 @@ See [`docs/pyspec_subset.md`](pyspec_subset.md) for the exact grammar, allowed t
 - **Default in `Spec.lean`:** Pure functional / declarative Lean (`Array.any`, `Array.all`, structural recursion, `match`, clean `Prop`s). Avoid `Id.run do` + `let mut` imperative loops in `Spec.lean`.
 - **Exception:** Straight-line monadic `do` (`←` on `Option`, without `let mut` loops) is fine for sequential optional specs.
 - **In `Impl.lean`:** Fast imperative `do`-notation (`let mut`, single-owner Perceus in-place `Array`, `while ... decreasing`) verified via `Std.WP` + `vcgen`.
-- **Runtime FFI preconditions:** Every decidable `@requires` / `Spec.<fn>_pre` precondition is automatically checked at runtime in `lean/FFIExports.lean` (raising Python `ValueError` on violation), backed by a kernel-checked `theorem export_<fn>_sound` audited by `verleank audit`.
-- **Biconditional (`↔`) vs. `@lean_spec` strengthening (`→`):** `lean/Spec.lean` is always reported in the `verleank audit` TCB Footprint. Standard targets require two-way `Spec ↔ GeneratedSpec` in `SpecEquiv.lean`; `@lean_spec` targets require one-way Hoare-consequence strengthening (`GeneratedSpec.pre → Spec.pre`, `Spec.post → GeneratedSpec.post`).
+- **Runtime FFI preconditions:** Every decidable `@requires` / `Spec.<fn>_pre` precondition is enforced in the generated Python FFI wrapper (`dist/<pkg>_ffi.py`, raising `ValueError` on violation) and assumed in the conditional kernel-checked `theorem export_<fn>_sound` audited by `verleank audit` (keeping compiled Lean and Rust kernels free of runtime `@decide` overhead).
+- **Optional worst-case complexity (`--spec python --impl rust` / `--spec lean --impl rust`):** Declaring `@spec def <target>_time_bound(...) -> int` (or `Spec.<target>_time_bound ... : Nat`) unlocks locked `lean/TimeM.lean` + derived `lean/TimedFuns.lean`, requiring a kernel-verified loop-iteration upper bound `<target>_time_bound` alongside functional correctness.
+- **`idiomatic` (`↔`) vs. `extend` (`→`) vs. `direct`:** In `idiomatic` mode (default for `--spec python`), the agent writes `lean/Spec.lean` and proves two-way `Spec ↔` primary spec in `SpecEquiv.lean`. In `extend` mode, **you** own & SHA-256-lock `lean/Spec.lean`, `Challenge.lean` directly imports `Spec`, `SpecEquiv.lean` proves one-way Hoare-consequence implication (`primary.pre → Spec.pre`, `Spec.post → primary.post`, `Spec.time_bound ≤ primary.time_bound`), and you can add extra Lean-only `Spec.<extra>_post` targets and standalone `Spec.<name>_prop : Prop` obligations. In `direct` mode (default for `--spec rust`), proofs target the primary spec directly with no `Spec.lean`.
 
 ---
 
-## 6. Typical 5-Step Workflow
+## 6. Typical Workflow
 
 ```bash
-verleank init my_project --from python   # or --from lean (add --transpiler native for compiled Lean transpiler)
-# Edit spec/spec.py (or lean/Spec.lean)
-verleank sync my_project                 # Checks spec, locks GeneratedSpec + Challenge, builds prompt
-verleank pbt my_project                  # Step 0 PBT (Python + Lean)
+verleank init my_project --spec python --impl lean             # default; or --impl rust / --impl python
+# Or extend with user-locked lean/Spec.lean:
+#   verleank init my_project --spec python --impl rust --spec-mode extend
+# Or pure Lean spec:
+#   verleank init my_project --spec lean --impl lean           # or --impl rust / --impl python
+# Edit spec/spec.py (and/or lean/Spec.lean)
+verleank hunt my_project --save          # Optional: fuzz an external SUT (`pbt/sut.py`) & save counterexamples
+verleank sync my_project                 # Checks spec, locks GeneratedSpec/Spec + Challenge, builds prompt & playground.py
+verleank pbt my_project                  # Step 0 PBT (Python + Lean / Rust)
 verleank prompt my_project --copy        # Paste into your agent to write Spec/SpecEquiv/Impl/Proof
-verleank ffi my_project --bench          # Build native .so + Python drop-in + binary PBT
+verleank ffi my_project --bench          # Build native .so + Python drop-in + binary PBT (Lean or Rust PyO3)
+verleank bench my_project --asm --check  # Optional: multi-scenario benchmarking, baselines & Rust ASM inspection
 verleank audit my_project                # Zero-trust kernel replay, comparator, locks & TCB report
 ```
 

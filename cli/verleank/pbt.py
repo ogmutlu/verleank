@@ -13,11 +13,15 @@ from __future__ import annotations
 
 import copy
 import functools
+import importlib.util
 import inspect
+import json
+import sys
 import types
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
-from typing import Any, Union, get_args, get_origin, get_type_hints
+from pathlib import Path
+from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
@@ -41,44 +45,197 @@ class PBTReport:
     failure_message: str | None = None
 
 
-def strategy_for_type(tp: object, *, int_min: int = -40, int_max: int = 40) -> SearchStrategy[Any]:
-    """Derive a conservative Hypothesis strategy from a `pyspec` Python type annotation."""
+StrategyProfile = Literal["ci", "hunt"]
+
+I64_MIN: int = -(1 << 63)
+I64_MAX: int = (1 << 63) - 1
+U64_MAX: int = (1 << 64) - 1
+F64_EXACT: int = 1 << 53
+
+BOUNDARY_I64: tuple[int, ...] = (
+    I64_MIN,
+    I64_MIN + 1,
+    -(1 << 62),
+    -(F64_EXACT + 1),
+    -F64_EXACT,
+    -(F64_EXACT - 1),
+    -(1 << 31) - 1,
+    -(1 << 31),
+    -2,
+    -1,
+    0,
+    1,
+    2,
+    (1 << 31) - 1,
+    1 << 31,
+    F64_EXACT - 1,
+    F64_EXACT,
+    F64_EXACT + 1,
+    F64_EXACT + 2,
+    1 << 62,
+    I64_MAX - 1,
+    I64_MAX,
+)
+
+
+@dataclass(frozen=True)
+class Counterexample:
+    """Single shrunk counterexample discovered by `verleank hunt` against an external SUT."""
+
+    target: str
+    kind: Literal["postcondition", "oracle_mismatch", "exception", "timeout", "crash"]
+    args: list[Any]
+    sut_outcome: str
+    violated: str = ""
+    library: str = ""
+    expected: Any = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "kind": self.kind,
+            "library": self.library,
+            "args": self.args,
+            "sut_outcome": self.sut_outcome,
+            "violated": self.violated,
+            "expected": self.expected,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Counterexample:
+        kind_raw = str(data.get("kind", "postcondition"))
+        kind: Literal["postcondition", "oracle_mismatch", "exception", "timeout", "crash"] = (
+            "oracle_mismatch"
+            if kind_raw == "oracle_mismatch"
+            else (
+                "exception"
+                if kind_raw == "exception"
+                else (
+                    "timeout"
+                    if kind_raw == "timeout"
+                    else ("crash" if kind_raw == "crash" else "postcondition")
+                )
+            )
+        )
+        raw_args = data.get("args", [])
+        args = list(raw_args) if isinstance(raw_args, list) else [raw_args]
+        return cls(
+            target=str(data.get("target", "")),
+            kind=kind,
+            args=args,
+            sut_outcome=str(data.get("sut_outcome", "")),
+            violated=str(data.get("violated", "")),
+            library=str(data.get("library", "")),
+            expected=data.get("expected"),
+        )
+
+
+def counterexamples_path(project_dir: Path) -> Path:
+    """Return `<project>/pbt/counterexamples.json`."""
+    return project_dir / "pbt" / "counterexamples.json"
+
+
+def load_counterexamples(project_dir: Path, *, target: str | None = None) -> list[Counterexample]:
+    """Load persisted `verleank hunt` counterexamples (empty list if file does not exist)."""
+    path = counterexamples_path(project_dir)
+    if not path.exists():
+        return []
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    items = raw.get("counterexamples", []) if isinstance(raw, dict) else []
+    out = [Counterexample.from_dict(item) for item in items if isinstance(item, dict)]
+    if target is not None:
+        return [ce for ce in out if ce.target == target]
+    return out
+
+
+def save_counterexamples(
+    project_dir: Path, entries: Sequence[Counterexample], *, merge: bool = True
+) -> Path:
+    """Persist counterexamples to `<project>/pbt/counterexamples.json`, deduplicating by (target, args)."""
+    path = counterexamples_path(project_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    combined: list[Counterexample] = load_counterexamples(project_dir) if merge else []
+    seen: set[str] = {
+        json.dumps([ce.target, ce.args], sort_keys=True, default=repr) for ce in combined
+    }
+    for ce in entries:
+        key = json.dumps([ce.target, ce.args], sort_keys=True, default=repr)
+        if key not in seen:
+            seen.add(key)
+            combined.append(ce)
+    payload = {
+        "version": 1,
+        "counterexamples": [ce.to_dict() for ce in combined],
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def strategy_for_type(
+    tp: object,
+    *,
+    int_min: int = -40,
+    int_max: int = 40,
+    profile: StrategyProfile = "ci",
+) -> SearchStrategy[Any]:
+    """Derive a Hypothesis strategy from a `pyspec` Python type annotation.
+
+    - `profile="ci"` (default): small, fast deterministic domain for spec sanity checks.
+    - `profile="hunt"`: boundary-biased 64-bit integer + larger-sequence domain for bug hunting.
+    """
     if tp is int:
+        if profile == "hunt":
+            return st.one_of(
+                st.integers(min_value=-20, max_value=20),
+                st.sampled_from(BOUNDARY_I64),
+                st.integers(min_value=I64_MIN, max_value=I64_MAX),
+            )
         return st.integers(min_value=int_min, max_value=int_max)
     if tp is bool:
         return st.booleans()
     if tp is str:
-        return st.text(max_size=10)
+        return st.text(max_size=20 if profile == "hunt" else 10)
     if tp is type(None):
         return st.none()
 
     origin = get_origin(tp)
     args = get_args(tp)
+    list_max = 25 if profile == "hunt" else 10
 
     if origin in (list, Sequence):
         elem_t = args[0] if args else int
-        return st.lists(strategy_for_type(elem_t, int_min=int_min, int_max=int_max), max_size=10)
+        return st.lists(
+            strategy_for_type(elem_t, int_min=int_min, int_max=int_max, profile=profile),
+            max_size=list_max,
+        )
     if origin is dict:
         key_t = args[0] if len(args) >= 1 else int
         val_t = args[1] if len(args) >= 2 else int
         return st.dictionaries(
-            strategy_for_type(key_t, int_min=int_min, int_max=int_max),
-            strategy_for_type(val_t, int_min=int_min, int_max=int_max),
+            strategy_for_type(key_t, int_min=int_min, int_max=int_max, profile=profile),
+            strategy_for_type(val_t, int_min=int_min, int_max=int_max, profile=profile),
             max_size=8,
         )
     if origin is tuple:
         if len(args) == 2 and args[1] is Ellipsis:
             return st.lists(
-                strategy_for_type(args[0], int_min=int_min, int_max=int_max), max_size=8
+                strategy_for_type(args[0], int_min=int_min, int_max=int_max, profile=profile),
+                max_size=8,
             ).map(tuple)
-        return st.tuples(*(strategy_for_type(a, int_min=int_min, int_max=int_max) for a in args))
+        return st.tuples(
+            *(strategy_for_type(a, int_min=int_min, int_max=int_max, profile=profile) for a in args)
+        )
     if origin in (Union, types.UnionType):
-        return st.one_of(*(strategy_for_type(a, int_min=int_min, int_max=int_max) for a in args))
+        return st.one_of(
+            *(strategy_for_type(a, int_min=int_min, int_max=int_max, profile=profile) for a in args)
+        )
 
     if isinstance(tp, type) and is_dataclass(tp):
         hints = get_type_hints(tp)
         field_strats = {
-            f.name: strategy_for_type(hints.get(f.name, int), int_min=int_min, int_max=int_max)
+            f.name: strategy_for_type(
+                hints.get(f.name, int), int_min=int_min, int_max=int_max, profile=profile
+            )
             for f in fields(tp)
         }
         return st.builds(tp, **field_strats)
@@ -99,6 +256,7 @@ def strategies_for_function(
     *,
     fallback_fn: Callable[..., Any] | None = None,
     overrides: dict[str, SearchStrategy[Any]] | None = None,
+    profile: StrategyProfile = "ci",
 ) -> dict[str, SearchStrategy[Any]]:
     """Build parameter-name -> Hypothesis `SearchStrategy` dict for a `pyspec` function."""
     meta: SpecMetadata = get_metadata(fn)
@@ -125,7 +283,7 @@ def strategies_for_function(
                 raise TypeError(
                     f"Parameter '{pname}' of '{_fn_name(fn)}' lacks a type annotation."
                 )
-            param_strategies[pname] = strategy_for_type(hints[pname])
+            param_strategies[pname] = strategy_for_type(hints[pname], profile=profile)
     return param_strategies
 
 
@@ -360,3 +518,152 @@ def check_compiled_binary(
         skipped_prop_requires=contract_report.skipped_prop_requires,
         skipped_prop_ensures=contract_report.skipped_prop_ensures,
     )
+
+
+# ---------------------------------------------------------------------------
+# Reusable runtime helpers for generated `pbt/test_spec_pbt.py` suites
+# ---------------------------------------------------------------------------
+
+DEFAULT_PBT_SETTINGS = settings(
+    max_examples=80,
+    derandomize=True,
+    database=None,
+    deadline=None,
+    suppress_health_check=[HealthCheck.filter_too_much, HealthCheck.too_slow],
+)
+
+_SUT_MODULE_CACHE: dict[Path, types.ModuleType | None] = {}
+
+
+def _load_python_module(path: Path, mod_name: str) -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    assert spec is not None and spec.loader is not None, f"Cannot import {path}"
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_spec_module(project_dir: Path, pkg: str) -> types.ModuleType:
+    """Import `<project_dir>/spec/spec.py` as a standalone module."""
+    return _load_python_module(project_dir.resolve() / "spec" / "spec.py", f"_verleank_spec_{pkg}")
+
+
+def to_py_value(value: Any) -> Any:
+    """Convert NumPy arrays (or any `.tolist()` container) to plain Python lists/scalars."""
+    return value.tolist() if hasattr(value, "tolist") else value
+
+
+def status_tag(value: object) -> object:
+    """Coarse outcome tag for `pbt_relation="contract_and_status"` differential checks."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, list):
+        return (len(value) > 0, value[0] if value else None)
+    return type(value)
+
+
+def assume_requires(spec_fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
+    """Filter Hypothesis examples by every executable `@requires` clause on `spec_fn`."""
+    for clause in get_metadata(spec_fn).requires:
+        verdict = clause.predicate(*copy.deepcopy(args))
+        if isinstance(verdict, Prop):
+            continue
+        assume(bool(verdict))
+
+
+def assert_ensures(
+    spec_fn: Callable[..., Any],
+    args: tuple[Any, ...],
+    result: Any,
+    *,
+    allow_prop: bool = False,
+) -> None:
+    """Assert every executable `@ensures` clause on `spec_fn` holds for `(args, result)`."""
+    for idx, clause in enumerate(get_metadata(spec_fn).ensures):
+        verdict = clause.predicate(*copy.deepcopy(args), result)
+        if isinstance(verdict, Prop):
+            assert allow_prop, f"Unexpected non-executable Prop clause #{idx} in bool contract"
+            continue
+        label = clause.label or f"ensures[{idx}]"
+        assert bool(verdict), f"@ensures `{label}` failed for args={args!r}, result={result!r}"
+
+
+def check_result(
+    spec_fn: Callable[..., Any],
+    args: tuple[Any, ...],
+    result: Any,
+    *,
+    allow_prop: bool = False,
+    oracle: Callable[..., Any] | None = None,
+    relation: Literal["exact", "contract_and_status"] = "exact",
+    check_oracle_ensures: bool = False,
+) -> None:
+    """Check `result` against `spec_fn`'s `@ensures` contract and optional `@oracle`."""
+    got = to_py_value(result)
+    assert_ensures(spec_fn, args, got, allow_prop=allow_prop)
+    if oracle is not None:
+        expected = to_py_value(oracle(*copy.deepcopy(args)))
+        if check_oracle_ensures:
+            assert_ensures(spec_fn, args, expected, allow_prop=allow_prop)
+        if relation == "exact":
+            assert got == expected, (
+                f"oracle mismatch for args={args!r}: got={got!r}, oracle={expected!r}"
+            )
+        else:
+            assert status_tag(got) == status_tag(expected), (
+                f"status mismatch for args={args!r}: got={got!r}, oracle={expected!r}"
+            )
+
+
+def unpack_args(raw: Any, param_names: Sequence[str]) -> tuple[Any, ...]:
+    """Normalize a Hypothesis strategy draw (dict or positional tuple) to a positional tuple."""
+    return tuple(raw[p] for p in param_names) if isinstance(raw, dict) else tuple(raw)
+
+
+def ffi_strategy(
+    project_dir: Path, target_name: str, spec_fn: Callable[..., Any]
+) -> SearchStrategy[Any]:
+    """Use `pbt/sut.py`'s `strategy_<target>()` if defined, else derive strategies from `spec_fn`."""
+    resolved = project_dir.resolve()
+    if resolved not in _SUT_MODULE_CACHE:
+        sut_path = resolved / "pbt" / "sut.py"
+        loaded: types.ModuleType | None = None
+        if sut_path.exists():
+            try:
+                loaded = _load_python_module(sut_path, f"_verleank_sut_{abs(hash(resolved))}")
+            except Exception:  # noqa: BLE001
+                loaded = None
+        _SUT_MODULE_CACHE[resolved] = loaded
+    sut_mod = _SUT_MODULE_CACHE[resolved]
+    if sut_mod is not None:
+        strat_fn = getattr(sut_mod, f"strategy_{target_name}", None)
+        if callable(strat_fn):
+            strat: SearchStrategy[Any] = strat_fn()
+            return strat
+    return st.fixed_dictionaries(strategies_for_function(spec_fn))
+
+
+def replay_counterexamples(
+    project_dir: Path,
+    target_name: str,
+    spec_fn: Callable[..., Any],
+    impl_fn: Callable[..., Any],
+    *,
+    allow_prop: bool = False,
+    oracle: Callable[..., Any] | None = None,
+    relation: Literal["exact", "contract_and_status"] = "exact",
+) -> None:
+    """Replay every saved `verleank hunt` counterexample for `target_name` against `impl_fn`."""
+    ces = load_counterexamples(project_dir, target=target_name)
+    for ce in ces:
+        args = tuple(ce.args)
+        got = impl_fn(*copy.deepcopy(args))
+        check_result(
+            spec_fn,
+            args,
+            got,
+            allow_prop=allow_prop,
+            oracle=oracle,
+            relation=relation,
+        )

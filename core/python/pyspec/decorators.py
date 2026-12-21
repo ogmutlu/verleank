@@ -46,7 +46,6 @@ class SpecMetadata:
     target_ffi: bool = True
     target_pbt_relation: PBTRelation | None = None
     oracle_for: str | None = None
-    is_lean_spec: bool = False
 
 
 def get_metadata(fn: object) -> SpecMetadata:
@@ -177,19 +176,6 @@ def rule(fn: Callable[P, Prop]) -> Callable[P, Prop]:
     """Mark an introduction rule inside an `@inductive` predicate definition."""
     meta = get_metadata(fn)
     meta.is_rule = True
-    return fn
-
-
-def lean_spec(fn: Callable[P, R]) -> Callable[P, R]:
-    """Mark a `@target` whose ground-truth specification is extended/strengthened in `lean/Spec.lean`.
-
-    Requires `idiomatic_spec = true` (default). Instead of biconditional `Spec ↔ GeneratedSpec`,
-    `SpecEquiv` proves one-way Hoare-consequence strengthening (`GeneratedSpec.<fn>_pre → Spec.<fn>_pre`
-    and `Spec.<fn>_post → GeneratedSpec.<fn>_post`), allowing `lean/Spec.lean` to add richer
-    Lean `Prop` clauses while Python keeps executable `bool` contracts, ADTs, and oracles.
-    """
-    meta = get_metadata(fn)
-    meta.is_lean_spec = True
     return fn
 
 

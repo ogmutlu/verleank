@@ -1,0 +1,29 @@
+{
+  "challenge_module": "Challenge",
+  "solution_module": "Proof",
+  "theorem_names": [
+    "SpecEquiv.arange_i64_pre_equiv",
+    "SpecEquiv.arange_i64_post_equiv",
+    "SpecEquiv.arange_i64_time_bound_equiv",
+    "SpecEquiv.take_wrap_pre_equiv",
+    "SpecEquiv.take_wrap_post_equiv",
+    "SpecEquiv.take_wrap_time_bound_equiv",
+    "arange_i64_correct",
+    "arange_i64_time_bound",
+    "take_wrap_correct",
+    "take_wrap_time_bound"
+  ],
+  "definition_names": [
+    "Spec.arange_i64_pre",
+    "Spec.arange_i64_post",
+    "Spec.arange_i64_time_bound",
+    "Spec.take_wrap_pre",
+    "Spec.take_wrap_post",
+    "Spec.take_wrap_time_bound"
+  ],
+  "permitted_axioms": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ]
+}

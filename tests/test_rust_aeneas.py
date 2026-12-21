@@ -75,12 +75,11 @@ from verleank.scanner import (
 # ---------------------------------------------------------------------------
 
 
-def _rust_manifest(spec_source: str = "lean", *, lock_impl: bool = False) -> ProjectManifest:
+def _rust_manifest(spec_lang: str = "lean", *, lock_impl: bool = False) -> ProjectManifest:
     return ProjectManifest(
         name="demo",
-        origin="rust",
-        idiomatic_spec=False,
-        spec_source="rust" if spec_source == "rust" else "lean",
+        spec_lang="rust" if spec_lang == "rust" else "lean",
+        impl_lang="rust",
         rust_crate_name="demo_crate",
         rust_namespace="DemoCrate",
         lock_impl=lock_impl,
@@ -105,25 +104,25 @@ def test_manifest_rust_roundtrip_and_backward_compat(tmp_path: Path) -> None:
     )
     save_manifest(tmp_path, manifest)
     loaded = load_manifest(tmp_path)
-    assert loaded.is_rust_project and loaded.origin == "rust"
-    assert loaded.effective_spec_source == "rust"
+    assert loaded.is_rust_project and loaded.impl_lang == "rust"
+    assert loaded.spec_lang == "rust" and loaded.effective_spec_mode == "direct"
     assert loaded.lock_impl is True
     assert (loaded.rust_crate_name, loaded.rust_namespace) == ("demo_crate", "DemoCrate")
     assert loaded.targets[0].impl == "rust" and loaded.targets[0].ffi is False
     assert loaded.needs_rust_impl and not loaded.needs_lean_impl
-    assert loaded.mode_summary == "rust (rust spec, verify-existing)"
-    assert _rust_manifest().mode_summary == "rust (lean spec)"
-    assert _rust_manifest(lock_impl=True).mode_summary == "rust (verify-existing)"
+    assert loaded.mode_summary == "spec=rust, impl=rust (spec_mode=direct, lock_impl)"
+    assert _rust_manifest().mode_summary == "spec=lean, impl=rust"
+    assert _rust_manifest(lock_impl=True).mode_summary == "spec=lean, impl=rust (lock_impl)"
 
     # Python / Lean manifests are byte-for-byte free of Rust-only keys.
-    py_toml = dump_manifest(ProjectManifest(name="p", origin="python"))
+    py_toml = dump_manifest(ProjectManifest(name="p", spec_lang="python", impl_lang="lean"))
     assert "[rust]" not in py_toml and "spec_source" not in py_toml
     py_dir = tmp_path / "py"
     py_dir.mkdir()
-    save_manifest(py_dir, ProjectManifest(name="p", origin="python"))
+    save_manifest(py_dir, ProjectManifest(name="p", spec_lang="python", impl_lang="lean"))
     py_loaded = load_manifest(py_dir)
-    assert not py_loaded.is_rust_project and py_loaded.effective_spec_source == "python"
-    assert py_loaded.spec_source is None and py_loaded.rust_namespace == ""
+    assert not py_loaded.is_rust_project and py_loaded.spec_lang == "python"
+    assert py_loaded.impl_lang == "lean" and py_loaded.rust_namespace == ""
 
     # Locks: `rust_locked_decls` is emitted only when present and survives a round-trip.
     plain = LockState(files={"a": "1"})
@@ -230,11 +229,11 @@ def test_rust_crate_policy(tmp_path: Path) -> None:
 
 def test_cli_rust_init_layout_and_rejections(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     lean_proj = tmp_path / "lean_spec"
-    assert cli_main(["init", str(lean_proj), "--from", "rust", "--name", "my-demo"]) == 0
+    assert cli_main(["init", str(lean_proj), "--spec", "lean", "--impl", "rust", "--name", "my-demo"]) == 0
     out = capsys.readouterr().out
-    assert "rust (lean spec)" in out
+    assert "spec=lean, impl=rust" in out
     manifest = load_manifest(lean_proj)
-    assert manifest.is_rust_project and manifest.effective_spec_source == "lean"
+    assert manifest.is_rust_project and manifest.spec_lang == "lean"
     assert (manifest.rust_crate_name, manifest.rust_namespace) == ("my_demo", "MyDemo")
     for rel in (
         "rust/Cargo.toml",
@@ -252,10 +251,10 @@ def test_cli_rust_init_layout_and_rejections(tmp_path: Path, capsys: pytest.Capt
     assert validate_rust_crate_policy(lean_proj / "rust", allow_todo=True) == []
 
     rust_proj = tmp_path / "rust_spec"
-    assert cli_main(["init", str(rust_proj), "--from", "rust", "--spec", "rust", "--lock-impl"]) == 0
+    assert cli_main(["init", str(rust_proj), "--spec", "rust", "--impl", "rust", "--lock-impl"]) == 0
     capsys.readouterr()
     rust_manifest = load_manifest(rust_proj)
-    assert rust_manifest.effective_spec_source == "rust" and rust_manifest.lock_impl
+    assert rust_manifest.spec_lang == "rust" and rust_manifest.is_direct and rust_manifest.lock_impl
     assert (rust_proj / "rust" / "src" / "spec.rs").exists()
     assert not (rust_proj / "lean" / "Spec.lean").exists()
     lib_src = (rust_proj / "rust" / "src" / "lib.rs").read_text(encoding="utf-8")
@@ -264,33 +263,34 @@ def test_cli_rust_init_layout_and_rejections(tmp_path: Path, capsys: pytest.Capt
     # A pre-existing crate is never overwritten.
     own = tmp_path / "own"
     _write_crate(own / "rust", lib="pub fn keep_me() -> u8 { 7 }\n")
-    assert cli_main(["init", str(own), "--from", "rust"]) == 0
+    assert cli_main(["init", str(own), "--spec", "lean", "--impl", "rust"]) == 0
     capsys.readouterr()
     assert (own / "rust" / "src" / "lib.rs").read_text(encoding="utf-8") == "pub fn keep_me() -> u8 { 7 }\n"
     assert load_manifest(own).rust_namespace == "DemoCrate"
     assert not (own / "rust" / "src" / "types.rs").exists()
 
-    # Re-init without `--force` is refused; Rust-only flags need `--from rust`.
-    assert cli_main(["init", str(lean_proj), "--from", "rust"]) == 1
+    # Re-init without `--force` is refused; invalid `(--spec, --impl, --spec-mode)` combos fail cleanly.
+    assert cli_main(["init", str(lean_proj), "--spec", "lean", "--impl", "rust"]) == 1
     assert "already initialized" in capsys.readouterr().err
     for bad in (
-        ["init", str(tmp_path / "x1"), "--spec", "rust"],
-        ["init", str(tmp_path / "x2"), "--from", "lean", "--lock-impl"],
-        ["init", str(tmp_path / "x3"), "--from", "python", "--aeneas-dir", "/nowhere"],
-        ["init", str(tmp_path / "x4"), "--from", "rust", "--direct"],
-        ["init", str(tmp_path / "x5"), "--from", "rust", "--transpiler", "native"],
+        ["init", str(tmp_path / "x1"), "--spec", "rust", "--impl", "lean"],
+        ["init", str(tmp_path / "x2"), "--spec", "rust", "--impl", "python"],
+        ["init", str(tmp_path / "x3"), "--spec", "python", "--impl", "lean", "--aeneas-dir", "/nowhere"],
+        ["init", str(tmp_path / "x4"), "--spec", "lean", "--impl", "rust", "--spec-mode", "direct"],
+        ["init", str(tmp_path / "x5"), "--spec", "lean", "--impl", "rust", "--transpiler", "native"],
+        ["init", str(tmp_path / "x6"), "--spec", "python", "--impl", "python", "--lock-impl"],
     ):
         assert cli_main(bad) == 1, bad
         assert "error:" in capsys.readouterr().err
     assert not (tmp_path / "x1").exists() and not (tmp_path / "x4" / "verleank.toml").exists()
 
-    # `verleank ffi` cleanly rejects Rust projects (zero FFI by design).
+    # `verleank ffi` on a `--spec lean` Rust project without `ffi = true` targets rejects cleanly.
     assert cli_main(["ffi", str(lean_proj)]) == 1
-    assert "does not apply to Rust + Aeneas projects" in capsys.readouterr().err
+    assert "No targets have `ffi = true`" in capsys.readouterr().err
 
     # Rust-only commands reject Python / Lean projects.
     py_proj = tmp_path / "py"
-    assert cli_main(["init", str(py_proj), "--from", "python"]) == 0
+    assert cli_main(["init", str(py_proj), "--spec", "python", "--impl", "lean"]) == 0
     capsys.readouterr()
     assert cli_main(["translate", str(py_proj)]) == 1
     assert "only applies to Rust + Aeneas projects" in capsys.readouterr().err
@@ -813,7 +813,7 @@ def test_analyze_rust_project_lean_spec() -> None:
     assert div.has_pre and div.has_post and not div.pre_decidable
     # A parameter literally named `res` is renamed so it cannot capture the result binder.
     assert div.lean_params == [("a", "U32"), ("res_1", "U32")]
-    assert manifest.specs == ["IsIsqrt"] and manifest.origin == "rust"
+    assert manifest.specs == ["IsIsqrt"] and manifest.impl_lang == "rust"
     assert manifest.rust_namespace == "Demo" and manifest.rust_crate_name == "demo"
 
     def expect(decl_list: list[RustEnvDecl], roots: list[str], pattern: str) -> None:
@@ -1093,7 +1093,7 @@ def verified_lean_spec_project(tmp_path_factory: pytest.TempPathFactory) -> Path
     """`--spec lean` project taken through init -> sync -> implement -> translate -> prove."""
     _require_rust_toolchain()
     proj = tmp_path_factory.mktemp("rust_lean_spec") / "rs_lean_demo"
-    assert cli_main(["init", str(proj), "--from", "rust"]) == 0
+    assert cli_main(["init", str(proj), "--spec", "lean", "--impl", "rust"]) == 0
     assert cli_main(["sync", str(proj)]) == 0
     manifest = load_manifest(proj)
     assert [t.name for t in manifest.targets] == ["isqrt"]
@@ -1149,7 +1149,7 @@ def test_e2e_lean_spec_full_lifecycle(
     ]
     assert all(c["passed"] for c in checks)
     assert [c["name"] for c in checks if c["skipped"]] == ["ffi_binary_integrity", "spec_fingerprint"]
-    assert "no FFI required" in str(_check(checks, "ffi_binary_integrity")["summary"])
+    assert "No Rust PyO3 FFI library built" in str(_check(checks, "ffi_binary_integrity")["summary"])
     assert "byte-for-byte" in str(_check(checks, "retranslate_determinism")["summary"])
     assert "locked spec closure is self-contained" in str(_check(checks, "spec_equiv_and_axioms")["summary"])
     tcb = data["tcb"]
@@ -1176,7 +1176,7 @@ def test_e2e_lean_spec_full_lifecycle(
     text = capsys.readouterr().out
     assert "— PASS ===" in text and "Trusted Rust → Lean translation: Charon" in text
     assert cli_main(["ffi", str(proj)]) == 1
-    assert "does not apply to Rust + Aeneas projects" in capsys.readouterr().err
+    assert "No targets have `ffi = true`" in capsys.readouterr().err
     assert cli_main(["prompt", str(proj), "--print"]) == 0
     prompt = capsys.readouterr().out
     assert "Rust + Aeneas" in prompt and "verleank translate" in prompt and "RsLeanDemo.isqrt n ⦃ res =>" in prompt
@@ -1264,7 +1264,7 @@ def test_e2e_rust_spec_full_lifecycle_and_shadowing(
 ) -> None:
     _require_rust_toolchain()
     proj = tmp_path / "rs_spec_demo"
-    assert cli_main(["init", str(proj), "--from", "rust", "--spec", "rust"]) == 0
+    assert cli_main(["init", str(proj), "--spec", "rust", "--impl", "rust"]) == 0
     spec_rs = proj / "rust" / "src" / "spec.rs"
     spec_rs.write_text(spec_rs.read_text(encoding="utf-8") + _RUST_SPEC_EXTRA, encoding="utf-8")
     capsys.readouterr()
@@ -1357,7 +1357,7 @@ def test_e2e_rust_spec_full_lifecycle_and_shadowing(
 def test_e2e_sync_rejects_spec_depending_on_agent_code(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _require_rust_toolchain()
     proj = tmp_path / "leaky"
-    assert cli_main(["init", str(proj), "--from", "rust", "--spec", "rust"]) == 0
+    assert cli_main(["init", str(proj), "--spec", "rust", "--impl", "rust"]) == 0
     lib = proj / "rust" / "src" / "lib.rs"
     lib.write_text(
         lib.read_text(encoding="utf-8") + "\npub fn agent_helper(n: u64, r: u64) -> bool {\n    r <= n\n}\n",
@@ -1376,10 +1376,10 @@ def test_e2e_sync_rejects_spec_depending_on_agent_code(tmp_path: Path, capsys: p
 def test_e2e_lock_impl_locks_all_rust_sources(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _require_rust_toolchain()
     proj = tmp_path / "existing_impl"
-    assert cli_main(["init", str(proj), "--from", "rust", "--lock-impl"]) == 0
+    assert cli_main(["init", str(proj), "--spec", "lean", "--impl", "rust", "--lock-impl"]) == 0
     assert cli_main(["sync", str(proj)]) == 0
     out = capsys.readouterr().out
-    assert "rust (verify-existing)" in out
+    assert "lock_impl" in out
     locks = load_locks(proj)
     assert {"rust/src/lib.rs", "rust/src/types.rs", "rust/Cargo.toml", "lean/Spec.lean"} <= set(locks.files)
     prompt = (proj / "prompts" / "agent_task.md").read_text(encoding="utf-8")

@@ -13,12 +13,18 @@ from pathlib import Path
 from pyspec.ffi_gen import BuiltFFILibrary, extension_filename
 from pyspec.transpiler import TranspileBackend, transpile_file_split
 from pyspec.transpiler_native import NativeTranspiler, build_native_transpiler
-from verleank.analyze import AnalysisResult, analyze_lean_spec, analyze_python_spec
+from verleank.analyze import (
+    AnalysisResult,
+    analyze_lean_spec,
+    analyze_python_spec,
+    merge_lean_spec_extension,
+)
 from verleank.manifest import (
+    ImplLang,
     LockState,
-    OriginKind,
     ProjectManifest,
-    SpecSource,
+    SpecLang,
+    SpecMode,
     TargetSpec,
     TranspilerMode,
     load_manifest,
@@ -27,7 +33,9 @@ from verleank.manifest import (
     save_locks,
     save_manifest,
     sha256_file,
+    validate_project_config,
 )
+from verleank.pbt import load_counterexamples
 from verleank.prompt_gen import write_agent_prompt
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -64,11 +72,55 @@ def isqrt(n: int) -> int:
     ...
 '''
 
+_STARTER_PYTHON_EXEC_SPEC = '''"""Executable Python implementation for `{name}` (`verleank`, `--impl python`).
+
+Quick reference (run `verleank guide` for the full spec writing guide):
+- `@target`                  : marks entrypoint(s) whose transpiled Python body is verified directly.
+- `@requires` / `@ensures`   : preconditions & postconditions (`--spec python`).
+"""
+
+from __future__ import annotations
+
+from pyspec import ensures, requires, target
+
+
+@target
+@requires(lambda n: n >= 0, label="nonneg")
+@ensures(lambda n, r: 2 * r == n * (n + 1), label="tri_sum_formula")
+def tri_sum(n: int) -> int:
+    """Sum of integers `0 + 1 + ... + n`."""
+    total: int = 0
+    for i in range(n + 1):
+        total = total + i
+    return total
+'''
+
+_STARTER_PYTHON_IMPL_ONLY_SPEC = '''"""Executable Python implementation for `{name}` (`verleank`, `--spec lean --impl python`).
+
+Edit the executable `@target` function(s) here and specify their ground-truth contracts in
+`lean/Spec.lean`, then run `verleank sync` to lock both files.
+"""
+
+from __future__ import annotations
+
+from pyspec import target
+
+
+@target
+def tri_sum(n: int) -> int:
+    """Sum of integers `0 + 1 + ... + n`."""
+    total: int = 0
+    for i in range(n + 1):
+        total = total + i
+    return total
+'''
+
 _STARTER_LEAN_SPEC = '''/-!
 User ground-truth Lean 4 specification for `{name}` (`verleank`).
 Edit this file (add e.g. `import SpecCore.Order` / `import SpecCore.Bag` only if needed),
 then run `verleank sync` to lock `Spec.lean`, generate `Challenge.lean`, `PBT.lean`, and
 `prompts/agent_task.md`.
+You may also add standalone `def <name>_prop (args...) : Prop := ...` obligations.
 -/
 
 namespace Spec
@@ -79,6 +131,56 @@ def isqrt_post (n r : Nat) : Prop :=
   r * r ≤ n ∧ n < (r + 1) * (r + 1)
 
 end Spec
+'''
+
+_STARTER_EXTEND_ISQRT_LEAN_SPEC = '''/-!
+User-owned extended Lean 4 specification for `{name}` (`verleank --spec-mode extend`).
+This file is SHA-256 locked by `verleank sync` and imported directly by `Challenge.lean`.
+- Strengthen contracts from `spec/spec.py` (only one-way implication in `SpecEquiv.lean` is required).
+- Add extra Lean-only targets (`def <extra>_post ... : Prop`) or standalone properties
+  (`def <name>_prop ... : Prop`) freely.
+-/
+
+namespace Spec
+
+def isqrt_pre (n : Int) : Prop :=
+  0 ≤ n
+
+def isqrt_post (n r : Int) : Prop :=
+  0 ≤ r ∧ r * r ≤ n ∧ n < (r + 1) * (r + 1)
+
+end Spec
+'''
+
+_STARTER_EXTEND_TRISUM_LEAN_SPEC = '''/-!
+User-owned Lean 4 specification for `{name}` (`verleank`).
+This file is SHA-256 locked by `verleank sync` and imported directly by `Challenge.lean`.
+You may also add standalone `def <name>_prop (args...) : Prop := ...` obligations.
+-/
+
+namespace Spec
+
+def tri_sum_pre (n : Int) : Prop :=
+  0 ≤ n
+
+def tri_sum_post (n r : Int) : Prop :=
+  2 * r = n * (n + 1)
+
+end Spec
+'''
+
+_STARTER_LOCKED_LEAN_IMPL = '''/-!
+User-owned locked Lean 4 implementation for `{name}` (`verleank --lock-impl`).
+Edit this file before running `verleank sync` so it is SHA-256 locked and directly imported
+by `Challenge.lean`.
+-/
+
+namespace Impl
+
+def isqrt (n : {ty}) : {ty} :=
+  {body}
+
+end Impl
 '''
 
 
@@ -139,19 +241,22 @@ def _render_lakefile(
     project_lean_dir: Path,
     repo_lean_dir: Path = REPO_LEAN_DIR,
 ) -> str:
-    py_origin = manifest.origin == "python"
-    use_idiomatic = py_origin and manifest.idiomatic_spec
-    use_spec_equiv = use_idiomatic and (not manifest.targets or manifest.needs_spec_equiv)
+    uses_py = manifest.uses_python_files
+    use_spec = manifest.uses_spec_lean
+    use_spec_equiv = (
+        manifest.effective_spec_mode in ("idiomatic", "extend")
+        and (not manifest.targets or manifest.needs_spec_equiv)
+    )
 
     # Keep `defaultTargets` scoped to the proof root(s) so `lake build` compiles everything
     # `Proof` / `SpecEquiv` actually depend on without building unused libraries.
     default_targets: list[str] = ["SpecEquiv", "Proof"] if use_spec_equiv else ["Proof"]
     libs: list[str] = []
-    if py_origin:
+    if uses_py:
         if manifest.has_types:
             libs.append("GeneratedTypes")
         libs.append("GeneratedSpec")
-    if use_idiomatic or not py_origin:
+    if use_spec:
         libs.append("Spec")
     if use_spec_equiv:
         libs.append("SpecEquiv")
@@ -212,13 +317,21 @@ def _lean_args(params: list[tuple[str, str]]) -> str:
 
 def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], list[str]]:
     """Generate locked `lean/Challenge.lean`, returning `(source, theorem_names, def_names)`."""
-    py_origin = manifest.origin == "python"
-    use_idiomatic = py_origin and manifest.idiomatic_spec
-    spec_mod = "GeneratedSpec" if py_origin else "Spec"
+    uses_py = manifest.uses_python_files
+    use_idiomatic = manifest.is_idiomatic
+    locked_spec = manifest.has_user_locked_spec_lean
+    lean_impl_targets = [t for t in manifest.targets if t.impl == "lean"]
+    lock_lean_impl = manifest.lock_impl and bool(lean_impl_targets)
+
     imports: list[str] = []
-    if py_origin and manifest.has_types:
+    if uses_py and manifest.has_types:
         imports.append("import GeneratedTypes")
-    imports.append(f"import {spec_mod}")
+    if uses_py:
+        imports.append("import GeneratedSpec")
+    if locked_spec:
+        imports.append("import Spec")
+    if lock_lean_impl:
+        imports.append("import Impl")
 
     lines: list[str] = [
         *imports,
@@ -226,9 +339,9 @@ def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], l
         "/-! LOCKED Challenge obligations generated by `verleank sync`. Do NOT edit. -/",
         "",
     ]
-    if py_origin and manifest.has_types:
+    if uses_py and manifest.has_types:
         lines.append("open GeneratedTypes")
-    if py_origin:
+    if uses_py:
         lines.append("open GeneratedSpec")
         lines.append("")
 
@@ -236,6 +349,7 @@ def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], l
     theorem_names: list[str] = []
 
     if use_idiomatic:
+        # Agent-authored `Spec.lean` cannot be imported into Challenge (prevents instance/notation hijacking).
         lines.append("namespace Spec")
         lines.append("")
         for t in manifest.targets:
@@ -256,8 +370,7 @@ def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], l
         lines.append("end Spec")
         lines.append("")
 
-    lean_impl_targets = [t for t in manifest.targets if t.impl == "lean"]
-    if lean_impl_targets:
+    if lean_impl_targets and not lock_lean_impl:
         lines.append("namespace Impl")
         lines.append("")
         for t in lean_impl_targets:
@@ -270,17 +383,17 @@ def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], l
         lines.append("")
 
     if manifest.needs_spec_equiv:
+        mode = manifest.effective_spec_mode
         lines.append("namespace SpecEquiv")
         lines.append("")
         for t in manifest.targets:
+            if not t.has_spec_equiv_for(mode):
+                continue
             binders = _lean_binders(t.lean_params)
             args = _lean_args(t.lean_params)
-            pre_binder = (
-                f" (h_pre : GeneratedSpec.{t.name}_pre {args})" if t.has_pre else ""
-            )
-            if t.lean_spec:
-                if t.has_pre:
-                    thm_pre = f"{t.name}_pre_refines"
+            if mode == "extend":
+                if t.source_has_pre:
+                    thm_pre = f"{t.name}_pre_implies"
                     theorem_names.append(f"SpecEquiv.{thm_pre}")
                     lines.append(f"theorem {thm_pre} {binders} :")
                     lines.append(
@@ -288,8 +401,14 @@ def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], l
                     )
                     lines.append("  sorry")
                     lines.append("")
-                if t.has_post:
-                    thm_post = f"{t.name}_post_refines"
+                if t.source_has_pre:
+                    pre_binder = f" (h_pre : GeneratedSpec.{t.name}_pre {args})"
+                elif t.has_pre:
+                    pre_binder = f" (h_pre : Spec.{t.name}_pre {args})"
+                else:
+                    pre_binder = ""
+                if t.source_has_post:
+                    thm_post = f"{t.name}_post_implies"
                     theorem_names.append(f"SpecEquiv.{thm_post}")
                     lines.append(
                         f"theorem {thm_post} {binders} (res : {t.lean_ret_type}){pre_binder} :"
@@ -299,8 +418,8 @@ def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], l
                     )
                     lines.append("  sorry")
                     lines.append("")
-                elif t.body == "executable" and t.impl == "lean":
-                    thm_post = f"{t.name}_post_refines"
+                elif t.body == "executable" and t.impl != "python":
+                    thm_post = f"{t.name}_post_implies"
                     theorem_names.append(f"SpecEquiv.{thm_post}")
                     lines.append(
                         f"theorem {thm_post} {binders} (res : {t.lean_ret_type}){pre_binder} :"
@@ -311,6 +430,9 @@ def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], l
                     lines.append("  sorry")
                     lines.append("")
             else:
+                pre_binder = (
+                    f" (h_pre : GeneratedSpec.{t.name}_pre {args})" if t.has_pre else ""
+                )
                 if t.has_pre:
                     thm_pre = f"{t.name}_pre_equiv"
                     theorem_names.append(f"SpecEquiv.{thm_pre}")
@@ -343,7 +465,7 @@ def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], l
         lines.append("end SpecEquiv")
         lines.append("")
 
-    thm_spec_mod = "Spec" if (not py_origin or use_idiomatic) else "GeneratedSpec"
+    thm_spec_mod = "Spec" if manifest.uses_spec_lean else "GeneratedSpec"
     for t in manifest.targets:
         binders = _lean_binders(t.lean_params)
         args = _lean_args(t.lean_params)
@@ -364,6 +486,17 @@ def _render_challenge_lean(manifest: ProjectManifest) -> tuple[str, list[str], l
         theorem_names.append(thm)
         lines.append(f"theorem {thm} {binders}{pre_binder} :")
         lines.append(f"    {goal} := by")
+        lines.append("  sorry")
+        lines.append("")
+
+    for p in manifest.props:
+        p_binders = _lean_binders(p.lean_params)
+        p_args = _lean_args(p.lean_params)
+        p_goal = f"Spec.{p.name} {p_args}".strip()
+        theorem_names.append(p.name)
+        head = f"theorem {p.name} {p_binders}".rstrip()
+        lines.append(f"{head} :")
+        lines.append(f"    {p_goal} := by")
         lines.append("  sorry")
         lines.append("")
 
@@ -397,16 +530,10 @@ def _render_idiomatic_spec_stub(manifest: ProjectManifest) -> str:
         binders = _lean_binders(t.lean_params)
         if t.has_pre:
             sig = f"{binders} : Prop" if binders else ": Prop"
-            if t.lean_spec:
-                lines.append(f"-- `@lean_spec`: must accept all inputs allowed by `GeneratedSpec.{t.name}_pre`.")
             lines.append(f"def {t.name}_pre {sig} := sorry")
             lines.append("")
         if t.uses_spec_post:
             post_binders = f"{binders} (res : {t.lean_ret_type})".strip()
-            if t.lean_spec:
-                lines.append(
-                    f"-- `@lean_spec`: extended ground-truth Lean `Prop` contract (strengthens `GeneratedSpec`)."
-                )
             lines.append(f"def {t.name}_post {post_binders} : Prop := sorry")
             lines.append("")
         elif t.body == "executable":
@@ -421,9 +548,10 @@ def _render_idiomatic_spec_stub(manifest: ProjectManifest) -> str:
 
 def _render_spec_equiv_stub(manifest: ProjectManifest) -> str:
     imports = ["import GeneratedSpec", "import Spec"]
+    mode = manifest.effective_spec_mode
     header_doc = (
-        "Equivalence (`↔`) and `@lean_spec` strengthening (`→`) proofs between `Spec` and locked `GeneratedSpec`."
-        if manifest.has_lean_spec
+        "One-way Hoare-consequence implication (`→`) proofs from locked `Spec` to locked `GeneratedSpec`."
+        if mode == "extend"
         else "Biconditional (`↔`) equivalence proofs between idiomatic `Spec` and locked `GeneratedSpec`."
     )
     lines: list[str] = [
@@ -442,29 +570,36 @@ def _render_spec_equiv_stub(manifest: ProjectManifest) -> str:
         lines.append("open GeneratedTypes")
     lines.extend(["open GeneratedSpec", ""])
     for t in manifest.targets:
+        if not t.has_spec_equiv_for(mode):
+            continue
         binders = _lean_binders(t.lean_params)
         args = _lean_args(t.lean_params)
-        pre_hyp = f" (h_pre : GeneratedSpec.{t.name}_pre {args})" if t.has_pre else ""
-        if t.lean_spec:
-            if t.has_pre:
-                lines.append(f"theorem {t.name}_pre_refines {binders} :")
+        if mode == "extend":
+            if t.source_has_pre:
+                lines.append(f"theorem {t.name}_pre_implies {binders} :")
                 lines.append(
                     f"    GeneratedSpec.{t.name}_pre {args} → Spec.{t.name}_pre {args} := by"
                 )
                 lines.append("  sorry")
                 lines.append("")
-            if t.has_post:
+            if t.source_has_pre:
+                pre_hyp = f" (h_pre : GeneratedSpec.{t.name}_pre {args})"
+            elif t.has_pre:
+                pre_hyp = f" (h_pre : Spec.{t.name}_pre {args})"
+            else:
+                pre_hyp = ""
+            if t.source_has_post:
                 lines.append(
-                    f"theorem {t.name}_post_refines {binders} (res : {t.lean_ret_type}){pre_hyp} :"
+                    f"theorem {t.name}_post_implies {binders} (res : {t.lean_ret_type}){pre_hyp} :"
                 )
                 lines.append(
                     f"    Spec.{t.name}_post {args} res → GeneratedSpec.{t.name}_post {args} res := by"
                 )
                 lines.append("  sorry")
                 lines.append("")
-            elif t.body == "executable" and t.impl == "lean":
+            elif t.body == "executable" and t.impl != "python":
                 lines.append(
-                    f"theorem {t.name}_post_refines {binders} (res : {t.lean_ret_type}){pre_hyp} :"
+                    f"theorem {t.name}_post_implies {binders} (res : {t.lean_ret_type}){pre_hyp} :"
                 )
                 lines.append(
                     f"    Spec.{t.name}_post {args} res → res = GeneratedSpec.{t.name}_spec {args} := by"
@@ -472,6 +607,7 @@ def _render_spec_equiv_stub(manifest: ProjectManifest) -> str:
                 lines.append("  sorry")
                 lines.append("")
         else:
+            pre_hyp = f" (h_pre : GeneratedSpec.{t.name}_pre {args})" if t.has_pre else ""
             if t.has_pre:
                 lines.append(f"theorem {t.name}_pre_equiv {binders} :")
                 lines.append(f"    Spec.{t.name}_pre {args} ↔ GeneratedSpec.{t.name}_pre {args} := by")
@@ -499,9 +635,10 @@ def _render_spec_equiv_stub(manifest: ProjectManifest) -> str:
 
 
 def _render_impl_stub(manifest: ProjectManifest) -> str:
-    use_idiomatic = manifest.origin == "python" and manifest.idiomatic_spec
-    spec_mod = "Spec" if (manifest.origin == "lean" or use_idiomatic) else "GeneratedSpec"
+    spec_mod = "Spec" if manifest.uses_spec_lean else "GeneratedSpec"
     imports = [f"import {spec_mod}"]
+    if manifest.uses_python_files and manifest.has_types and "import GeneratedTypes" not in imports:
+        imports.insert(0, "import GeneratedTypes")
     lines: list[str] = [
         PLACEHOLDER_MARKER,
         *imports,
@@ -514,9 +651,9 @@ def _render_impl_stub(manifest: ProjectManifest) -> str:
         "namespace Impl",
         "",
     ]
-    if manifest.origin == "python" and manifest.has_types:
+    if manifest.uses_python_files and manifest.has_types:
         lines.append("open GeneratedTypes")
-    elif manifest.origin == "python" and not use_idiomatic:
+    elif manifest.uses_python_files and not manifest.uses_spec_lean:
         lines.append("open GeneratedSpec")
     lines.append("")
     for t in manifest.targets:
@@ -532,14 +669,15 @@ def _render_impl_stub(manifest: ProjectManifest) -> str:
 
 
 def _render_proof_stub(manifest: ProjectManifest) -> str:
-    py_origin = manifest.origin == "python"
-    use_idiomatic = py_origin and manifest.idiomatic_spec
-    thm_spec_mod = "Spec" if (not py_origin or use_idiomatic) else "GeneratedSpec"
+    uses_py = manifest.uses_python_files
+    thm_spec_mod = "Spec" if manifest.uses_spec_lean else "GeneratedSpec"
     imports = [f"import {thm_spec_mod}"]
     if manifest.needs_spec_equiv:
         imports.append("import SpecEquiv")
-    if py_origin and manifest.has_python_impl and "import GeneratedSpec" not in imports:
+    if uses_py and manifest.has_python_impl and "import GeneratedSpec" not in imports:
         imports.append("import GeneratedSpec")
+    if uses_py and manifest.has_types and "import GeneratedTypes" not in imports:
+        imports.insert(0, "import GeneratedTypes")
     if manifest.needs_lean_impl:
         imports.append("import Impl")
 
@@ -549,11 +687,11 @@ def _render_proof_stub(manifest: ProjectManifest) -> str:
         "-- Add `import Std.WP` / `open Std.WP` / `set_option experimental.vcgen true` when using `vcgen`.",
         "",
     ]
-    if py_origin and manifest.has_types:
+    if uses_py and manifest.has_types:
         lines.append("open GeneratedTypes")
-    elif py_origin and not use_idiomatic:
+    elif uses_py and not manifest.uses_spec_lean:
         lines.append("open GeneratedSpec")
-    if py_origin and (manifest.has_types or not use_idiomatic):
+    if uses_py and (manifest.has_types or not manifest.uses_spec_lean):
         lines.append("")
     for t in manifest.targets:
         binders = _lean_binders(t.lean_params)
@@ -573,6 +711,15 @@ def _render_proof_stub(manifest: ProjectManifest) -> str:
         lines.append(f"    {goal} := by")
         lines.append("  sorry")
         lines.append("")
+    for p in manifest.props:
+        p_binders = _lean_binders(p.lean_params)
+        p_args = _lean_args(p.lean_params)
+        p_goal = f"Spec.{p.name} {p_args}".strip()
+        head = f"theorem {p.name} {p_binders}".rstrip()
+        lines.append(f"{head} :")
+        lines.append(f"    {p_goal} := by")
+        lines.append("  sorry")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -584,8 +731,11 @@ def _is_plausible_compatible(t: TargetSpec) -> bool:
 
 def _render_domain_pbt_stub(manifest: ProjectManifest) -> str:
     """Create initial agent/user-owned `lean/DomainPBT.lean` (never overwritten once present)."""
-    spec_mod = "GeneratedSpec" if manifest.origin == "python" else "Spec"
-    imports = ["import SpecCore.PBT", f"import {spec_mod}"]
+    imports = ["import SpecCore.PBT"]
+    if manifest.uses_python_files:
+        imports.append("import GeneratedSpec")
+    if manifest.has_user_locked_spec_lean:
+        imports.append("import Spec")
     lines: list[str] = [
         *imports,
         *(["-- Add `import Impl` once `Impl.lean` is ready."] if manifest.needs_lean_impl else []),
@@ -609,16 +759,28 @@ def _render_domain_pbt_stub(manifest: ProjectManifest) -> str:
     return "\n".join(lines)
 
 
+def _lean_pbt_contract_mod(manifest: ProjectManifest, t: TargetSpec) -> str:
+    """Return the locked Lean spec module to use for Plausible PBT on target `t`."""
+    if manifest.spec_lang == "lean" or t.lean_only:
+        return "Spec"
+    if manifest.is_extend and not t.source_has_post and t.has_post and t.impl == "python":
+        return "Spec"
+    return "GeneratedSpec"
+
+
 def _render_lean_pbt(
     manifest: ProjectManifest,
     *,
     impl_ready: bool,
     include_domain: bool = True,
 ) -> str:
-    py_origin = manifest.origin == "python"
-    spec_mod = "GeneratedSpec" if py_origin else "Spec"
     lean_impl_ready = impl_ready and manifest.needs_lean_impl
-    imports = ["import SpecCore.PBT", f"import {spec_mod}"]
+    contract_mods = {_lean_pbt_contract_mod(manifest, t) for t in manifest.targets}
+    imports = ["import SpecCore.PBT"]
+    if manifest.uses_python_files:
+        imports.append("import GeneratedSpec")
+    if manifest.has_user_locked_spec_lean or "Spec" in contract_mods:
+        imports.append("import Spec")
     if lean_impl_ready:
         imports.append("import Impl")
     if include_domain:
@@ -636,15 +798,18 @@ def _render_lean_pbt(
     for t in manifest.targets:
         if not _is_plausible_compatible(t):
             continue
+        spec_mod = _lean_pbt_contract_mod(manifest, t)
+        t_has_pre = t.source_has_pre if spec_mod == "GeneratedSpec" else t.has_pre
+        t_has_post = t.source_has_post if spec_mod == "GeneratedSpec" else t.has_post
         binders = _lean_binders(t.lean_params)
         args = _lean_args(t.lean_params)
-        if t.has_pre and t.pre_decidable:
+        if t_has_pre and t.pre_decidable:
             lines.append(
                 f"local instance {binders} : Decidable ({spec_mod}.{t.name}_pre {args}) := by"
             )
             lines.append(f"  first | infer_instance | (unfold {spec_mod}.{t.name}_pre; infer_instance)")
             lines.append("")
-        if t.contract == "bool" and t.has_post:
+        if t.contract == "bool" and t_has_post:
             lines.append(
                 f"local instance {binders} (res : {t.lean_ret_type}) : "
                 f"Decidable ({spec_mod}.{t.name}_post {args} res) := by"
@@ -658,16 +823,19 @@ def _render_lean_pbt(
     for t in manifest.targets:
         if not _is_plausible_compatible(t):
             continue
-        if t.has_pre and not t.pre_decidable:
+        spec_mod = _lean_pbt_contract_mod(manifest, t)
+        t_has_pre = t.source_has_pre if spec_mod == "GeneratedSpec" else t.has_pre
+        t_has_post = t.source_has_post if spec_mod == "GeneratedSpec" else t.has_post
+        if t_has_pre and not t.pre_decidable:
             continue
         binders = _lean_binders(t.lean_params)
         args = _lean_args(t.lean_params)
         if t.impl == "python":
             call = f"GeneratedSpec.{t.name}_spec {args}"
-            if t.contract == "bool" and t.has_post:
+            if t.contract == "bool" and t_has_post:
                 prop = (
                     f"(∀ {binders}, {spec_mod}.{t.name}_pre {args} → {spec_mod}.{t.name}_post {args} ({call}))"
-                    if t.has_pre
+                    if t_has_pre
                     else f"(∀ {binders}, {spec_mod}.{t.name}_post {args} ({call}))"
                 )
                 checks.append(
@@ -676,25 +844,26 @@ def _render_lean_pbt(
         elif lean_impl_ready:
             call = f"Impl.{t.name} {args}"
             if t.body == "executable":
-                ref_call = f"{spec_mod}.{t.name}_spec {args}"
+                ref_mod = "GeneratedSpec" if (manifest.uses_python_files and not t.lean_only) else "Spec"
+                ref_call = f"{ref_mod}.{t.name}_spec {args}"
                 prop = (
                     f"(∀ {binders}, {spec_mod}.{t.name}_pre {args} → {call} = {ref_call})"
-                    if t.has_pre
+                    if t_has_pre
                     else f"(∀ {binders}, {call} = {ref_call})"
                 )
-                checks.append(f'    checkPropIO "{t.name}: Impl refines {spec_mod}"\n      {prop}')
-            elif t.contract == "bool" and t.has_post:
+                checks.append(f'    checkPropIO "{t.name}: Impl refines {ref_mod}"\n      {prop}')
+            elif t.contract == "bool" and t_has_post:
                 prop = (
                     f"(∀ {binders}, {spec_mod}.{t.name}_pre {args} → {spec_mod}.{t.name}_post {args} ({call}))"
-                    if t.has_pre
+                    if t_has_pre
                     else f"(∀ {binders}, {spec_mod}.{t.name}_post {args} ({call}))"
                 )
                 checks.append(f'    checkPropIO "{t.name}: Impl satisfies {spec_mod}_post"\n      {prop}')
-            elif not py_origin and t.oracle is not None and t.pbt_relation == "exact":
-                ora_call = f"{spec_mod}.{t.oracle}_spec {args}"
+            elif spec_mod == "Spec" and t.oracle is not None and t.pbt_relation == "exact":
+                ora_call = f"Spec.{t.oracle}_spec {args}"
                 prop = (
-                    f"(∀ {binders}, {spec_mod}.{t.name}_pre {args} → {call} = {ora_call})"
-                    if t.has_pre
+                    f"(∀ {binders}, Spec.{t.name}_pre {args} → {call} = {ora_call})"
+                    if t_has_pre
                     else f"(∀ {binders}, {call} = {ora_call})"
                 )
                 checks.append(
@@ -702,12 +871,16 @@ def _render_lean_pbt(
                 )
         else:
             # Step 0 (before Impl is written): fuzz executable Lean spec against decidable post
-            lean_ora = (t.name if t.body == "executable" else None) if py_origin else t.effective_oracle
-            if lean_ora is not None and t.contract == "bool" and t.has_post:
+            lean_ora = (
+                (t.name if t.body == "executable" else None)
+                if spec_mod == "GeneratedSpec"
+                else t.effective_oracle
+            )
+            if lean_ora is not None and t.contract == "bool" and t_has_post:
                 ora_call = f"{spec_mod}.{lean_ora}_spec {args}"
                 prop = (
                     f"(∀ {binders}, {spec_mod}.{t.name}_pre {args} → {spec_mod}.{t.name}_post {args} ({ora_call}))"
-                    if t.has_pre
+                    if t_has_pre
                     else f"(∀ {binders}, {spec_mod}.{t.name}_post {args} ({ora_call}))"
                 )
                 checks.append(
@@ -738,182 +911,221 @@ def _render_lean_pbt(
 
 
 def _render_python_pbt(manifest: ProjectManifest) -> str:
-    """Generate idiomatic `@given(...)` Hypothesis PBT suite in `pbt/test_spec_pbt.py`."""
+    """Generate a clean, readable Hypothesis PBT suite in `pbt/test_spec_pbt.py`."""
     pkg = manifest.safe_pkg_name
+    py_targets = [t for t in manifest.targets if not t.lean_only]
+    has_ffi = any(t.ffi for t in py_targets)
+    uses_step0_oracle = any(
+        (t.impl == "python" and t.oracle is not None) or (t.effective_oracle is not None)
+        for t in py_targets
+    )
+    uses_metadata = any(
+        not (t.impl == "python" and t.oracle is not None) and t.effective_oracle is None
+        for t in py_targets
+    )
+    uses_given = any(
+        bool(t.params)
+        and (
+            t.ffi
+            or (t.impl == "python" and t.oracle is not None)
+            or (t.effective_oracle is not None)
+        )
+        for t in py_targets
+    )
+    uses_rust_ffi_given = manifest.is_rust_project and any(
+        t.ffi and bool(t.params) for t in py_targets
+    )
+    uses_strategies_for_fn = any(
+        bool(t.params)
+        and (
+            (t.impl == "python" and t.oracle is not None)
+            or (t.effective_oracle is not None)
+            or (t.ffi and not manifest.is_rust_project)
+        )
+        for t in py_targets
+    )
+
+    pbt_imports = ["load_spec_module"]
+    if uses_given:
+        pbt_imports.append("DEFAULT_PBT_SETTINGS")
+    if uses_step0_oracle or has_ffi:
+        pbt_imports.extend(["assume_requires", "check_result"])
+    if uses_rust_ffi_given:
+        pbt_imports.extend(["ffi_strategy", "unpack_args"])
+    if has_ffi:
+        pbt_imports.append("replay_counterexamples")
+    if uses_strategies_for_fn:
+        pbt_imports.append("strategies_for_function")
+    pbt_imports = sorted(set(pbt_imports))
+
     lines: list[str] = [
         AUTOGEN_PY_HEADER,
-        '"""Auto-generated idiomatic Hypothesis PBT suite for `spec/spec.py` and compiled FFI `.so`.',
+        f'"""Auto-generated Hypothesis PBT suite for `{manifest.name}` (`spec/spec.py` and FFI drop-in).',
         "",
-        "Managed by `verleank sync`. Put domain-specific PBT, edge cases, and mutant checks in a",
-        "separate file `pbt/test_domain_pbt.py` (automatically discovered by `verleank pbt` / `audit`).",
+        "Managed by `verleank sync`. Put hand-written edge cases and domain tests in",
+        "`pbt/test_domain_pbt.py` (automatically discovered by `verleank pbt` / `audit`).",
         '"""',
         "",
         "from __future__ import annotations",
         "",
-        "import copy",
-        "import importlib.util",
-        "import os",
-        "import sys",
-        "from collections.abc import Callable",
-        "from pathlib import Path",
-        "from types import ModuleType",
-        "from typing import Any",
-        "",
-        "import pytest",
-        "from hypothesis import HealthCheck, assume, given, settings",
-        "",
-        "from pyspec.decorators import get_metadata",
-        "from pyspec.logic import Prop",
-        "from verleank.pbt import strategies_for_function",
-        "",
-        "PROJECT_DIR = Path(__file__).resolve().parent.parent",
-        "SPEC_PATH = PROJECT_DIR / 'spec' / 'spec.py'",
-        f"NATIVE_WRAPPER = PROJECT_DIR / 'dist' / '{pkg}_ffi.py'",
-        "_SETTINGS = settings(",
-        "    max_examples=80,",
-        "    derandomize=True,",
-        "    database=None,",
-        "    deadline=None,",
-        "    suppress_health_check=[HealthCheck.filter_too_much, HealthCheck.too_slow],",
-        ")",
-        "",
-        "",
-        "def _load_module(path: Path, mod_name: str) -> ModuleType:",
-        "    spec = importlib.util.spec_from_file_location(mod_name, path)",
-        "    assert spec is not None and spec.loader is not None, f'Cannot import {path}'",
-        "    mod = importlib.util.module_from_spec(spec)",
-        "    sys.modules[mod_name] = mod",
-        "    spec.loader.exec_module(mod)",
-        "    return mod",
-        "",
-        "",
-        f"SPEC_MOD = _load_module(SPEC_PATH, '_verleank_spec_{pkg}')",
-        "_NATIVE_MOD: ModuleType | None = None",
-        "",
-        "",
-        "def _native_fn(name: str) -> Callable[..., Any]:",
-        "    global _NATIVE_MOD",
-        "    if _NATIVE_MOD is None:",
-        f"        _NATIVE_MOD = _load_module(NATIVE_WRAPPER, '_verleank_native_{pkg}')",
-        "        if hasattr(_NATIVE_MOD, 'use_types'):",
-        "            _NATIVE_MOD.use_types(SPEC_MOD)",
-        "    return getattr(_NATIVE_MOD, name)",
-        "",
-        "",
-        "def _assume_requires(spec_fn: Callable[..., Any], args: tuple[Any, ...]) -> None:",
-        "    for clause in get_metadata(spec_fn).requires:",
-        "        verdict = clause.predicate(*copy.deepcopy(args))",
-        "        if isinstance(verdict, Prop):",
-        "            continue",
-        "        assume(bool(verdict))",
-        "",
-        "",
-        "def _assert_ensures(",
-        "    spec_fn: Callable[..., Any], args: tuple[Any, ...], res: Any, *, allow_prop: bool",
-        ") -> None:",
-        "    for idx, clause in enumerate(get_metadata(spec_fn).ensures):",
-        "        verdict = clause.predicate(*copy.deepcopy(args), res)",
-        "        if isinstance(verdict, Prop):",
-        "            assert allow_prop, f'Unexpected non-executable Prop clause #{idx} in bool contract'",
-        "            continue",
-        "        label = clause.label or f'ensures[{idx}]'",
-        "        assert bool(verdict), f'@ensures `{label}` failed for args={args!r}, result={res!r}'",
-        "",
-        "",
-        "def _status_tag(value: object) -> object:",
-        "    if isinstance(value, bool) or value is None:",
-        "        return value",
-        "    if isinstance(value, list):",
-        "        return (len(value) > 0, value[0] if value else None)",
-        "    return type(value)",
-        "",
-        "",
-        "def _ffi_disabled() -> bool:",
-        "    return (not NATIVE_WRAPPER.exists()) or os.environ.get('VERLEANK_TEST_FFI', '1') == '0'",
-        "",
     ]
+    if uses_step0_oracle:
+        lines.append("import copy")
+    if has_ffi:
+        lines.extend(["import os", "import sys"])
+    lines.extend(["from pathlib import Path", "from typing import Any", ""])
+    if has_ffi:
+        lines.append("import pytest")
+    if uses_given:
+        lines.append("from hypothesis import given")
+    if has_ffi or uses_given:
+        lines.append("")
+    if uses_metadata:
+        lines.append("from pyspec.decorators import get_metadata")
+    lines.append("from verleank.pbt import (")
+    for imp in pbt_imports:
+        lines.append(f"    {imp},")
+    lines.extend(
+        [
+            ")",
+            "",
+            "PROJECT_DIR = Path(__file__).resolve().parent.parent",
+            f'spec = load_spec_module(PROJECT_DIR, "{pkg}")',
+        ]
+    )
 
-    for t in manifest.targets:
+    if has_ffi:
+        lines.extend(
+            [
+                "",
+                f'_FFI_PATH = PROJECT_DIR / "dist" / "{pkg}_ffi.py"',
+                '_USE_FFI = _FFI_PATH.exists() and os.environ.get("VERLEANK_TEST_FFI", "1") != "0"',
+                "verified: Any = None",
+                "if _USE_FFI:",
+                '    sys.path.insert(0, str(PROJECT_DIR / "dist"))',
+                f"    import {pkg}_ffi as verified",
+                "",
+                '    if hasattr(verified, "use_types"):',
+                "        verified.use_types(spec)",
+                "",
+                "_SKIP_FFI = pytest.mark.skipif(",
+                "    verified is None,",
+                '    reason="Native FFI library not built (`verleank ffi`) or VERLEANK_TEST_FFI=0",',
+                ")",
+            ]
+        )
+
+    def _check_kwargs(
+        *,
+        allow_prop: bool,
+        oracle: str | None = None,
+        relation: str = "exact",
+        check_oracle_ensures: bool = False,
+    ) -> str:
+        kw: list[str] = []
+        if allow_prop:
+            kw.append("allow_prop=True")
+        if oracle is not None:
+            kw.append(f"oracle=spec.{oracle}")
+            if relation != "exact":
+                kw.append(f'relation="{relation}"')
+            if check_oracle_ensures:
+                kw.append("check_oracle_ensures=True")
+        return (", " + ", ".join(kw)) if kw else ""
+
+    for t in py_targets:
         ora = t.effective_oracle
-        pnames = [p for p, _ in t.params]
+        pnames = (
+            [p for p, _ in t.spec_lean_params]
+            if (manifest.is_rust_project and t.spec_lean_params)
+            else [p for p, _ in t.params]
+        )
         param_sig = ", ".join(f"{p}: Any" for p in pnames)
-        args_tuple = f"({pnames[0]},)" if len(pnames) == 1 else f"({', '.join(pnames)})"
-        allow_prop = "True" if t.contract == "prop" else "False"
+        call_args = ", ".join(pnames)
+        args_tuple = (
+            "()"
+            if not pnames
+            else (f"({pnames[0]},)" if len(pnames) == 1 else f"({call_args})")
+        )
+        args_var = "_args" if "args" in pnames else "args"
+        got_var = "_got" if "got" in pnames else "got"
+        allow_prop = t.contract == "prop"
 
         if t.impl == "python" and t.oracle is not None:
-            strat_call = f"strategies_for_function(SPEC_MOD.{t.name}, fallback_fn=SPEC_MOD.{t.oracle})"
+            strat_call = f"strategies_for_function(spec.{t.name}, fallback_fn=spec.{t.oracle})"
             lines.append("")
             if pnames:
-                lines.append("@_SETTINGS")
+                lines.append("@DEFAULT_PBT_SETTINGS")
                 lines.append(f"@given(**{strat_call})")
             lines.append(f"def test_step0_{t.name}_pbt({param_sig}) -> None:")
-            lines.append(f"    args = {args_tuple}")
-            lines.append(f"    _assume_requires(SPEC_MOD.{t.name}, args)")
-            lines.append(f"    res = SPEC_MOD.{t.name}(*copy.deepcopy(args))")
-            lines.append(f"    expected = SPEC_MOD.{t.oracle}(*copy.deepcopy(args))")
-            lines.append(f"    _assert_ensures(SPEC_MOD.{t.name}, args, res, allow_prop={allow_prop})")
-            lines.append(f"    _assert_ensures(SPEC_MOD.{t.name}, args, expected, allow_prop={allow_prop})")
-            if t.pbt_relation == "exact":
-                lines.append(
-                    "    assert res == expected, f'oracle mismatch for args={args!r}: py={res!r}, oracle={expected!r}'"
-                )
-            else:
-                lines.append(
-                    "    assert _status_tag(res) == _status_tag(expected), "
-                    "f'status mismatch for args={args!r}: py={res!r}, oracle={expected!r}'"
-                )
+            lines.append(f"    {args_var} = {args_tuple}")
+            lines.append(f"    assume_requires(spec.{t.name}, {args_var})")
+            lines.append(f"    {got_var} = spec.{t.name}(*copy.deepcopy({args_var}))")
+            ck = _check_kwargs(
+                allow_prop=allow_prop,
+                oracle=t.oracle,
+                relation=t.pbt_relation,
+                check_oracle_ensures=True,
+            )
+            lines.append(f"    check_result(spec.{t.name}, {args_var}, {got_var}{ck})")
         elif ora is not None:
             strat_call = (
-                f"strategies_for_function(SPEC_MOD.{ora}, fallback_fn=SPEC_MOD.{t.name})"
+                f"strategies_for_function(spec.{ora}, fallback_fn=spec.{t.name})"
                 if ora != t.name
-                else f"strategies_for_function(SPEC_MOD.{t.name})"
+                else f"strategies_for_function(spec.{t.name})"
             )
             lines.append("")
             if pnames:
-                lines.append("@_SETTINGS")
+                lines.append("@DEFAULT_PBT_SETTINGS")
                 lines.append(f"@given(**{strat_call})")
             lines.append(f"def test_step0_{t.name}_pbt({param_sig}) -> None:")
-            lines.append(f"    args = {args_tuple}")
-            lines.append(f"    _assume_requires(SPEC_MOD.{t.name}, args)")
-            lines.append(f"    res = SPEC_MOD.{ora}(*copy.deepcopy(args))")
-            lines.append(f"    _assert_ensures(SPEC_MOD.{t.name}, args, res, allow_prop={allow_prop})")
+            lines.append(f"    {args_var} = {args_tuple}")
+            lines.append(f"    assume_requires(spec.{t.name}, {args_var})")
+            lines.append(f"    {got_var} = spec.{ora}(*copy.deepcopy({args_var}))")
+            ck = _check_kwargs(allow_prop=allow_prop)
+            lines.append(f"    check_result(spec.{t.name}, {args_var}, {got_var}{ck})")
         else:
             lines.extend(
                 [
                     "",
                     f"def test_step0_{t.name}_contract_metadata() -> None:",
-                    f"    meta = get_metadata(SPEC_MOD.{t.name})",
-                    f"    assert len(meta.ensures) >= {1 if t.has_post else 0}",
+                    f"    assert len(get_metadata(spec.{t.name}).ensures) >= {1 if t.source_has_post else 0}",
                 ]
             )
 
         if t.ffi:
+            ck_ffi = _check_kwargs(
+                allow_prop=allow_prop,
+                oracle=ora,
+                relation=t.pbt_relation,
+            )
             lines.append("")
+            lines.append("@_SKIP_FFI")
+            if manifest.is_rust_project and pnames:
+                pnames_lit = ", ".join(repr(p) for p in pnames)
+                if len(pnames) == 1:
+                    pnames_lit += ","
+                unpack_lhs = f"{pnames[0]}," if len(pnames) == 1 else call_args
+                lines.append("@DEFAULT_PBT_SETTINGS")
+                lines.append(f'@given(ffi_strategy(PROJECT_DIR, "{t.name}", spec.{t.name}))')
+                lines.append(f"def test_ffi_{t.name}_binary_pbt(_raw: Any) -> None:")
+                lines.append(f"    {unpack_lhs} = unpack_args(_raw, ({pnames_lit}))")
+            else:
+                if pnames:
+                    lines.append("@DEFAULT_PBT_SETTINGS")
+                    lines.append(f"@given(**strategies_for_function(spec.{t.name}))")
+                lines.append(f"def test_ffi_{t.name}_binary_pbt({param_sig}) -> None:")
+            lines.append(f"    {args_var} = {args_tuple}")
+            lines.append(f"    assume_requires(spec.{t.name}, {args_var})")
+            lines.append(f"    {got_var} = verified.{t.name}({call_args})")
+            lines.append(f"    check_result(spec.{t.name}, {args_var}, {got_var}{ck_ffi})")
+
+            lines.append("")
+            lines.append("@_SKIP_FFI")
+            lines.append(f"def test_ffi_{t.name}_counterexamples() -> None:")
             lines.append(
-                "@pytest.mark.skipif(_ffi_disabled(), reason='Native FFI library not built or VERLEANK_TEST_FFI=0')"
+                f'    replay_counterexamples(PROJECT_DIR, "{t.name}", spec.{t.name}, verified.{t.name}{ck_ffi})'
             )
-            if pnames:
-                lines.append("@_SETTINGS")
-                lines.append(f"@given(**strategies_for_function(SPEC_MOD.{t.name}))")
-            lines.append(f"def test_ffi_{t.name}_binary_pbt({param_sig}) -> None:")
-            lines.append(f"    native_fn = _native_fn('{t.name}')")
-            lines.append(f"    args = {args_tuple}")
-            lines.append(f"    _assume_requires(SPEC_MOD.{t.name}, args)")
-            lines.append("    got = native_fn(*copy.deepcopy(args))")
-            lines.append(
-                f"    _assert_ensures(SPEC_MOD.{t.name}, args, got, allow_prop={allow_prop})"
-            )
-            if ora is not None:
-                lines.append(f"    expected = SPEC_MOD.{ora}(*copy.deepcopy(args))")
-                if t.pbt_relation == "exact":
-                    lines.append(
-                        "    assert got == expected, f'FFI mismatch for args={args!r}: native={got!r}, oracle={expected!r}'"
-                    )
-                else:
-                    lines.append(
-                        "    assert _status_tag(got) == _status_tag(expected), "
-                        "f'status mismatch for args={args!r}: native={got!r}, oracle={expected!r}'"
-                    )
 
     lines.append("")
     return "\n".join(lines)
@@ -937,27 +1149,15 @@ def _lean_sample_arg(lean_ty: str) -> str | None:
     return mapping.get(t)
 
 
-def _py_sample_arg(py_ty: str) -> str | None:
-    """Return a runnable Python literal for simple types, or None for custom ADTs."""
-    t = py_ty.strip()
-    mapping = {
-        "int": "3",
-        "nat": "3",
-        "bool": "True",
-        "str": '"hello"',
-        "list[int]": "[1, 2, 3]",
-        "list[nat]": "[1, 2, 3]",
-        "list[bool]": "[True, False]",
-    }
-    return mapping.get(t)
-
-
 def _render_lean_sandbox(manifest: ProjectManifest, *, impl_ready: bool) -> str:
     """Generate an interactive Lean 4 playground (`lean/Sandbox.lean`) importing verified `Impl`."""
-    py_origin = manifest.origin == "python"
-    spec_mod = "GeneratedSpec" if py_origin else "Spec"
+    uses_py = manifest.uses_python_files
     lean_impl_ready = impl_ready and manifest.needs_lean_impl
-    imports = [f"import {spec_mod}"]
+    imports: list[str] = []
+    if uses_py:
+        imports.append("import GeneratedSpec")
+    if manifest.has_user_locked_spec_lean:
+        imports.append("import Spec")
     if lean_impl_ready:
         imports.append("import Impl")
 
@@ -974,7 +1174,7 @@ def _render_lean_sandbox(manifest: ProjectManifest, *, impl_ready: bool) -> str:
         "-/",
         "",
     ]
-    if manifest.origin == "python":
+    if uses_py:
         if manifest.has_types:
             lines.append("open GeneratedTypes")
         lines.append("open GeneratedSpec")
@@ -986,11 +1186,12 @@ def _render_lean_sandbox(manifest: ProjectManifest, *, impl_ready: bool) -> str:
         sample_args = [_lean_sample_arg(ty) for _, ty in t.lean_params]
         param_desc = ", ".join(f"{n} : {ty}" for n, ty in t.lean_params)
         lines.append(f"-- Target `{t.name}` ({param_desc}) -> {t.lean_ret_type}")
-        lean_ora = (t.name if t.body == "executable" else None) if py_origin else t.effective_oracle
+        spec_mod = "Spec" if (manifest.spec_lang == "lean" or t.lean_only) else "GeneratedSpec"
+        lean_ora = (t.name if t.body == "executable" else None) if uses_py and not t.lean_only else t.effective_oracle
         if all(a is not None for a in sample_args):
             args_s = " ".join(str(a) for a in sample_args)
             if t.impl == "python":
-                lines.append(f"#eval {spec_mod}.{t.name}_spec {args_s}")
+                lines.append(f"#eval GeneratedSpec.{t.name}_spec {args_s}")
             else:
                 if lean_impl_ready:
                     lines.append(f"#eval Impl.{t.name} {args_s}")
@@ -1001,7 +1202,7 @@ def _render_lean_sandbox(manifest: ProjectManifest, *, impl_ready: bool) -> str:
         else:
             placeholders = " ".join(f"<{n}>" for n, _ in t.lean_params)
             if t.impl == "python":
-                lines.append(f"-- #eval {spec_mod}.{t.name}_spec {placeholders}")
+                lines.append(f"-- #eval GeneratedSpec.{t.name}_spec {placeholders}")
             else:
                 if lean_impl_ready:
                     lines.append(f"-- #eval Impl.{t.name} {placeholders}")
@@ -1014,113 +1215,326 @@ def _render_lean_sandbox(manifest: ProjectManifest, *, impl_ready: bool) -> str:
     return "\n".join(lines)
 
 
-def _render_python_sandbox(manifest: ProjectManifest) -> str:
-    """Generate an interactive Python playground (`sandbox.py`) importing spec, oracle & FFI `.so`."""
-    pkg = manifest.safe_pkg_name
-    py_origin = manifest.origin == "python"
-    ffi_targets = [t for t in manifest.targets if t.ffi]
+def _manifest_uses_numpy(manifest: ProjectManifest) -> bool:
+    if "numpy" in manifest.hunt_packages:
+        return True
+    if not manifest.is_rust_project:
+        return False
+    for t in manifest.targets:
+        if not t.ffi:
+            continue
+        for _, ty in t.params:
+            s = ty.strip()
+            if s.startswith("&[") or s.startswith("Vec<"):
+                return True
+        rt = t.ret_type.strip()
+        if rt.startswith("&[") or rt.startswith("Vec<"):
+            return True
+    return False
 
+
+_RUST_NP_DTYPES: dict[str, str] = {
+    "i64": "np.int64",
+    "i32": "np.int32",
+    "i16": "np.int16",
+    "i8": "np.int8",
+    "u64": "np.uint64",
+    "u32": "np.uint32",
+    "u16": "np.uint16",
+    "u8": "np.uint8",
+    "usize": "np.uintp",
+    "isize": "np.intp",
+    "bool": "np.bool_",
+}
+
+
+def _playground_sample_arg(name: str, ty: str, *, uses_numpy: bool) -> str | None:
+    """Return a friendly, runnable Python expression for a playground demo call."""
+    t = ty.strip()
+    clean_name = name.lstrip("_")
+    if t in ("int", "nat", "i64", "i32", "i16", "i8", "u64", "u32", "u16", "u8", "usize", "isize"):
+        if clean_name == "start":
+            return "0"
+        if clean_name == "stop":
+            return "10"
+        if clean_name == "step":
+            return "2"
+        if clean_name in ("max_len", "limit", "cap"):
+            return "16"
+        if clean_name == "num_vars":
+            return "2"
+        return "3"
+    if t == "bool":
+        return "True"
+    if t == "str":
+        return '"hello"'
+    if t == "list[int]" or t == "list[nat]":
+        if clean_name in ("flat_clauses", "dimacs"):
+            return "[1, 2, 0, -1, 2, 0]"
+        return "[1, 2, 3]"
+    if t == "list[bool]":
+        return "[True, False]"
+    elem: str | None = None
+    if t.startswith("&[") and t.endswith("]"):
+        elem = t[2:-1].strip()
+    elif t.startswith("Vec<") and t.endswith(">"):
+        elem = t[4:-1].strip()
+    if elem is not None and elem in _RUST_NP_DTYPES:
+        dtype = _RUST_NP_DTYPES[elem]
+        if elem == "bool":
+            return f"np.array([True, False, True], dtype={dtype})" if uses_numpy else "[True, False, True]"
+        vals = "[-1, 0, 5]" if (clean_name in ("indices", "idx", "idxs") and elem.startswith("i")) else "[10, 20, 30]"
+        return f"np.array({vals}, dtype={dtype})" if uses_numpy else vals
+    return None
+
+
+def render_playground_py(manifest: ProjectManifest, project_dir: Path | None = None) -> str:
+    """Generate a clean, interactive `playground.py` importing `<pkg>_ffi` and/or `spec` naturally."""
+    pkg = manifest.safe_pkg_name
+    uses_py = manifest.uses_python_files
+    ffi_targets = [t for t in manifest.targets if t.ffi]
+    has_ffi = bool(ffi_targets)
+    uses_numpy = _manifest_uses_numpy(manifest)
+    with_flags = " ".join(f"--with {p}" for p in manifest.hunt_packages)
+    if uses_numpy and "--with numpy" not in with_flags:
+        with_flags = f"{with_flags} --with numpy".strip()
+    run_prefix = f"uv run {with_flags} python" if with_flags else "uv run python"
+
+    py_callables: list[str] = []
+    if uses_py:
+        for t in manifest.targets:
+            if t.lean_only:
+                continue
+            if t.body == "executable" and t.name not in py_callables:
+                py_callables.append(t.name)
+            if t.oracle is not None and t.oracle not in py_callables:
+                py_callables.append(t.oracle)
+
+    need_spec = manifest.has_types or bool(py_callables) or (uses_py and not has_ffi)
+    ffi_optional = has_ffi and bool(py_callables)
+
+    rel_hint = "<project>"
+    if project_dir is not None:
+        try:
+            rel_hint = project_dir.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+        except ValueError:
+            rel_hint = str(project_dir)
+
+    if has_ffi and need_spec:
+        preloaded = "`verified` and `spec`"
+    elif has_ffi:
+        preloaded = "`verified`"
+    else:
+        preloaded = "`spec`"
+
+    title_suffix = " verified FFI" if (has_ffi and not py_callables) else ""
+    doc_suffix = " verified FFI drop-in" if (has_ffi and not py_callables) else ""
     lines: list[str] = [
         AUTOGEN_PY_HEADER,
-        f'"""Interactive Python sandbox for `{manifest.name}` (`verleank`).',
+        f'"""Interactive playground for `{manifest.name}`{doc_suffix}.',
         "",
-        "Run directly or drop into an interactive REPL with everything pre-loaded:",
-        "  uv run python <project>/sandbox.py",
-        "  uv run python -i <project>/sandbox.py",
+        f"Run directly or drop into an interactive REPL with {preloaded} pre-loaded:",
+        f"  {run_prefix} {rel_hint}/playground.py",
+        f"  {run_prefix} -i {rel_hint}/playground.py",
         "",
-        "Remove the `# verleank:autogen` header on line 1 to preserve your edits on `verleank sync`.",
+        "Remove `# verleank:autogen` on line 1 to preserve your edits across `verleank sync`/`ffi`.",
         '"""',
         "",
         "from __future__ import annotations",
         "",
-        "import importlib.util",
         "import sys",
         "from pathlib import Path",
-        "from types import ModuleType",
         "",
         "PROJECT_DIR = Path(__file__).resolve().parent",
-        f"VERLEANK_CORE_PY_DIR = Path({str((REPO_ROOT / 'core' / 'python').resolve())!r})",
-        f"VERLEANK_CLI_DIR = Path({str((REPO_ROOT / 'cli').resolve())!r})",
-        "for _p in (VERLEANK_CORE_PY_DIR, VERLEANK_CLI_DIR):",
-        "    if _p.is_dir() and str(_p) not in sys.path:",
-        "        sys.path.insert(0, str(_p))",
-        "",
-        "",
-        "def _load_optional(path: Path, mod_name: str) -> ModuleType | None:",
-        "    if not path.exists():",
-        "        return None",
-        "    spec = importlib.util.spec_from_file_location(mod_name, path)",
-        "    if spec is None or spec.loader is None:",
-        "        return None",
-        "    mod = importlib.util.module_from_spec(spec)",
-        "    sys.modules[mod_name] = mod",
-        "    spec.loader.exec_module(mod)",
-        "    return mod",
-        "",
-        "",
-        f"spec_mod = _load_optional(PROJECT_DIR / 'spec' / 'spec.py', '_verleank_sandbox_spec_{pkg}')",
-        f"ffi_mod = _load_optional(PROJECT_DIR / 'dist' / '{pkg}_ffi.py', '_verleank_sandbox_ffi_{pkg}')",
-        "if spec_mod is not None and ffi_mod is not None and hasattr(ffi_mod, 'use_types'):",
-        "    ffi_mod.use_types(spec_mod)",
-        "",
     ]
+    if has_ffi:
+        lines.append('sys.path.insert(0, str(PROJECT_DIR / "dist"))')
+    if need_spec:
+        lines.extend(
+            [
+                f"VERLEANK_CORE_PY = Path({str((REPO_ROOT / 'core' / 'python').resolve())!r})",
+                "if VERLEANK_CORE_PY.is_dir() and str(VERLEANK_CORE_PY) not in sys.path:",
+                "    sys.path.insert(0, str(VERLEANK_CORE_PY))",
+                'sys.path.insert(0, str(PROJECT_DIR / "spec"))',
+            ]
+        )
+    lines.append("")
+    if uses_numpy:
+        lines.append("import numpy as np")
+    if need_spec:
+        if manifest.has_types and py_callables:
+            spec_comment = "Python spec/oracles and custom ADT definitions from spec/spec.py"
+        elif manifest.has_types:
+            spec_comment = "custom ADT definitions from spec/spec.py"
+        else:
+            spec_comment = "Python spec/oracles from spec/spec.py"
+        lines.append(f"import spec  # {spec_comment}")
+    if uses_numpy or need_spec:
+        lines.append("")
 
-    # Bind available executable targets & oracles as convenient top-level names
-    exported_py: list[str] = []
-    if py_origin:
-        for t in manifest.targets:
-            if t.body == "executable" and t.name not in exported_py:
-                exported_py.append(t.name)
-            if t.oracle is not None and t.oracle not in exported_py:
-                exported_py.append(t.oracle)
-        for fn_name in exported_py:
-            lines.append(
-                f"{fn_name} = getattr(spec_mod, '{fn_name}', None) if spec_mod is not None else None"
+    if has_ffi:
+        if ffi_optional:
+            lines.extend(
+                [
+                    "try:",
+                    f"    import {pkg}_ffi as verified",
+                    "except ModuleNotFoundError as exc:",
+                    f'    if exc.name != "{pkg}_ffi":',
+                    "        raise",
+                    "    verified = None",
+                ]
             )
-    if ffi_targets:
-        for t in ffi_targets:
-            lines.append(
-                f"ffi_{t.name} = getattr(ffi_mod, '{t.name}', None) if ffi_mod is not None else None"
+            if manifest.has_types:
+                lines.extend(
+                    [
+                        "",
+                        'if verified is not None and hasattr(verified, "use_types"):',
+                        "    verified.use_types(spec)",
+                    ]
+                )
+        else:
+            lines.extend(
+                [
+                    "try:",
+                    f"    import {pkg}_ffi as verified",
+                    "except ModuleNotFoundError as exc:",
+                    f'    if exc.name == "{pkg}_ffi":',
+                    "        raise SystemExit(",
+                    '            "Compiled FFI drop-in not found in `dist/`. Build it first with:\\n"',
+                    '            f"  verleank ffi {PROJECT_DIR}"',
+                    "        ) from exc",
+                    "    raise",
+                ]
             )
+            if manifest.has_types:
+                lines.extend(
+                    [
+                        "",
+                        'if hasattr(verified, "use_types"):',
+                        "    verified.use_types(spec)",
+                    ]
+                )
 
+    target_names_csv = ", ".join(t.name for t in ffi_targets) if ffi_targets else "(none)"
+    py_names_csv = ", ".join(py_callables)
     lines.extend(
         [
             "",
             "",
             "def main() -> None:",
-            f"    print('=== verleank Sandbox: {manifest.name} ===')",
-            "    print('  spec_mod (Python spec/oracle):', 'loaded' if spec_mod is not None else 'not present')",
-            "    print('  ffi_mod  (compiled Lean .so) :', 'loaded' if ffi_mod is not None else 'not built yet (run `verleank ffi`)')",
+            f'    print("=== {manifest.name}{title_suffix} playground ===")',
         ]
     )
-    if exported_py:
-        lines.append(f"    print('  Python callables             :', {', '.join(repr(x) for x in exported_py)})")
-    if ffi_targets:
-        lines.append(
-            f"    print('  Native FFI callables         :', {', '.join(repr('ffi_' + t.name) for t in ffi_targets)})"
+    if py_callables:
+        lines.append('    print("Python spec:     ", spec.__file__)')
+        lines.append(f'    print("Python callables: {py_names_csv}")')
+        if has_ffi:
+            lines.extend(
+                [
+                    "    if verified is not None:",
+                    '        print("Verified FFI:    ", verified.__file__)',
+                    f'        print("FFI targets:      {target_names_csv}\\n")',
+                    "    else:",
+                    '        print(f"Verified FFI:     not built yet (run `verleank ffi {PROJECT_DIR}`)\\n")',
+                ]
+            )
+        else:
+            lines.append("    print()")
+    elif has_ffi:
+        lines.extend(
+            [
+                '    print("Drop-in module:", verified.__file__)',
+                f'    print("Targets: {target_names_csv}\\n")',
+            ]
         )
-    lines.append("")
+    else:
+        lines.append('    print("Python spec:", spec.__file__, "\\n")')
 
-    for t in manifest.targets:
-        sample_args = [_py_sample_arg(ty) for _, ty in t.params]
-        can_run = all(a is not None for a in sample_args)
-        args_s = ", ".join(str(a) for a in sample_args) if can_run else ", ".join(f"<{n}>" for n, _ in t.params)
-        ora = t.effective_oracle
-        if py_origin and ora is not None:
+    lines.extend(["", "    # Quick demo calls"])
+
+    demo_targets = [t for t in manifest.targets if not t.lean_only] if uses_py else ffi_targets
+    for t in demo_targets:
+        samples = [_playground_sample_arg(n, ty, uses_numpy=uses_numpy) for n, ty in t.params]
+        can_run = all(s is not None for s in samples)
+        args_expr = ", ".join(str(s) for s in samples) if can_run else ""
+        placeholders = ", ".join(f"<{n}: {ty}>" for n, ty in t.params)
+        ora = t.effective_oracle if uses_py else None
+
+        if ora is not None:
             if can_run:
-                lines.append(f"    if {ora} is not None:")
-                lines.append(f"        print('  [python] {ora}({args_s}) =', {ora}({args_s}))")
+                lines.append(
+                    f'    print("[python] spec.{ora}({args_expr}) ->", spec.{ora}({args_expr}))'
+                )
             else:
-                lines.append(f"    # Example (Python): print({ora}({args_s}))")
+                lines.append(
+                    f"    # Example (Python; construct custom ADT from `spec`): spec.{ora}({placeholders})"
+                )
+
         if t.ffi:
             if can_run:
-                lines.append(f"    if ffi_{t.name} is not None:")
-                lines.append(f"        print('  [ffi]    ffi_{t.name}({args_s}) =', ffi_{t.name}({args_s}))")
+                call_expr = f"verified.{t.name}({args_expr})"
+                prefix = "[ffi]    " if py_callables else ""
+                indent = "        " if ffi_optional else "    "
+                if ffi_optional:
+                    lines.append("    if verified is not None:")
+                if t.has_pre:
+                    lines.extend(
+                        [
+                            f"{indent}try:",
+                            f'{indent}    print("{prefix}{t.name}({args_expr}) ->", {call_expr})',
+                            f"{indent}except ValueError as exc:",
+                            f'{indent}    print("{prefix}{t.name}({args_expr}) -> precondition rejected:", exc)',
+                        ]
+                    )
+                else:
+                    lines.append(f'{indent}print("{prefix}{t.name}({args_expr}) ->", {call_expr})')
             else:
-                lines.append(f"    # Example (FFI):    print(ffi_{t.name}({args_s}))")
+                label = "verified FFI; construct custom ADT from `spec`" if py_callables else "construct custom ADT from `spec`"
+                lines.append(f"    # Example ({label}): verified.{t.name}({placeholders})")
 
-    lines.extend(["", "", "if __name__ == '__main__':", "    main()", ""])
+    if project_dir is not None and has_ffi:
+        ffi_names = {t.name for t in ffi_targets}
+        ces = [ce for ce in load_counterexamples(project_dir) if ce.target in ffi_names]
+        if ces:
+            indent = "        " if ffi_optional else "    "
+            lines.append("")
+            if ffi_optional:
+                lines.append("    if verified is not None:")
+            lines.extend(
+                [
+                    f"{indent}# Saved bug-hunt counterexamples (verified drop-in passes where the SUT failed)",
+                    f'{indent}print("\\n--- Counterexamples from pbt/counterexamples.json ---")',
+                ]
+            )
+            for ce in ces:
+                lib_tag = ce.library or "SUT"
+                args_repr = ", ".join(repr(a) for a in ce.args)
+                desc = f"[{ce.target}] {lib_tag} failed ({ce.kind}): {ce.sut_outcome}"
+                lines.append(f"{indent}print({f'  {desc}'!r})")
+                lines.append(
+                    f"{indent}print({f'    verified.{ce.target}({args_repr}) ->'!r}, verified.{ce.target}({args_repr}))"
+                )
+
+    lines.extend(
+        [
+            "",
+            "    # --- Try your own inputs below (or run with `-i` for an interactive REPL) ---",
+            "",
+            "",
+            'if __name__ == "__main__":',
+            "    main()",
+            "",
+        ]
+    )
     return "\n".join(lines)
+
+
+def _remove_legacy_sandbox_py(proj_dir: Path) -> None:
+    """Remove obsolete autogenerated `sandbox.py` (preserving user-edited files)."""
+    legacy = proj_dir / "sandbox.py"
+    if legacy.exists() and has_scaffold_marker(legacy.read_text(encoding="utf-8"), AUTOGEN_PY_HEADER):
+        _set_writable(legacy)
+        legacy.unlink()
 
 
 @dataclass
@@ -1176,31 +1590,38 @@ def resolve_transpiler_backend(
 def init_project(
     project_dir: Path,
     *,
-    origin: OriginKind = "python",
+    spec_lang: SpecLang = "python",
+    impl_lang: ImplLang = "lean",
+    spec_mode: SpecMode | None = None,
     name: str | None = None,
-    idiomatic_spec: bool | None = None,
     transpiler: TranspilerMode = "python",
     force: bool = False,
     repo_lean_dir: Path = REPO_LEAN_DIR,
-    spec_source: SpecSource | None = None,
     lock_impl: bool = False,
     aeneas_dir: str | None = None,
 ) -> ProjectManifest:
     """Create a fresh verleank project workspace with clean ownership layout."""
-    if origin == "rust":
+    resolved_mode = validate_project_config(spec_lang, impl_lang, spec_mode)
+    if impl_lang == "rust":
         # Optional Rust + Aeneas frontend (lazy import keeps Python/Lean workflows independent).
         from verleank.rust_scaffold import init_rust_project
 
         return init_rust_project(
             project_dir,
             name=name,
-            spec_source=spec_source if spec_source is not None else "lean",
+            spec_lang=spec_lang,
+            spec_mode=resolved_mode,
+            transpiler=transpiler,
             lock_impl=lock_impl,
             aeneas_dir=aeneas_dir,
             force=force,
         )
-    if spec_source is not None or lock_impl or aeneas_dir is not None:
-        raise ValueError("`--spec`, `--lock-impl`, and `--aeneas-dir` require `--from rust`.")
+    if aeneas_dir is not None:
+        raise ValueError("`--aeneas-dir` requires `--impl rust`.")
+    if impl_lang == "python" and lock_impl:
+        raise ValueError("`--lock-impl` is unnecessary with `--impl python` (`spec/spec.py` is already locked).")
+    if transpiler != "python" and not (spec_lang == "python" or impl_lang == "python"):
+        raise ValueError("`--transpiler` only applies when Python (`spec/spec.py`) is used.")
     proj_dir = project_dir.resolve()
     if manifest_path(proj_dir).exists() and not force:
         raise FileExistsError(
@@ -1208,13 +1629,13 @@ def init_project(
         )
 
     proj_name = name or proj_dir.name
-    use_idiomatic = (origin == "python") if idiomatic_spec is None else idiomatic_spec
-
     manifest = ProjectManifest(
         name=proj_name,
-        origin=origin,
-        idiomatic_spec=use_idiomatic,
+        spec_lang=spec_lang,
+        impl_lang=impl_lang,
+        spec_mode=resolved_mode,
         transpiler=transpiler,
+        lock_impl=lock_impl,
     )
 
     proj_dir.mkdir(parents=True, exist_ok=True)
@@ -1228,17 +1649,43 @@ def init_project(
         encoding="utf-8",
     )
 
-    if origin == "python":
+    if manifest.uses_python_files:
         (proj_dir / "spec").mkdir(parents=True, exist_ok=True)
         (proj_dir / "pbt").mkdir(parents=True, exist_ok=True)
         spec_file = proj_dir / "spec" / "spec.py"
         if force or not spec_file.exists():
-            spec_file.write_text(_STARTER_PYTHON_SPEC.format(name=proj_name), encoding="utf-8")
-    else:
+            if impl_lang == "python" and spec_lang == "lean":
+                starter_py = _STARTER_PYTHON_IMPL_ONLY_SPEC
+            elif impl_lang == "python":
+                starter_py = _STARTER_PYTHON_EXEC_SPEC
+            else:
+                starter_py = _STARTER_PYTHON_SPEC
+            spec_file.write_text(starter_py.format(name=proj_name), encoding="utf-8")
+
+    if manifest.has_user_locked_spec_lean:
         lean_spec = lean_dir / "Spec.lean"
         if force or not lean_spec.exists():
             _set_writable(lean_spec)
-            lean_spec.write_text(_STARTER_LEAN_SPEC.format(name=proj_name), encoding="utf-8")
+            if impl_lang == "python":
+                starter_lean = _STARTER_EXTEND_TRISUM_LEAN_SPEC
+            elif resolved_mode == "extend":
+                starter_lean = _STARTER_EXTEND_ISQRT_LEAN_SPEC
+            else:
+                starter_lean = _STARTER_LEAN_SPEC
+            lean_spec.write_text(starter_lean.format(name=proj_name), encoding="utf-8")
+
+    if lock_impl and impl_lang == "lean":
+        lean_impl = lean_dir / "Impl.lean"
+        if force or not lean_impl.exists():
+            _set_writable(lean_impl)
+            if spec_lang == "lean":
+                ty, body = "Nat", "Nat.sqrt n"
+            else:
+                ty, body = "Int", "Int.ofNat (Nat.sqrt n.toNat)"
+            lean_impl.write_text(
+                _STARTER_LOCKED_LEAN_IMPL.format(name=proj_name, ty=ty, body=body),
+                encoding="utf-8",
+            )
 
     save_manifest(proj_dir, manifest)
     return manifest
@@ -1250,29 +1697,42 @@ def sync_project(
     run_stage1: bool = True,
     compile_lean: bool = True,
     transpiler: TranspilerMode | None = None,
+    spec_mode: SpecMode | None = None,
     repo_lean_dir: Path = REPO_LEAN_DIR,
     aeneas_dir: str | None = None,
 ) -> SyncReport:
     """Analyze user spec, generate locked Lean spec/challenge, PBT scaffolds, locks & prompt."""
     proj_dir = project_dir.resolve()
     existing = load_manifest(proj_dir)
+    if spec_mode is not None:
+        resolved_mode = validate_project_config(existing.spec_lang, existing.impl_lang, spec_mode)
+        existing.spec_mode = resolved_mode
     if existing.is_rust_project:
         from verleank.rust_scaffold import sync_rust_project
 
-        return sync_rust_project(proj_dir, aeneas_dir=aeneas_dir)
+        return sync_rust_project(
+            proj_dir,
+            aeneas_dir=aeneas_dir,
+            run_stage1=run_stage1,
+            transpiler=transpiler,
+            spec_mode=spec_mode,
+        )
     if aeneas_dir is not None:
-        raise ValueError("`--aeneas-dir` only applies to Rust + Aeneas projects (`--from rust`).")
+        raise ValueError("`--aeneas-dir` only applies to Rust + Aeneas projects (`--impl rust`).")
     lean_dir = proj_dir / "lean"
     transpiler_mode: TranspilerMode = transpiler if transpiler is not None else existing.transpiler
+    lake_bin = shutil.which("lake")
 
-    if existing.origin == "python":
+    if existing.uses_python_files:
         spec_py = proj_dir / "spec" / "spec.py"
         if not spec_py.exists():
             raise FileNotFoundError(f"Missing Python spec: {spec_py}")
         analysis: AnalysisResult = analyze_python_spec(
             spec_py,
             project_name=existing.name,
-            idiomatic_spec=existing.idiomatic_spec,
+            spec_lang=existing.spec_lang,
+            impl_lang=existing.impl_lang,
+            spec_mode=existing.effective_spec_mode,
             existing_manifest=existing,
             run_stage1=run_stage1,
         )
@@ -1299,6 +1759,41 @@ def sync_project(
             types_path.unlink()
         gen_path = lean_dir / "GeneratedSpec.lean"
         _write_locked(gen_path, split.spec_lean)
+
+        # Ensure lakefile exists & build GeneratedSpec first when locked Spec.lean may import it
+        if not (lean_dir / "lean-toolchain").exists():
+            _setup_lean_toolchain(lean_dir, repo_lean_dir=repo_lean_dir)
+        if manifest.has_user_locked_spec_lean:
+            spec_lean = lean_dir / "Spec.lean"
+            if not spec_lean.exists():
+                raise FileNotFoundError(
+                    f"Missing locked Lean spec `{spec_lean}` (required for `{manifest.mode_summary}`)."
+                )
+            _set_writable(spec_lean)
+            (lean_dir / "lakefile.toml").write_text(
+                _render_lakefile(manifest, lean_dir, repo_lean_dir=repo_lean_dir),
+                encoding="utf-8",
+            )
+            if compile_lean and lake_bin is not None:
+                pre_mods = [*(["GeneratedTypes"] if manifest.has_types else []), "GeneratedSpec"]
+                pre_proc = subprocess.run(
+                    [lake_bin, "build", *pre_mods],
+                    cwd=lean_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    check=False,
+                )
+                if pre_proc.returncode != 0:
+                    raise RuntimeError(
+                        f"`lake build {' '.join(pre_mods)}` failed during `verleank sync`:\n"
+                        f"{pre_proc.stdout}\n{pre_proc.stderr}"
+                    )
+            analysis = merge_lean_spec_extension(
+                analysis, spec_lean, use_lean=compile_lean
+            )
+            manifest = analysis.manifest
+            manifest.transpiler = transpiler_mode
     else:
         spec_lean = lean_dir / "Spec.lean"
         analysis = analyze_lean_spec(
@@ -1309,6 +1804,14 @@ def sync_project(
         )
         manifest = analysis.manifest
         manifest.has_types = False
+
+    if manifest.lock_impl and manifest.needs_lean_impl:
+        impl_path = lean_dir / "Impl.lean"
+        if not impl_path.exists():
+            raise FileNotFoundError(
+                f"Missing locked implementation `{impl_path}` (required by `--lock-impl`)."
+            )
+        _set_writable(impl_path)
 
     # Refresh lakefile.toml (referencing `verleank` / `plausible` via Lake path deps)
     if not (lean_dir / "lean-toolchain").exists():
@@ -1333,26 +1836,26 @@ def sync_project(
     _write_locked(lean_dir / "comparator.json", json.dumps(cmp_cfg, indent=2) + "\n")
 
     # Generate agent starter stubs ONLY if missing or still marked placeholder
-    if manifest.origin == "python" and manifest.idiomatic_spec:
+    if manifest.is_idiomatic:
         _write_if_missing_or_marker(
             lean_dir / "Spec.lean", _render_idiomatic_spec_stub(manifest), PLACEHOLDER_MARKER
         )
-        if manifest.needs_spec_equiv:
-            _write_if_missing_or_marker(
-                lean_dir / "SpecEquiv.lean", _render_spec_equiv_stub(manifest), PLACEHOLDER_MARKER
-            )
-        else:
-            equiv_stub_path = lean_dir / "SpecEquiv.lean"
-            if equiv_stub_path.exists() and has_scaffold_marker(
-                equiv_stub_path.read_text(encoding="utf-8"), PLACEHOLDER_MARKER
-            ):
-                _set_writable(equiv_stub_path)
-                equiv_stub_path.unlink()
-    if manifest.needs_lean_impl:
+    if manifest.needs_spec_equiv:
+        _write_if_missing_or_marker(
+            lean_dir / "SpecEquiv.lean", _render_spec_equiv_stub(manifest), PLACEHOLDER_MARKER
+        )
+    else:
+        equiv_stub_path = lean_dir / "SpecEquiv.lean"
+        if equiv_stub_path.exists() and has_scaffold_marker(
+            equiv_stub_path.read_text(encoding="utf-8"), PLACEHOLDER_MARKER
+        ):
+            _set_writable(equiv_stub_path)
+            equiv_stub_path.unlink()
+    if manifest.needs_lean_impl and not manifest.lock_impl:
         _write_if_missing_or_marker(
             lean_dir / "Impl.lean", _render_impl_stub(manifest), PLACEHOLDER_MARKER
         )
-    else:
+    elif not manifest.needs_lean_impl:
         impl_stub_path = lean_dir / "Impl.lean"
         if impl_stub_path.exists() and has_scaffold_marker(
             impl_stub_path.read_text(encoding="utf-8"), PLACEHOLDER_MARKER
@@ -1380,7 +1883,7 @@ def sync_project(
         _render_lean_pbt(manifest, impl_ready=impl_ready, include_domain=True),
         AUTOGEN_LEAN_HEADER,
     )
-    if manifest.origin == "python":
+    if manifest.uses_python_files:
         _write_if_missing_or_marker(
             proj_dir / "pbt" / "test_spec_pbt.py",
             _render_python_pbt(manifest),
@@ -1393,23 +1896,31 @@ def sync_project(
         _render_lean_sandbox(manifest, impl_ready=impl_ready),
         AUTOGEN_LEAN_HEADER,
     )
-    _write_if_missing_or_marker(
-        proj_dir / "sandbox.py",
-        _render_python_sandbox(manifest),
-        AUTOGEN_PY_HEADER,
-    )
+    _remove_legacy_sandbox_py(proj_dir)
+    if any(t.ffi for t in manifest.targets) or manifest.uses_python_files:
+        _write_if_missing_or_marker(
+            proj_dir / "playground.py",
+            render_playground_py(manifest, proj_dir),
+            AUTOGEN_PY_HEADER,
+        )
 
     locked_files: dict[str, str] = {
         "lean/Challenge.lean": sha256_file(challenge_path),
         "lean/comparator.json": sha256_file(lean_dir / "comparator.json"),
     }
-    if manifest.origin == "python":
+    if manifest.uses_python_files:
         locked_files["spec/spec.py"] = sha256_file(proj_dir / "spec" / "spec.py")
         if manifest.has_types:
             locked_files["lean/GeneratedTypes.lean"] = sha256_file(lean_dir / "GeneratedTypes.lean")
         locked_files["lean/GeneratedSpec.lean"] = sha256_file(lean_dir / "GeneratedSpec.lean")
-    else:
+    if manifest.has_user_locked_spec_lean:
         locked_files["lean/Spec.lean"] = sha256_file(lean_dir / "Spec.lean")
+    if manifest.lock_impl and manifest.needs_lean_impl:
+        locked_files["lean/Impl.lean"] = sha256_file(lean_dir / "Impl.lean")
+    if manifest.bench_lock:
+        for brel in ("pbt/bench.py", "pbt/sut.py"):
+            if (proj_dir / brel).exists():
+                locked_files[brel] = sha256_file(proj_dir / brel)
 
     # Preserve any existing FFI build hashes if present
     prev_ffi_hash: str | None = None
@@ -1438,15 +1949,17 @@ def sync_project(
 
     # Optionally compile the ground-truth Lean spec immediately when `lake` is available
     lean_checked = False
-    lake_bin = shutil.which("lake")
     if compile_lean and lake_bin is not None:
         target_mods: list[str] = []
-        if manifest.origin == "python":
+        if manifest.uses_python_files:
             if manifest.has_types:
                 target_mods.append("GeneratedTypes")
             target_mods.append("GeneratedSpec")
-        else:
+        if manifest.has_user_locked_spec_lean:
             target_mods.append("Spec")
+        if manifest.lock_impl and manifest.needs_lean_impl:
+            target_mods.append("Impl")
+        target_mods.append("Challenge")
         proc = subprocess.run(
             [lake_bin, "build", *target_mods],
             cwd=lean_dir,
@@ -1465,7 +1978,7 @@ def sync_project(
         analysis.notes.append("`lake` not found on PATH; skipped Lean spec compilation during sync.")
 
     # Ensure owner write bit on user's spec file stays untouched while locks remain intact
-    if manifest.origin == "lean":
+    if manifest.has_user_locked_spec_lean:
         os.chmod(lean_dir / "Spec.lean", stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
 
     return SyncReport(

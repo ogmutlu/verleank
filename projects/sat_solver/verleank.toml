@@ -1,8 +1,9 @@
 # verleank project manifest — updated by `verleank sync`
 [project]
 name = "sat_solver"
-origin = "python"
-idiomatic_spec = true
+spec = "python"
+impl = "lean"
+spec_mode = "idiomatic"
 transpiler = "native"
 has_types = true
 lean_pkg_name = "sat_solver"
@@ -19,7 +20,6 @@ ret_type = "SatResult"
 lean_params = [["cnf", "CNF"]]
 lean_ret_type = "SatResult"
 impl = "lean"
-lean_spec = false
 oracle = "brute_force_sat"
 pbt_relation = "contract_and_status"
 ffi = true
@@ -37,7 +37,6 @@ ret_type = "list[int]"
 lean_params = [["num_vars", "Int"], ["dimacs", "Array (Int)"]]
 lean_ret_type = "Array (Int)"
 impl = "lean"
-lean_spec = false
 oracle = "brute_force_dimacs"
 pbt_relation = "contract_and_status"
 ffi = true

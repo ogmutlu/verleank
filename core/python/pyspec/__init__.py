@@ -3,7 +3,6 @@
 from pyspec.decorators import (
     ensures,
     inductive,
-    lean_spec,
     oracle,
     requires,
     rule,
@@ -53,7 +52,6 @@ __all__ = [
     "spec",
     "inductive",
     "rule",
-    "lean_spec",
     "oracle",
     "strategy",
     "target",

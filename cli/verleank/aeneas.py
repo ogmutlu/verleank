@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-CORE_LEAN_TOOLCHAIN = REPO_ROOT / "core" / "lean" / "lean-toolchain"
+CORE_LEAN_DIR = REPO_ROOT / "core" / "lean"
+CORE_LEAN_TOOLCHAIN = CORE_LEAN_DIR / "lean-toolchain"
 
 # Rust sources whose Lean translation is locked by `verleank sync` (relative to the crate root).
 LOCKED_RUST_SOURCES: tuple[str, ...] = ("src/types.rs", "src/spec.rs")
@@ -696,18 +697,43 @@ def render_aeneas_lakefile(
     *,
     aeneas_path: str,
     with_spec: bool,
+    verleank_path: str = "",
+    with_types: bool = False,
+    with_spec_equiv: bool = False,
+    with_time: bool = False,
 ) -> str:
     """Render `lean/lakefile.toml` for a Rust + Aeneas project."""
-    libs = [namespace, *(["Spec"] if with_spec else []), "Challenge", "Proof"]
+    libs = [namespace]
+    if verleank_path:
+        if with_types:
+            libs.append("GeneratedTypes")
+        libs.extend(["GeneratedSpec", "RustBridge"])
+    if with_spec:
+        libs.append("Spec")
+    if with_spec_equiv:
+        libs.append("SpecEquiv")
+    if with_time:
+        libs.extend(["TimeM", "TimedFuns"])
+    libs.extend(["Challenge", "Proof"])
+    default_targets = '["SpecEquiv", "Proof"]' if with_spec_equiv else '["Proof"]'
     parts: list[str] = [
         f'name = "{pkg_name}"',
         'version = "0.1.0"',
-        'defaultTargets = ["Proof"]',
+        f"defaultTargets = {default_targets}",
         "",
         "[[require]]",
         'name = "aeneas"',
         f'path = "{aeneas_path}"',
     ]
+    if verleank_path:
+        parts.extend(
+            [
+                "",
+                "[[require]]",
+                'name = "verleank"',
+                f'path = "{verleank_path}"',
+            ]
+        )
     for lib in libs:
         parts.extend(["", "[[lean_lib]]", f'name = "{lib}"'])
         if lib == namespace:
@@ -723,8 +749,9 @@ def render_aeneas_lake_manifest(
     *,
     aeneas_path: str,
     packages_base: str,
+    verleank_path: str = "",
 ) -> str:
-    """Render `lean/lake-manifest.json` pinning Aeneas and its dependencies as local path packages.
+    """Render `lean/lake-manifest.json` pinning Aeneas (and optionally `verleank`) as local path packages.
 
     Every package (Mathlib, Batteries, ...) already materialized under the Aeneas checkout is
     listed as a `path` entry, so Lake never invokes git, never runs Mathlib's cache hook, and
@@ -742,6 +769,18 @@ def render_aeneas_lake_manifest(
             "configFile": "lakefile.lean",
         }
     ]
+    if verleank_path:
+        packages.append(
+            {
+                "type": "path",
+                "scope": "",
+                "name": "verleank",
+                "manifestFile": "lake-manifest.json",
+                "inherited": False,
+                "dir": verleank_path,
+                "configFile": "lakefile.toml",
+            }
+        )
     for pkg in base.get("packages", []):
         name = str(pkg["name"])
         packages.append(
@@ -772,13 +811,27 @@ def write_aeneas_lake_config(
     toolchain: AeneasToolchain,
     *,
     with_spec: bool,
+    with_python_spec: bool = False,
+    with_types: bool = False,
+    with_spec_equiv: bool = False,
+    with_time: bool = False,
 ) -> None:
     """(Re)write `lean-toolchain`, `lakefile.toml`, and `lake-manifest.json` for the project."""
     lean_dir.mkdir(parents=True, exist_ok=True)
     (lean_dir / "lean-toolchain").write_text(toolchain.lean_toolchain + "\n", encoding="utf-8")
     aeneas_path = lake_dep_path(toolchain.lean_dir, lean_dir)
+    verleank_path = lake_dep_path(CORE_LEAN_DIR, lean_dir) if with_python_spec else ""
     (lean_dir / "lakefile.toml").write_text(
-        render_aeneas_lakefile(pkg_name, namespace, aeneas_path=aeneas_path, with_spec=with_spec),
+        render_aeneas_lakefile(
+            pkg_name,
+            namespace,
+            aeneas_path=aeneas_path,
+            with_spec=with_spec,
+            verleank_path=verleank_path,
+            with_types=with_types,
+            with_spec_equiv=with_spec_equiv,
+            with_time=with_time,
+        ),
         encoding="utf-8",
     )
     (lean_dir / "lake-manifest.json").write_text(
@@ -787,6 +840,7 @@ def write_aeneas_lake_config(
             toolchain,
             aeneas_path=aeneas_path,
             packages_base=f"{aeneas_path}/.lake/packages",
+            verleank_path=verleank_path,
         ),
         encoding="utf-8",
     )
@@ -842,8 +896,44 @@ def _stage_tree(src: Path, dst: Path, *, skip_nested_packages: bool) -> None:
             os.utime(d, ns=(st.st_atime_ns, st.st_mtime_ns))
 
 
-def stage_aeneas_packages(toolchain: AeneasToolchain, packages_dir: Path) -> None:
-    """Materialize `.lake/packages/{aeneas,mathlib,...}` for a self-contained `bwrap` workspace.
+def _stage_verleank_speccore(dst_pkg_dir: Path) -> None:
+    """Stage a minimal zero-git `verleank` (`SpecCore`-only) package for Rust `--spec python` stages."""
+    dst_pkg_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("lean-toolchain", "SpecCore.lean"):
+        src_f = CORE_LEAN_DIR / fname
+        if src_f.exists():
+            shutil.copy2(src_f, dst_pkg_dir / fname)
+    sc_src = CORE_LEAN_DIR / "SpecCore"
+    if sc_src.is_dir():
+        shutil.copytree(
+            sc_src,
+            dst_pkg_dir / "SpecCore",
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("PBT.lean"),
+        )
+    src_lib = CORE_LEAN_DIR / ".lake" / "build" / "lib" / "lean"
+    dst_lib = dst_pkg_dir / ".lake" / "build" / "lib" / "lean"
+    if src_lib.is_dir():
+        dst_lib.mkdir(parents=True, exist_ok=True)
+        for item in src_lib.glob("SpecCore*"):
+            if item.is_dir():
+                shutil.copytree(item, dst_lib / item.name, dirs_exist_ok=True)
+            elif item.is_file():
+                shutil.copy2(item, dst_lib / item.name)
+    (dst_pkg_dir / "lakefile.toml").write_text(
+        'name = "verleank"\n'
+        'version = "0.1.0"\n'
+        'defaultTargets = ["SpecCore"]\n\n'
+        "[[lean_lib]]\n"
+        'name = "SpecCore"\n',
+        encoding="utf-8",
+    )
+
+
+def stage_aeneas_packages(
+    toolchain: AeneasToolchain, packages_dir: Path, *, with_verleank: bool = False
+) -> None:
+    """Materialize `.lake/packages/{aeneas,mathlib,...}` (and optionally `verleank`) for `bwrap`.
 
     Immutable build artifacts (`.olean`, `.ilean`, `.c`, sources, ...) are hardlinked, so staging
     the multi-gigabyte Mathlib build takes seconds; small Lake metadata (`.trace`, `.hash`,
@@ -852,6 +942,8 @@ def stage_aeneas_packages(toolchain: AeneasToolchain, packages_dir: Path) -> Non
     """
     packages_dir.mkdir(parents=True, exist_ok=True)
     _stage_tree(toolchain.lean_dir, packages_dir / "aeneas", skip_nested_packages=True)
+    if with_verleank:
+        _stage_verleank_speccore(packages_dir / "verleank")
     base = json.loads((toolchain.lean_dir / "lake-manifest.json").read_text(encoding="utf-8"))
     for pkg in base.get("packages", []):
         name = str(pkg["name"])
@@ -1019,3 +1111,203 @@ def pascal_case(name: str) -> str:
     if not result or result[0].isdigit():
         result = f"Crate{result}"
     return result
+
+
+# ---------------------------------------------------------------------------
+# Locked `RustBridge.lean`: Aeneas machine types -> mathematical `pyspec` types
+# ---------------------------------------------------------------------------
+
+_SIGNED_SCALARS: frozenset[str] = frozenset({"I8", "I16", "I32", "I64", "I128", "Isize"})
+_UNSIGNED_SCALARS: frozenset[str] = frozenset({"U8", "U16", "U32", "U64", "U128", "Usize"})
+
+
+def render_rust_bridge_lean() -> str:
+    """Deterministic locked `lean/RustBridge.lean` coercing `Aeneas.Std` types to `pyspec` Lean types."""
+    return """import Aeneas
+
+/-!
+LOCKED Rust <-> Python-spec value bridge generated by `verleank sync`. Do NOT edit.
+
+Maps fixed-width `Aeneas.Std` machine types (`I64`, `U64`, `Usize`, `Slice`, `alloc.vec.Vec`, ...)
+to the mathematical Lean types emitted by `pyspec` (`Int`, `Array`, `Option`, `Bool`).
+-/
+
+namespace RustBridge
+
+open Aeneas.Std
+
+@[simp] def toSpecInt_I8 (x : I8) : Int := x.val
+@[simp] def toSpecInt_I16 (x : I16) : Int := x.val
+@[simp] def toSpecInt_I32 (x : I32) : Int := x.val
+@[simp] def toSpecInt_I64 (x : I64) : Int := x.val
+@[simp] def toSpecInt_I128 (x : I128) : Int := x.val
+@[simp] def toSpecInt_Isize (x : Isize) : Int := x.val
+
+@[simp] def toSpecInt_U8 (x : U8) : Int := (x.val : Int)
+@[simp] def toSpecInt_U16 (x : U16) : Int := (x.val : Int)
+@[simp] def toSpecInt_U32 (x : U32) : Int := (x.val : Int)
+@[simp] def toSpecInt_U64 (x : U64) : Int := (x.val : Int)
+@[simp] def toSpecInt_U128 (x : U128) : Int := (x.val : Int)
+@[simp] def toSpecInt_Usize (x : Usize) : Int := (x.val : Int)
+
+@[simp] def toSpecNat_U8 (x : U8) : Nat := x.val
+@[simp] def toSpecNat_U16 (x : U16) : Nat := x.val
+@[simp] def toSpecNat_U32 (x : U32) : Nat := x.val
+@[simp] def toSpecNat_U64 (x : U64) : Nat := x.val
+@[simp] def toSpecNat_U128 (x : U128) : Nat := x.val
+@[simp] def toSpecNat_Usize (x : Usize) : Nat := x.val
+
+@[simp] def toSpecBool (b : Bool) : Bool := b
+@[simp] def toSpecUnit (u : Unit) : Unit := u
+
+@[simp] def toSpecSlice {α β : Type} (f : α → β) (s : Slice α) : Array β :=
+  (s.val.map f).toArray
+
+@[simp] def toSpecVec {α β : Type} (f : α → β) (v : alloc.vec.Vec α) : Array β :=
+  (v.val.map f).toArray
+
+@[simp] def toSpecOption {α β : Type} (f : α → β) (o : Option α) : Option β :=
+  o.map f
+
+@[simp] def toSpecProd {α₁ α₂ β₁ β₂ : Type}
+    (f : α₁ → β₁) (g : α₂ → β₂) (p : α₁ × α₂) : β₁ × β₂ :=
+  (f p.1, g p.2)
+
+@[simp] theorem toSpecSlice_size {α β : Type} (f : α → β) (s : Slice α) :
+    (toSpecSlice f s).size = s.val.length := by
+  simp [toSpecSlice]
+
+@[simp] theorem toSpecVec_size {α β : Type} (f : α → β) (v : alloc.vec.Vec α) :
+    (toSpecVec f v).size = v.val.length := by
+  simp [toSpecVec]
+
+@[simp] theorem toSpecSlice_getElem? {α β : Type} (f : α → β) (s : Slice α) (i : Nat) :
+    (toSpecSlice f s)[i]? = (s.val[i]?).map f := by
+  simp [toSpecSlice]
+
+@[simp] theorem toSpecVec_getElem? {α β : Type} (f : α → β) (v : alloc.vec.Vec α) (i : Nat) :
+    (toSpecVec f v)[i]? = (v.val[i]?).map f := by
+  simp [toSpecVec]
+
+end RustBridge
+"""
+
+
+def _strip_outer_parens(text: str) -> str:
+    s = " ".join(text.strip().split())
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        wraps = True
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    wraps = False
+                    break
+        if not wraps or depth != 0:
+            break
+        s = s[1:-1].strip()
+    return s
+
+
+def _split_top_prod(text: str) -> list[str]:
+    s = _strip_outer_parens(text)
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(s):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "×" and depth == 0:
+            parts.append(s[start:i].strip())
+            start = i + 1
+    parts.append(s[start:].strip())
+    return parts
+
+
+def _strip_std_prefix(name: str) -> str:
+    for prefix in _STD_PREFIXES:
+        if name.startswith(prefix):
+            return name[len(prefix) :]
+    return name
+
+
+def _split_unary_app(text: str) -> tuple[str, str] | None:
+    s = _strip_outer_parens(text)
+    toks = _TYPE_TOKEN_RE.findall(s)
+    if len(toks) < 2 or toks[0] in ("(", ")", "×"):
+        return None
+    head = _strip_std_prefix(toks[0])
+    rest = s[len(toks[0]) :].strip()
+    return head, _strip_outer_parens(rest)
+
+
+def rust_bridge_fn(rust_lean_ty: str, spec_lean_ty: str) -> str:
+    """Return a Lean function term `f : <rust_lean_ty> -> <spec_lean_ty>` in `RustBridge`.
+
+    Raises `AeneasError` if the Rust machine type cannot be bridged to the `pyspec` Lean type.
+    """
+    r_parts = _split_top_prod(rust_lean_ty)
+    s_parts = _split_top_prod(spec_lean_ty)
+    if len(r_parts) > 1 or len(s_parts) > 1:
+        if len(r_parts) != len(s_parts):
+            raise AeneasError(
+                f"Product arity mismatch between Rust type `{rust_lean_ty}` and Python spec type `{spec_lean_ty}`."
+            )
+        # Right-nested product folding to match Lean `×`.
+        acc = rust_bridge_fn(r_parts[-1], s_parts[-1])
+        for rp, sp in reversed(list(zip(r_parts[:-1], s_parts[:-1], strict=True))):
+            left = rust_bridge_fn(rp, sp)
+            acc = f"(RustBridge.toSpecProd {left} {acc})"
+        return acc
+
+    r_clean = _strip_std_prefix(_strip_outer_parens(rust_lean_ty))
+    s_clean = _strip_outer_parens(spec_lean_ty)
+
+    if s_clean == "Int":
+        if r_clean in _SIGNED_SCALARS or r_clean in _UNSIGNED_SCALARS:
+            return f"RustBridge.toSpecInt_{r_clean}"
+        raise AeneasError(
+            f"Cannot bridge Rust type `{rust_lean_ty}` to Python spec `Int` (expected a Rust integer scalar)."
+        )
+    if s_clean == "Nat":
+        if r_clean in _UNSIGNED_SCALARS:
+            return f"RustBridge.toSpecNat_{r_clean}"
+        raise AeneasError(
+            f"Cannot bridge Rust type `{rust_lean_ty}` to Python spec `Nat` (expected an unsigned Rust integer)."
+        )
+    if s_clean == "Bool" and r_clean == "Bool":
+        return "RustBridge.toSpecBool"
+    if s_clean == "Unit" and r_clean in ("Unit", "PUnit"):
+        return "RustBridge.toSpecUnit"
+
+    r_app = _split_unary_app(rust_lean_ty)
+    s_app = _split_unary_app(spec_lean_ty)
+    if r_app is not None and s_app is not None:
+        r_head, r_arg = r_app
+        s_head, s_arg = s_app
+        if s_head == "Array" and r_head == "Slice":
+            elem_fn = rust_bridge_fn(r_arg, s_arg)
+            return f"(RustBridge.toSpecSlice {elem_fn})"
+        if s_head == "Array" and r_head == "alloc.vec.Vec":
+            elem_fn = rust_bridge_fn(r_arg, s_arg)
+            return f"(RustBridge.toSpecVec {elem_fn})"
+        if s_head == "Option" and r_head == "Option":
+            elem_fn = rust_bridge_fn(r_arg, s_arg)
+            return f"(RustBridge.toSpecOption {elem_fn})"
+
+    raise AeneasError(
+        f"Cannot bridge Rust Lean type `{rust_lean_ty}` to Python spec Lean type `{spec_lean_ty}`."
+    )
+
+
+def rust_bridge_expr(rust_lean_ty: str, spec_lean_ty: str, expr: str) -> str:
+    """Apply `rust_bridge_fn` to Lean expression `expr` (simplifying Bool/Unit identity cleanly)."""
+    fn = rust_bridge_fn(rust_lean_ty, spec_lean_ty)
+    if fn in ("RustBridge.toSpecBool", "RustBridge.toSpecUnit"):
+        return expr
+    return f"({fn} {expr})"
