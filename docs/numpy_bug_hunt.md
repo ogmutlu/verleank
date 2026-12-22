@@ -187,6 +187,22 @@
 
 ---
 
+## Part IV — Integer Logic Bugs in Mainstream Functions (2026-12-22)
+
+Method: about 100 NumPy `2.5.5` operations compared with exact Python integers and fractions on random inputs (over 3 million comparisons, all integer dtypes, boundary values). A result counts as wrong only if the correct one fits the output dtype. The source lines of L-1, L-2 and L-3 are unchanged on `main`. Set functions and `searchsorted` on mixed `int64`/`uint64` also differ, because NumPy promotes such a pair to `float64`; that is documented and not listed.
+
+| # | Function | Example | NumPy | Correct | Cause | Status |
+|---|---|---|---|---|---|---|
+| **L-1** | `np.trapezoid` | `[200, 200]` as `uint8` | `72.0` | `200.0` | `y[1:] + y[:-1]` and `diff(x)` wrap in the input dtype before `/ 2.0` | Open: [#33774](https://github.com/numpy/numpy/issues/33774); PR [#33395](https://github.com/numpy/numpy/pull/33395) closed unmerged |
+| **L-2** | `np.percentile` / `np.quantile` (also `nan` variants) | 50th percentile of `[-34, 106]` as `int8` | `164.0` | `36.0` | `_lerp` computes `b - a` in the input dtype | Open: PR [#30376](https://github.com/numpy/numpy/pull/30376) since 2025-12 |
+| **L-3** | `np.linspace(..., dtype=int)` | `linspace(0, 30, 23, dtype=int)[11]` | `14` | `15` | `floor` is applied to `14.999999999999998` | No report found for values in the middle; [#18881](https://github.com/numpy/numpy/issues/18881) covers endpoints |
+| **L-4** | `np.round(a, -k)` on `int64` / `uint64` above `2**53` | `round(4639509874394035135, -2)` | `…035200` | `…035100` | Computed in `float64` | Open: [#33461](https://github.com/numpy/numpy/issues/33461) |
+
+* **How often:** L-1 hits ordinary data, namely every `uint8` pair of neighbours whose sum exceeds 255. L-2 needs two neighbouring sorted values more than half the dtype's range apart: quartiles of 4 uniform random values are wrong in about 19% of cases, of 16 values in at most 0.1%; unsigned dtypes are not affected. L-3 affects 619 of 43,086 calls `linspace(0, n - 1, k, dtype=int)` with `n < 400` and `k <= 130`.
+* `np.median` is correct on the inputs that break `np.percentile(a, 50)`.
+
+---
+
 ## Best Candidates for a Verified `verleank` Drop-In (or CompCert C Proof)
 
 1. **`C-1` (`np.vecmat` complex / strided vector-matrix multiply, `matmul.c.src`):** Live zero-day CWE-787 heap buffer overflow in a core ML/linear-algebra kernel; clean stride-checked safe-Rust (or CompCert C) kernel eliminates out-of-bounds writes by proof.
