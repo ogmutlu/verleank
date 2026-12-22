@@ -460,7 +460,17 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 - **Not covered by the proof:** a named function as the predicate of `count_p` / `forall_in_range` / `exists_in_range`; `len` of a string. `forall` / `exists` are covered, but their definition cannot be compared with CPython.
 - Verification (2026-12-22): `ty` `All checks passed!`; `pytest` over all of `tests` in parallel groups: `386 passed, 3 skipped, 13 xfailed`, 0 failed (the 3 skipped need NumPy and pass with `uv run --with numpy`); `./scripts/verify_lean.sh` exited `0` (`core/lean` 32 jobs, `core_pbt` 21/21, `examples/lean` 76 jobs, `benchmark_pbt` 16/16, kernel replay accepted, axioms `{Classical.choice, propext, Quot.sound}`); audits PASS: `sat_solver` (`fbca2e60…`), `rust_isqrt` (`eee640c7…`), `numpy_verified` (`6f51c6b4…`).
 
+## YAML String Writer Case Study (COMPLETE)
+
+- [x] **Two implementations of one Python contract:** `projects/yaml_verified` (`--impl rust`) and `projects/yaml_verified_lean` (`--impl lean`), with byte-identical `spec/spec.py`. The contract: `read_quoted(write_quoted(text, ...)) == text`.
+- [x] **The bug it fixes:** PyYAML 6.0.5 changes some strings when the indentation is at least as wide as the line. `verleank hunt projects/yaml_verified` finds it; `verified_yaml.py` plugs the Rust writer into PyYAML.
+- [x] **Comparison of PyYAML, Rust and Lean** (speed and proof effort): `docs/yaml_case_study.md`.
+- [x] **Fix in `cli/verleank/rust_ffi.py`:** with `CHECK_REQUIRES = True`, the Rust wrapper crashed if `spec.py` defined dataclasses that no target uses as a parameter or result. `numpy_verified` was rebuilt because its wrapper contains the same code.
+- **Known limit:** for `--impl lean`, converting `list[int]` between Python and Lean takes about 95% of a call with 10,000 numbers.
+- `lean_verify` on both `write_quoted_correct`: `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, `warnings: []`.
+- **Verification (2026-12-22):** `uv run pytest tests` (run in parallel groups): 388 passed, 3 skipped (need NumPy; they pass with `--with numpy`), 13 xfailed (contract forms that Lean does not compile, ADR-045/047). `ty check --error-on-warning`: passed. `./scripts/verify_lean.sh`: exit 0. `verleank audit`: PASS for `sat_solver`, `rust_isqrt`, `numpy_verified`, `yaml_verified` and `yaml_verified_lean`.
+
 ## Concrete Starting Task for Next Session
 
-1. Verified PyYAML double-quoted string writer in `projects/` (`yaml.safe_dump` changes some strings in deeply nested data).
+1. Optional: a faster `list[int]` conversion for `--impl lean` (`core/lean/FFI/Codec.lean`, `core/python/pyspec/ffi_gen.py`).
 2. Optional: `verleank eval` (batch runner over Verina / AlgoVeri), a verified `np.unpackbits`, and printing the spec fingerprint during `verleank sync`.

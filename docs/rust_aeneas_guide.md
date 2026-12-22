@@ -324,6 +324,7 @@ theorem gap_correct (a : U32) (b : U32) (h_pre : RsDemo.spec.gap_pre a b = ok tr
 Worked examples:
 - [`projects/rust_isqrt/`](../projects/rust_isqrt) — `--spec lean` with a `while` loop, `&mut u64`, and locked `struct`.
 - [`projects/numpy_verified/`](../projects/numpy_verified) — `--spec python` (idiomatic `Spec.lean` + `SpecEquiv.lean`) with `TimeM` complexity proofs (`TimeM.loopIter_spec_decr`), Barrett modular reduction, zero-copy PyO3/`rust-numpy` FFI, and `verleank bench` optimization.
+- [`projects/yaml_verified/`](../projects/yaml_verified) — `--spec python --spec-mode direct` with a loop that appends to a `Vec`; the same contract is also proved for a Lean implementation ([comparison](yaml_case_study.md)).
 
 Notes for this Aeneas revision: `scalar_tac` treats products of variables as opaque, so state
 non-linear facts explicitly (`Nat.mul_le_mul`, `ring`); stating a separate lemma about

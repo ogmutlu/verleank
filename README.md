@@ -288,6 +288,7 @@ Key capabilities built on top of `--impl rust`:
 Worked examples:
 - [`projects/rust_isqrt/`](projects/rust_isqrt) — pure `--spec lean --impl rust` verification (`isqrt` loop, `&mut u64`, locked `struct`).
 - [`projects/numpy_verified/`](projects/numpy_verified) — full `verleank hunt` → `--spec python --impl rust` (idiomatic `Spec.lean` + `SpecEquiv.lean`) → `TimeM` complexity → zero-copy PyO3/`rust-numpy` FFI → `verleank bench` optimization pipeline replacing real NumPy `arange_i64` (1.32× faster than NumPy C via AVX2 auto-vectorization) and `take_wrap` (eliminating NumPy's `O(|idx|/n)` C infinite-loop hang via formally proved Barrett reduction).
+- [`projects/yaml_verified/`](projects/yaml_verified) and [`projects/yaml_verified_lean/`](projects/yaml_verified_lean) — one Python contract, proved for a Rust and for a Lean implementation: a YAML string writer without a text-changing bug in PyYAML. Speed and proof effort are compared in [docs/yaml_case_study.md](docs/yaml_case_study.md).
 
 Details, proof idioms, and limitations are in [docs/rust_aeneas_guide.md](docs/rust_aeneas_guide.md).
 
@@ -374,7 +375,7 @@ The repository strictly separates the **Trusted Computing Base (`core/`)** from 
 │   │   ├── GeneratedSpecs/    # Auto-generated Lean specs for the 6 Python benchmarks
 │   │   └── Tests/BenchmarkPBT.lean
 │   └── python/benchmarks/     # 6 reference Python benchmark specs + `ffi_spec.py`
-├── projects/                  # Showcase projects (`sat_solver`, `rust_isqrt`, `numpy_verified`)
+├── projects/                  # Showcase projects (`sat_solver`, `rust_isqrt`, `numpy_verified`, `yaml_verified`, `yaml_verified_lean`)
 ├── tests/                     # Checker, PBT, round-trip, differential, self-host, FFI, CLI, hunt, bench, TimeM & Rust suites
 ├── docs/
 │   ├── pyspec_subset.md       # Exact normative Python subset & 1-to-1 Lean 4 translation reference

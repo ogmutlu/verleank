@@ -1,0 +1,19 @@
+{
+  "files": {
+    "lean/Challenge.lean": "465d405dfe22c511e7a7557b1d19038a5f2d498985b67246f123bfcf7085f9b5",
+    "lean/GeneratedSpec.lean": "a0992ab271436ae96a51081a255acd3f78e6df992de85ba4e13af93e5e2223ad",
+    "lean/GeneratedTypes.lean": "31cf3a46a39bc27ea3fdae939c4ad73fb412bbb8f2258e7e47804c871a2d0f08",
+    "lean/RustBridge.lean": "3f1a12852787cb5e1c2a6512e3d5d3902f2fcfdabfac0934d924c1eae1b35db9",
+    "lean/comparator.json": "15dcb1fa166b769befd88208935293ea38bf7f64802609f0f97e76b6c61a5b32",
+    "rust/Cargo.toml": "f90d1591d0d5574e1dda6897ac0f4bb6513520b69cdf167cf2f491b969de6bb4",
+    "rust/src/types.rs": "e6f6de2413378eba7ab4e63a27633e4e6d7e060411927e56a38239112668cb16",
+    "spec/spec.py": "e2e1b3e5426fc12e9cd23307eb0e0768be02a70ddbe6dac8cb392bd3ca7c9c6a"
+  },
+  "ffi_impl_sha256": "877b9d68ba8dace4d01965651fe74d89b1e85529b326eb4770ad98b9eb060811",
+  "ffi_artifacts": {
+    "dist/_yaml_verified_py.cpython-313-x86_64-linux-gnu.so": "276f1f6238beee82ac34869da0be8f0736ce6524aba4f57a1c8a5df25f29eeb4",
+    "dist/py_bridge/Cargo.toml": "c770482a5cc56baa69fa5873f692549ffce8848521cd0b45a7a06d974d897518",
+    "dist/py_bridge/src/lib.rs": "13c0f656aac51b2a2067f20bd6fbe5bce06f514e0a2c27e9c7a7d81d1eba1779",
+    "dist/yaml_verified_ffi.py": "82ac843a714b1beb232e447280b9da6d199f70dfcb7f869e32138dcd5d47eba4"
+  }
+}

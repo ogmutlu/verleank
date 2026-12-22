@@ -1,0 +1,30 @@
+name = "yaml_verified"
+version = "0.1.0"
+defaultTargets = ["Proof"]
+
+[[require]]
+name = "aeneas"
+path = "../../../../aeneas/backends/lean"
+
+[[require]]
+name = "verleank"
+path = "../../../core/lean"
+
+[[lean_lib]]
+name = "YamlVerified"
+globs = ["YamlVerified.+"]
+
+[[lean_lib]]
+name = "GeneratedTypes"
+
+[[lean_lib]]
+name = "GeneratedSpec"
+
+[[lean_lib]]
+name = "RustBridge"
+
+[[lean_lib]]
+name = "Challenge"
+
+[[lean_lib]]
+name = "Proof"

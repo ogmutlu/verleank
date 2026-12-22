@@ -1,0 +1,37 @@
+# verleank project manifest — updated by `verleank sync`
+[project]
+name = "yaml_verified"
+spec = "python"
+impl = "rust"
+spec_mode = "direct"
+transpiler = "python"
+has_types = true
+lean_pkg_name = "yaml_verified"
+specs = ["is_printable", "named_escape", "hex_value", "read_inside", "read_escape", "read_hex", "read_char", "read_quoted", "fits"]
+oracles = {}
+
+[rust]
+crate_name = "yaml_verified"
+namespace = "YamlVerified"
+aeneas_dir = ""
+
+[hunt]
+packages = ["numpy", "pyyaml"]
+
+[[targets]]
+name = "write_quoted"
+body = "stub"
+contract = "bool"
+contract_reason = "fully executable bool @ensures"
+params = [["text", "&[u32]"], ["column", "usize"], ["indent", "usize"], ["width", "usize"], ["allow_unicode", "bool"]]
+ret_type = "Vec<u32>"
+lean_params = [["text", "Slice U32"], ["column", "Usize"], ["indent", "Usize"], ["width", "Usize"], ["allow_unicode", "Bool"]]
+lean_ret_type = "alloc.vec.Vec U32"
+spec_lean_params = [["text", "Array (Int)"], ["column", "Int"], ["indent", "Int"], ["width", "Int"], ["allow_unicode", "Bool"]]
+spec_lean_ret_type = "Array (Int)"
+impl = "rust"
+pbt_relation = "exact"
+ffi = true
+has_pre = true
+pre_decidable = true
+has_post = true

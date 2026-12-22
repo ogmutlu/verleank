@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "counterexamples": [
+    {
+      "target": "write_quoted",
+      "kind": "postcondition",
+      "library": "",
+      "args": [
+        [
+          32,
+          9,
+          32,
+          32
+        ],
+        0,
+        1,
+        0,
+        false
+      ],
+      "sut_outcome": "returned [34, 32, 92, 116, 92, 10, 32, 92, 92, 10, 32, 92, 32, 32, 34]",
+      "violated": "ensures[0]",
+      "expected": null
+    }
+  ]
+}

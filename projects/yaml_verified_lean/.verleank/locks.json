@@ -1,0 +1,16 @@
+{
+  "files": {
+    "lean/Challenge.lean": "263cfaba6cb42a180c652f414e6554b31a4668a26364b20c876f08f19bd1f939",
+    "lean/GeneratedSpec.lean": "a0992ab271436ae96a51081a255acd3f78e6df992de85ba4e13af93e5e2223ad",
+    "lean/GeneratedTypes.lean": "31cf3a46a39bc27ea3fdae939c4ad73fb412bbb8f2258e7e47804c871a2d0f08",
+    "lean/comparator.json": "6bcc3e3c6cf6b325bc9a41275369c2a5ac55f0336dda76e99a3a2885c99ab875",
+    "spec/spec.py": "e2e1b3e5426fc12e9cd23307eb0e0768be02a70ddbe6dac8cb392bd3ca7c9c6a"
+  },
+  "ffi_impl_sha256": "f381524bfd35353023aa219e2cd4a7317c435e773246d993fc98f8f2e6a61689",
+  "ffi_artifacts": {
+    "dist/_yaml_verified_lean_capi.cpython-313-x86_64-linux-gnu.so": "ea5d1ca858c55a2c1f17f164cfa8fc4c8464037ba23379bc84b466bd33a0b5a0",
+    "dist/yaml_verified_lean_ffi.py": "59fe7356d6cc80096eff6508e06ba52386b2f27eaeedc602cd53e2d0f4e378bf",
+    "dist/yaml_verified_lean_shim.c": "9ee8a6f865093d6e148e4767e152ba6fceae0ddce4ce0699bf80802e71e08505",
+    "lean/FFIExports.lean": "a46d6fae9b90a3b800f6fbe60df6e9e5e4f535868613156b017cefdf80ded9ac"
+  }
+}
