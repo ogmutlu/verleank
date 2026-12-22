@@ -466,11 +466,10 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 - [x] **The bug it fixes:** PyYAML 6.0.5 changes some strings when the indentation is at least as wide as the line. `verleank hunt projects/yaml_verified` finds it; `verified_yaml.py` plugs the Rust writer into PyYAML.
 - [x] **Comparison of PyYAML, Rust and Lean** (speed and proof effort): `docs/yaml_case_study.md`.
 - [x] **Fix in `cli/verleank/rust_ffi.py`:** with `CHECK_REQUIRES = True`, the Rust wrapper crashed if `spec.py` defined dataclasses that no target uses as a parameter or result. `numpy_verified` was rebuilt because its wrapper contains the same code.
-- **Known limit:** for `--impl lean`, converting `list[int]` between Python and Lean takes about 95% of a call with 10,000 numbers.
+- **Known limit:** for `--impl lean`, converting `list[int]` between Python and Lean takes about 95% of a call with 10,000 numbers. This is accepted: a faster conversion was tried and dropped, because it made `FFI/Codec.lean` too complicated.
 - `lean_verify` on both `write_quoted_correct`: `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, `warnings: []`.
 - **Verification (2026-12-22):** `uv run pytest tests` (run in parallel groups): 388 passed, 3 skipped (need NumPy; they pass with `--with numpy`), 13 xfailed (contract forms that Lean does not compile, ADR-045/047). `ty check --error-on-warning`: passed. `./scripts/verify_lean.sh`: exit 0. `verleank audit`: PASS for `sat_solver`, `rust_isqrt`, `numpy_verified`, `yaml_verified` and `yaml_verified_lean`.
 
 ## Concrete Starting Task for Next Session
 
-1. Optional: a faster `list[int]` conversion for `--impl lean` (`core/lean/FFI/Codec.lean`, `core/python/pyspec/ffi_gen.py`).
-2. Optional: `verleank eval` (batch runner over Verina / AlgoVeri), a verified `np.unpackbits`, and printing the spec fingerprint during `verleank sync`.
+1. Optional: `verleank eval` (batch runner over Verina / AlgoVeri), a verified `np.unpackbits`, and printing the spec fingerprint during `verleank sync`.
