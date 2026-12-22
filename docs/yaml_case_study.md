@@ -27,7 +27,7 @@ again at the same place and writes a second backslash. Two backslashes mean a re
   a space follows an escaped character such as a tab or line break. At normal depth it does not happen.
 - **Which side is wrong:** the writer. PyYAML's two loaders and `ruamel.yaml` all read the same changed text.
 - **Not affected:** `yaml.CSafeDumper`, which uses its own writer, was correct at every depth we tried.
-- We found no existing report (searched December 2026). `verleank hunt projects/yaml_verified` finds the bug
+- We found no existing report (searched December 2026); a draft is in [pyyaml_bug_report.md](pyyaml_bug_report.md). `verleank hunt projects/yaml_verified` finds the bug
   without help; its smallest example is the text `" \t  "`.
 
 ## 2. The contract
