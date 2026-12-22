@@ -14,7 +14,7 @@
   "ffi_impl_sha256": "fe6d568e00de99cbfab8c432aa9406824d888c19f88944092f84594aa0e8c833",
   "ffi_artifacts": {
     "dist/_numpy_verified_py.cpython-313-x86_64-linux-gnu.so": "b401d5e408b5afbeb7154f7d9ab09d6802992fae12b77eb24a9b5e252cf1070f",
-    "dist/numpy_verified_ffi.py": "8c5f21cd06c390c03535812fd31d4ce7547b8c57545ce73e9d8723e246000dee",
+    "dist/numpy_verified_ffi.py": "8aba120b123c98aa2edd2155040fca9e40f009b75958db3abe5ef0ef43f4698b",
     "dist/py_bridge/Cargo.toml": "150d35154454b215a8790294b39cfb8a1d15f282346e32e2b9fa11de7a5ca898",
     "dist/py_bridge/src/lib.rs": "e806952fa186a62f18e347d8e0dcec5d6db5f67dfd37c3bd2f8202e623f1ece4"
   }

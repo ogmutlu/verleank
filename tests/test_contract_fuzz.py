@@ -647,6 +647,16 @@ def test_precondition_check_is_off_by_default_and_warns_without_a_spec(tmp_path:
         assert unchecked.g(-5, point) == 0
 
 
+@pytest.mark.parametrize("lane", ["lean", "rust"])
+def test_precondition_check_works_when_only_the_spec_uses_dataclasses(tmp_path: Path, lane: str) -> None:
+    source = PRELUDE + _target("f", ["int"], "int", ["@requires(lambda a0: Pt(a0, True) != Pt(5, True))"])
+    assert "from __future__ import annotations" in source
+    ffi, _ = _load_wrapper(tmp_path, lane, source, [("f", ["int"])])
+    assert ffi.f(4) == 0
+    with pytest.raises(ValueError, match="Precondition"):
+        ffi.f(5)
+
+
 def test_struct_fields_reach_the_precondition_exactly(tmp_path: Path) -> None:
     source = PRELUDE + _target("f", ["Row"], "int", ["@requires(lambda a0: all(x * x < 100 for x in a0.items))"])
     ffi, _ = _load_wrapper(tmp_path, "rust", source, [("f", ["Row"])])
