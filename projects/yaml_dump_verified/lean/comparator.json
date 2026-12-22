@@ -1,0 +1,15 @@
+{
+  "challenge_module": "Challenge",
+  "solution_module": "Proof",
+  "theorem_names": [
+    "dump_correct"
+  ],
+  "definition_names": [
+    "Impl.dump"
+  ],
+  "permitted_axioms": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ]
+}

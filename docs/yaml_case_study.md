@@ -110,13 +110,53 @@ so its shorter development time says little. The line counts are a fairer measur
 - **Rust** when the function is called from Python and speed matters. Expect about twice the proof.
 - **Lean** when the proof effort matters most, or when little data crosses between Python and Lean.
 
-## 6. Run it
+## 6. A small dumper for whole documents
+
+[`projects/yaml_dump_verified/`](../projects/yaml_dump_verified) (`--spec python --impl lean --spec-mode direct`)
+goes from one string to nested data: None, booleans, whole numbers, text, lists and dictionaries with text keys. It
+writes everything on one line, such as `{"name": "Ada", "tags": ["x", "y"]}`.
+
+```python
+@requires(lambda value: loadable(value))
+@ensures(lambda value, res: read_document(res) == value)
+def dump(value: Value) -> list[int]: ...
+```
+
+**Why the contract reads the result back:** a naive dumper as the specification would be much shorter. But the proof
+would then only say that two dumpers agree, and a mistake in the naive one would become part of the contract.
+
+**The reader works in two steps:** `split` cuts the text into pieces, such as `{` `"a"` `:` `[` `1` `]` `}`. `add_part`
+then builds the data: a closing bracket turns everything from its opening bracket on into one value.
+
+| Claim | Covered by |
+|---|---|
+| Whatever `dump` writes, `read_document` reads back as the same data | **Proof** (69 lines of Lean, 477 lines of proof) |
+| Whatever `read_document` accepts, PyYAML's loaders read the same way | Tests: every small document, every character and escape, and random damage |
+| `small_yaml.py`, which converts Python data and offers `safe_dump(data)` | Random tests against PyYAML's loaders |
+
+**The reader needs the most care, because the proof cannot find a mistake in it.** An early draft accepted a key that
+continues on the next line, which PyYAML refuses to load. Only tests on damaged documents showed this. To check the
+tests themselves, we planted six mistakes in the reader; the final tests catch all six.
+
+**Limits:**
+- Not a drop-in for `yaml.safe_dump`: no decimals, dates or indented layout.
+- Keys have at most 100 characters, because PyYAML refuses to load very long ones.
+- Python refuses to read numbers of more than 4,300 digits, although `dump` writes them.
+- PyYAML's C loader rejects lone surrogates, which are not valid Unicode text.
+- If a hand-made `Entries` value repeats a key, PyYAML keeps only the last one. A Python dictionary cannot do that.
+
+## 7. Run it
 
 ```bash
 uv run verleank ffi projects/yaml_verified && uv run verleank ffi projects/yaml_verified_lean
 uv run --with numpy --with pyyaml python projects/yaml_verified/verified_yaml.py    # the bug and the fix
 uv run --with numpy --with pyyaml python projects/yaml_verified/compare_speed.py    # section 3
 uv run verleank audit projects/yaml_verified && uv run verleank audit projects/yaml_verified_lean
+
+uv run verleank ffi projects/yaml_dump_verified
+uv run python projects/yaml_dump_verified/small_yaml.py                             # section 6
+uv run --with pyyaml python -m pytest projects/yaml_dump_verified/pbt               # tests against PyYAML
+uv run verleank audit projects/yaml_dump_verified
 ```
 
 ```python

@@ -1,0 +1,27 @@
+# verleank project manifest — updated by `verleank sync`
+[project]
+name = "yaml_dump_verified"
+spec = "python"
+impl = "lean"
+spec_mode = "direct"
+transpiler = "python"
+has_types = true
+lean_pkg_name = "yaml_dump_verified"
+specs = ["is_printable", "named_escape", "hex_value", "read_inside", "read_escape", "read_hex", "read_char", "is_word_char", "new_piece", "is_finished", "add_char", "split", "read_digits", "read_word", "read_piece", "make_list", "is_text", "text_of", "make_dict", "last_open", "add_part", "read_document", "is_text_list", "loadable"]
+oracles = {}
+
+[[targets]]
+name = "dump"
+body = "stub"
+contract = "bool"
+contract_reason = "fully executable bool @ensures"
+params = [["value", "Value"]]
+ret_type = "list[int]"
+lean_params = [["value", "Value"]]
+lean_ret_type = "Array (Int)"
+impl = "lean"
+pbt_relation = "exact"
+ffi = true
+has_pre = true
+pre_decidable = true
+has_post = true

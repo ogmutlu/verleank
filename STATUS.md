@@ -470,6 +470,15 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 - `lean_verify` on both `write_quoted_correct`: `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, `warnings: []`.
 - **Verification (2026-12-22):** `uv run pytest tests` (run in parallel groups): 388 passed, 3 skipped (need NumPy; they pass with `--with numpy`), 13 xfailed (contract forms that Lean does not compile, ADR-045/047). `ty check --error-on-warning`: passed. `./scripts/verify_lean.sh`: exit 0. `verleank audit`: PASS for `sat_solver`, `rust_isqrt`, `numpy_verified`, `yaml_verified` and `yaml_verified_lean`.
 
+## Small YAML Dumper (COMPLETE)
+
+- [x] **`projects/yaml_dump_verified`** (`--spec python --impl lean --spec-mode direct`): a dumper for None, booleans, whole numbers, text, lists and dictionaries, on one line. The contract: `read_document(dump(value)) == value`.
+- [x] `small_yaml.py` offers `safe_dump(data)` for Python data (tested, not proved). Limits and coverage: `docs/yaml_case_study.md`, section 6.
+- **The reader in `spec/spec.py` is the part to review by eye:** the proof cannot find a mistake in it. `pbt/test_domain_pbt.py` compares it with PyYAML's loaders on every small document, every character and escape, and random damage; it catches six of six planted mistakes.
+- **`verleank audit` skips the tests against PyYAML,** because PyYAML is not a dependency of this repo. Run them with `uv run --with pyyaml python -m pytest projects/yaml_dump_verified/pbt` (8 passed).
+- `lean_verify` on `dump_correct`: `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, `warnings: []`.
+- **Verification (2026-12-22):** `uv run pytest tests` (run in parallel groups): 388 passed, 3 skipped (need NumPy; they pass with `--with numpy`), 13 xfailed. `ty check --error-on-warning`: passed. `./scripts/verify_lean.sh`: exit 0. `verleank audit`: PASS for `yaml_dump_verified` (`6d92f45f…`), `yaml_verified_lean` and `sat_solver`; the three Rust projects were not audited again, because nothing they use has changed.
+
 ## Concrete Starting Task for Next Session
 
 1. Optional: `verleank eval` (batch runner over Verina / AlgoVeri), a verified `np.unpackbits`, and printing the spec fingerprint during `verleank sync`.
