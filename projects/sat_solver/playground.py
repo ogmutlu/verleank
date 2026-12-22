@@ -32,6 +32,10 @@ except ModuleNotFoundError as exc:
 if verified is not None and hasattr(verified, "use_types"):
     verified.use_types(spec)
 
+# Off by default: report calls that violate `@requires` instead of running them.
+if verified is not None:
+    verified.CHECK_REQUIRES = True
+
 
 def main() -> None:
     print("=== sat_solver playground ===")

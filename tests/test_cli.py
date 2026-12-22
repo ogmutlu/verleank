@@ -337,14 +337,14 @@ theorem tri_sum_correct (n : Int) (_h_pre : Spec.tri_sum_pre n) :
     assert (proj / "dist" / "tri_sum_ffi.py").exists()
 
     # 5a. Generated FFIExports.lean does NOT check preconditions in Lean; it proves the
-    # weakened conditional `export_tri_sum_sound` while Python `tri_sum_ffi.py` enforces `@requires`.
+    # weakened conditional `export_tri_sum_sound`; Python `tri_sum_ffi.py` checks `@requires` on demand.
     ffi_exports_src = (proj / "lean" / "FFIExports.lean").read_text(encoding="utf-8")
     assert "dec_pre_tri_sum" not in ffi_exports_src
     assert "FFI.Codec.encErr 3" not in ffi_exports_src
     assert "theorem export_tri_sum_sound" in ffi_exports_src
     assert "((GeneratedSpec.tri_sum_pre _verleank_arg_0) →" in ffi_exports_src
     ffi_wrapper_src = (proj / "dist" / "tri_sum_ffi.py").read_text(encoding="utf-8")
-    assert "_check_spec_pre('tri_sum'" in ffi_wrapper_src
+    assert "_check_requires('tri_sum'" in ffi_wrapper_src
     tri_spec = importlib.util.spec_from_file_location(
         "_test_tri_sum_pre_ffi", proj / "dist" / "tri_sum_ffi.py"
     )
@@ -352,6 +352,7 @@ theorem tri_sum_correct (n : Int) (_h_pre : Spec.tri_sum_pre n) :
     tri_mod = importlib.util.module_from_spec(tri_spec)
     tri_spec.loader.exec_module(tri_mod)
     assert tri_mod.tri_sum(5) == 10
+    setattr(tri_mod, "CHECK_REQUIRES", True)
     with pytest.raises(ValueError):
         tri_mod.tri_sum(-1)
 
@@ -401,7 +402,7 @@ theorem tri_sum_correct (n : Int) (_h_pre : Spec.tri_sum_pre n) :
     assert "lean/Spec.lean" not in audit_data["tcb"]["untrusted_verified_files"]
     assert audit_data["tcb"]["speccore_symbols_in_tcb"] == []
     assert audit_data["tcb"]["ffi_preconditions"] == [
-        {"target": "tri_sum", "status": "enforced in Python FFI wrapper (assumed in export_sound)"}
+        {"target": "tri_sum", "status": "caller's responsibility (assumed by the proof; the Python wrapper can check it, off by default)"}
     ]
 
     # 7. Anti-cheating checks:
@@ -1353,7 +1354,7 @@ theorem eval_query_correct (q : Query) (_h_pre : Spec.eval_query_pre q) :
     assert by_name["lake_comparator"]["passed"] is True
     assert by_name["ffi_binary_integrity"]["passed"] is True
     assert audit_data["tcb"]["ffi_preconditions"] == [
-        {"target": "eval_query", "status": "caller-assumed (not enforced in Lean)"}
+        {"target": "eval_query", "status": "caller's responsibility (assumed by the proof; not checked)"}
     ]
 
 

@@ -171,6 +171,9 @@ def save_counterexamples(
     return path
 
 
+_DATACLASS_STRATEGIES: dict[tuple[type, int, int, StrategyProfile], SearchStrategy[Any]] = {}
+
+
 def strategy_for_type(
     tp: object,
     *,
@@ -231,14 +234,23 @@ def strategy_for_type(
         )
 
     if isinstance(tp, type) and is_dataclass(tp):
-        hints = get_type_hints(tp)
-        field_strats = {
-            f.name: strategy_for_type(
-                hints.get(f.name, int), int_min=int_min, int_max=int_max, profile=profile
-            )
-            for f in fields(tp)
-        }
-        return st.builds(tp, **field_strats)
+        key = (tp, int_min, int_max, profile)
+        if key not in _DATACLASS_STRATEGIES:
+            # Deferred, so that a recursive type (`Tree = Leaf | Node`) can refer to itself.
+            def build() -> SearchStrategy[Any]:
+                hints = get_type_hints(tp)
+                return st.builds(
+                    tp,
+                    **{
+                        f.name: strategy_for_type(
+                            hints.get(f.name, int), int_min=int_min, int_max=int_max, profile=profile
+                        )
+                        for f in fields(tp)
+                    },
+                )
+
+            _DATACLASS_STRATEGIES[key] = st.deferred(build)
+        return _DATACLASS_STRATEGIES[key]
 
     raise TypeError(f"Cannot automatically synthesize Hypothesis strategy for type {tp!r}.")
 

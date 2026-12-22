@@ -23,6 +23,7 @@ import subprocess
 from pathlib import Path
 
 from pyspec.transpiler import transpile_file_split
+from pyspec.ffi_gen import FFIBuildError
 from verleank.aeneas import (
     LOCKED_RUST_SOURCES,
     AeneasError,
@@ -34,7 +35,7 @@ from verleank.aeneas import (
     make_stage_dir,
     render_aeneas_lake_manifest,
     render_aeneas_lakefile,
-    render_rust_bridge_lean,
+    project_rust_bridge_lean,
     resolve_aeneas_toolchain,
     rust_crate_name,
     stage_aeneas_packages,
@@ -60,11 +61,12 @@ from verleank.manifest import (
     verify_ffi_artifact_locks,
     verify_locks,
 )
-from verleank.pbt_runner import run_python_pbt, run_rust_pbt, rust_cargo_env
+from verleank.pbt_runner import run_cargo, run_python_pbt, run_rust_pbt
 from verleank.rust_ffi import (
     generate_pyo3_cargo_toml,
     generate_pyo3_lib_rs,
     generate_rust_python_wrapper,
+    read_py_spec,
     rust_pyo3_module_name,
 )
 from verleank.rust_scaffold import (
@@ -73,6 +75,7 @@ from verleank.rust_scaffold import (
     rust_namespace_for,
     rust_spec_equiv_obligations,
 )
+from verleank.sandbox import SandboxError, is_within, make_agent_sandbox
 from verleank.scaffold import (
     PLACEHOLDER_MARKER,
     has_scaffold_marker,
@@ -95,8 +98,8 @@ from verleank.time_spec import (
 _AUDIT_CHECK_FILE = "_verleankAuditCheck.lean"
 
 
-def _run(cmd: list[str], cwd: Path, timeout_s: float, env: dict[str, str] | None = None) -> tuple[int, str]:
-    proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout_s, check=False)
+def _run(cmd: list[str], cwd: Path, timeout_s: float) -> tuple[int, str]:
+    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout_s, check=False)
     return proc.returncode, (proc.stdout + "\n" + proc.stderr).strip()
 
 
@@ -374,13 +377,13 @@ def audit_rust_project(
         report.checks.append(AuditCheck(name="spec_locks", passed=False, summary=str(exc)))
 
     # ------------------------------------------------------------------
-    # Check 1b (`--spec python`): deterministic re-transpilation of `spec/spec.py` + `RustBridge.lean`
+    # Check 1b (`--spec python`): deterministic re-transpilation of `spec/spec.py`
     # ------------------------------------------------------------------
     if with_py:
         spec_py = proj_dir / "spec" / "spec.py"
         transpiler_mode: TranspilerMode = transpiler if transpiler is not None else manifest.transpiler
         try:
-            backend = resolve_transpiler_backend(transpiler_mode, proj_dir)
+            backend = resolve_transpiler_backend(transpiler_mode)
             fresh = transpile_file_split(
                 spec_py,
                 types_namespace="GeneratedTypes",
@@ -398,15 +401,12 @@ def audit_rust_project(
                     py_mismatches.append("`lean/GeneratedTypes.lean` differs from fresh transpilation of `spec/spec.py`.")
             elif gen_types_path.exists():
                 py_mismatches.append("Unexpected `lean/GeneratedTypes.lean` when `spec/spec.py` declares no ADTs.")
-            bridge_path = lean_dir / "RustBridge.lean"
-            if not bridge_path.exists() or bridge_path.read_text(encoding="utf-8") != render_rust_bridge_lean():
-                py_mismatches.append("`lean/RustBridge.lean` differs from canonical generated bridge.")
             report.checks.append(
                 AuditCheck(
                     name="retranspile_determinism",
                     passed=not py_mismatches,
                     summary=(
-                        f"Re-transpiling `spec/spec.py` ({transpiler_mode}) matches `GeneratedSpec.lean` + `RustBridge.lean` byte-for-byte."
+                        f"Re-transpiling `spec/spec.py` ({transpiler_mode}) matches `lean/GeneratedSpec.lean` byte-for-byte."
                         if not py_mismatches
                         else f"{len(py_mismatches)} Python-spec transpilation mismatch(es)."
                     ),
@@ -438,25 +438,24 @@ def audit_rust_project(
         )
         # Never hand a crate that failed the static policy to cargo / Charon.
         return report
-    cargo_bin = shutil.which("cargo")
-    if cargo_bin is None:
+    if shutil.which("cargo") is None:
         report.checks.append(
             AuditCheck(name="rust_escape_scan", passed=False, summary="`cargo` executable not found on PATH.")
         )
         return report
-    rc, out = _run(
-        [cargo_bin, "check", "--lib", "--manifest-path", str(rust_dir / "Cargo.toml")],
-        rust_dir,
-        timeout_s,
-        env=rust_cargo_env(),
-    )
-    if rc != 0:
+    try:
+        sandbox = make_agent_sandbox(allow_unsandboxed=allow_unsandboxed)
+        cargo_check = run_cargo(["check", "--lib"], rust_dir=rust_dir, sandbox=sandbox, timeout_s=timeout_s)
+    except SandboxError as exc:
+        report.checks.append(lean_sandbox_failure(exc))
+        return report
+    if cargo_check.returncode != 0:
         report.checks.append(
             AuditCheck(
                 name="rust_escape_scan",
                 passed=False,
                 summary='`cargo check` with `RUSTFLAGS="-F unsafe-code"` failed.',
-                details=out,
+                details=(cargo_check.stdout + "\n" + cargo_check.stderr).strip(),
             )
         )
         return report
@@ -475,15 +474,39 @@ def audit_rust_project(
     translation: TranslationReport | None = None
     toolchain: AeneasToolchain | None = None
     try:
+        if (
+            aeneas_dir is None
+            and manifest.aeneas_dir
+            and is_within(Path(manifest.aeneas_dir).expanduser().resolve(), proj_dir)
+        ):
+            raise AeneasError(
+                "`verleank.toml` `[rust].aeneas_dir` points inside the project, so the agent controls the "
+                "translator. Pass `--aeneas-dir` to choose a trusted Aeneas checkout."
+            )
         toolchain = resolve_aeneas_toolchain(aeneas_dir, manifest_aeneas_dir=manifest.aeneas_dir)
         crate = rust_crate_name(rust_dir)
         if crate != manifest.rust_crate_name or rust_namespace_for(crate) != ns:
             raise AeneasError(
                 f"Crate name `{crate}` does not match the synced project (`{manifest.rust_crate_name}`)."
             )
-        translation = translate_rust_crate(rust_dir, None, ns, toolchain, timeout_s=timeout_s)
+        translation = translate_rust_crate(
+            rust_dir, None, ns, toolchain, timeout_s=timeout_s, sandbox=sandbox
+        )
         drift = compare_translation(translation, lean_dir / ns)
         drift.extend(check_translation_against_locks(manifest, translation, locks))
+        if with_py:
+            spec_types = [
+                ty for t in manifest.targets for ty in (*(p for _, p in t.spec_lean_params), t.spec_lean_ret_type)
+            ]
+            expected_bridge = project_rust_bridge_lean(
+                (proj_dir / "spec" / "spec.py").read_text(encoding="utf-8"), spec_types, translation.rust_adts, ns
+            )
+            bridge_path = lean_dir / "RustBridge.lean"
+            if not bridge_path.exists() or bridge_path.read_text(encoding="utf-8") != expected_bridge:
+                drift.append(
+                    "`lean/RustBridge.lean` differs from the bridge derived from `spec/spec.py` and the Rust types "
+                    "(manual edit or stale output; run `verleank sync`)."
+                )
         if manifest.has_time_bounds:
             timed_targets = [t.name for t in manifest.targets if t.has_time_bound]
             expected_tm = render_time_m_lean()
@@ -522,7 +545,7 @@ def audit_rust_project(
             ("Charon", translation.charon_version),
             ("Aeneas", translation.aeneas_version),
         ]
-    except (AeneasError, OSError, subprocess.TimeoutExpired) as exc:
+    except (AeneasError, SandboxError, OSError, subprocess.TimeoutExpired) as exc:
         report.checks.append(
             AuditCheck(
                 name="retranslate_determinism",
@@ -871,7 +894,7 @@ def audit_rust_project(
             AuditCheck(name="pbt_suites", passed=True, skipped=True, summary="Skipped via `--skip-pbt`.")
         )
     else:
-        rust_pbt = run_rust_pbt(proj_dir, timeout_s=timeout_s)
+        rust_pbt = run_rust_pbt(proj_dir, timeout_s=timeout_s, sandbox=sandbox)
         report.checks.append(
             AuditCheck(
                 name="rust_cargo_pbt",
@@ -925,11 +948,21 @@ def audit_rust_project(
             ffi_errors.append(f"Missing locked PyO3 shared library `{mod_prefix}*` in `.verleank/locks.json`.")
         elif ffi_targets:
             so_filename = Path(so_rels[0]).name
-            expected_files = {
-                "dist/py_bridge/Cargo.toml": generate_pyo3_cargo_toml(manifest, ffi_targets),
-                "dist/py_bridge/src/lib.rs": generate_pyo3_lib_rs(manifest, ffi_targets),
-                wrapper_rel: generate_rust_python_wrapper(manifest, ffi_targets, so_filename),
-            }
+            try:
+                expected_files = {
+                    "dist/py_bridge/Cargo.toml": generate_pyo3_cargo_toml(manifest, ffi_targets),
+                    "dist/py_bridge/src/lib.rs": generate_pyo3_lib_rs(manifest, ffi_targets, translation),
+                    wrapper_rel: generate_rust_python_wrapper(
+                        manifest,
+                        ffi_targets,
+                        so_filename,
+                        translation,
+                        spec_source=read_py_spec(proj_dir, manifest),
+                    ),
+                }
+            except FFIBuildError as exc:
+                expected_files = {}
+                ffi_errors.append(f"Re-deriving the FFI bridge failed: {exc}")
             for rel, expected_src in expected_files.items():
                 p = proj_dir / rel
                 if not p.exists():
@@ -963,7 +996,7 @@ def audit_rust_project(
         return report
 
     if not skip_pbt and with_py:
-        ffi_pbt = run_python_pbt(proj_dir, ffi_only=True, timeout_s=timeout_s)
+        ffi_pbt = run_python_pbt(proj_dir, ffi_only=True, timeout_s=timeout_s, sandbox=sandbox)
         if not ffi_pbt.passed and not ffi_pbt.skipped:
             report.checks.append(
                 AuditCheck(

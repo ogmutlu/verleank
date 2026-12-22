@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-echo "=== [1/2] Verifying core/lean (TCB: SpecCore, FFI, TranspilerCore, TranspilerProof) ==="
+echo "=== [1/2] Verifying core/lean (TCB: SpecCore, FFI, TranspilerCore, TranspilerProof, ContractProof) ==="
 (
   cd "$ROOT/core/lean"
   lake build

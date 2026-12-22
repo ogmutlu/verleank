@@ -143,18 +143,15 @@ def main : IO Unit := do
         (evalPyFunc emptyFnEnv (body #[.PEInt 7]) args == evalPyFunc emptyFnEnv (body #[]) args &&
           evalPyFunc emptyFnEnv (body #[]) args == .vInt (n % 8)) = true),
     checkPropIO "TranspilerCore: contract lowering retains quantifiers and comparisons"
-      (∀ limit : Int,
-        let body := LogicExpr.LogicBind "forall" #[⟨"n", .PTInt⟩] true
-          (.LogicOp "le" #[.LogicName "n", .LogicInt limit])
+      (∀ (limit : Int) (every : Bool),
+        let body := PyForm.FQuant every #[⟨"n", .PTInt⟩] (.FCompare "le" (.FName "n") (.FInt limit))
         let d : PyLogicDecl := ⟨"upper_bound", 0, "def", #[], .PTProp, body, #[], ""⟩
-        ((lower_logic_decl_spec d).body == body) = true),
+        ((lower_logic_decl_spec d).body == .LogicBind (if every then "forall" else "exists") #[⟨"n", .PTInt⟩] true
+          (.LogicOp "le" #[.LogicName "n", .LogicInt limit])) = true),
     expectFailsIO "TranspilerCore: replacing forall with exists changes the contract"
       (∀ limit : Int,
-        let body := LogicExpr.LogicBind "forall" #[⟨"n", .PTInt⟩] true
-          (.LogicOp "le" #[.LogicName "n", .LogicInt limit])
-        let bad := LogicExpr.LogicBind "exists" #[⟨"n", .PTInt⟩] true
-          (.LogicOp "le" #[.LogicName "n", .LogicInt limit])
-        (bad == body) = true),
+        let body (every : Bool) := PyForm.FQuant every #[⟨"n", .PTInt⟩] (.FCompare "le" (.FName "n") (.FInt limit))
+        (lower_form_spec (body false) true == lower_form_spec (body true) true) = true),
     expectFailsIO "TranspilerCore: broken OpAdd->OpSub mutant rejected by big-step semantics"
       (∀ (x y : Int),
         let pf : PyFunc := ⟨"add", #[⟨"x", .PTInt⟩, ⟨"y", .PTInt⟩], .PTInt,

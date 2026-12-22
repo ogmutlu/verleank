@@ -30,7 +30,7 @@ from verleank.aeneas import (
     extract_locked_decl_hashes,
     lean_type_to_rust_type,
     pascal_case,
-    render_rust_bridge_lean,
+    project_rust_bridge_lean,
     resolve_aeneas_toolchain,
     rust_bridge_expr,
     rust_crate_name,
@@ -61,6 +61,7 @@ from verleank.manifest import (
     validate_project_config,
 )
 from verleank.prompt_gen import write_agent_prompt
+from verleank.rust_types import RustAdt, RustAdts, RustCtor, RustType, RustTypeError, parse_rust_type
 from verleank.scaffold import (
     _STARTER_PYTHON_SPEC,
     AUTOGEN_PY_HEADER,
@@ -902,10 +903,69 @@ def _harness_arg(name: str, mode: str) -> str:
     return f"&{name}" if mode == "ref" else f"{name}.clone()"
 
 
-def render_spec_pbt_rs(manifest: ProjectManifest, signatures: dict[str, RustSignature]) -> str:
+def _arbitrary_types(rust_ty: str, adts: RustAdts, user_impls: str) -> dict[str, RustAdt]:
+    """User types that need a generated `Arbitrary` impl before `rust_ty` can be generated.
+
+    `user_impls` is `tests/common/mod.rs`: types that already implement `Arbitrary` there are left alone.
+    Raises `RustTypeError` for a type that needs a handwritten generator.
+    """
+    needed: dict[str, RustAdt] = {}
+
+    def visit(ty: RustType, inside: tuple[str, ...]) -> None:
+        if ty.head == "adt":
+            name = ty.path.rsplit("::", 1)[-1]
+            if re.search(rf"\bArbitrary\s+for\s+(?:\w+\s*::\s*)*{re.escape(name)}\b", user_impls):
+                return
+            adt = adts.get(ty.path)
+            if ty.path in inside or adt is None or adt.is_generic:
+                raise RustTypeError(f"`{name}` needs a handwritten `Arbitrary` in `tests/common/mod.rs`")
+            for f in (f for c in adt.ctors for f in c.fields):
+                visit(f.ty, (*inside, ty.path))
+            needed[ty.path] = adt
+        elif ty.head in ("Box", "unsupported", "slice") and inside:
+            raise RustTypeError(f"`{inside[-1].rsplit('::', 1)[-1]}` needs a handwritten `Arbitrary` in `tests/common/mod.rs`")
+        for arg in ty.args:
+            visit(arg, inside)
+
+    visit(parse_rust_type(rust_ty), ())
+    return needed
+
+
+def _render_arbitrary_impl(adt: RustAdt, crate: str) -> list[str]:
+    path = crate + adt.path.removeprefix("crate")
+
+    def build(ctor: RustCtor) -> str:
+        head = f"{path}::{ctor.name}" if adt.is_enum else path
+        if ctor.fields and ctor.fields[0].name is None:
+            return f"{head}({', '.join('Arbitrary::arbitrary(rng)' for _ in ctor.fields)})"
+        return f"{head} {{ {', '.join(f'r#{f.name}: Arbitrary::arbitrary(rng)' for f in ctor.fields)} }}"
+
+    if adt.is_enum:
+        arms = [f"            {i} => {build(c)}," for i, c in enumerate(adt.ctors[:-1])]
+        body = [f"        match rng.below({len(adt.ctors)}) {{", *arms, f"            _ => {build(adt.ctors[-1])},", "        }"]
+    else:
+        body = [f"        {build(adt.ctors[0])}"]
+    return [
+        "",
+        f"impl Arbitrary for {path} {{",
+        "    #[allow(unused_variables)]",
+        "    fn arbitrary(rng: &mut Rng) -> Self {",
+        *body,
+        "    }",
+        "}",
+    ]
+
+
+def render_spec_pbt_rs(
+    manifest: ProjectManifest,
+    signatures: dict[str, RustSignature],
+    adts: RustAdts | None = None,
+    user_impls: str = "",
+) -> str:
     """Auto-generated dependency-free PBT harness checking `lib.rs` against executable `spec.rs`."""
     crate = manifest.rust_crate_name
     ns = manifest.rust_namespace
+    generated: dict[str, RustAdt] = {}
     lines: list[str] = [
         RUST_AUTOGEN_HEADER,
         f"//! Auto-generated spec PBT for `{manifest.name}`: fuzzes every target of `src/lib.rs` against the",
@@ -939,7 +999,14 @@ def render_spec_pbt_rs(manifest: ProjectManifest, signatures: dict[str, RustSign
                     lean_type_to_rust_type(ty, rust_namespace=ns, owned=True, crate_prefix=f"{crate}::")
                     for _, ty in t.lean_params
                 ]
-            except AeneasError as exc:
+                if adts is not None:
+                    needed: dict[str, RustAdt] = {}
+                    for _, ty in t.lean_params:
+                        rust_ty = lean_type_to_rust_type(ty, rust_namespace=ns, owned=True, crate_prefix="crate::")
+                        if "crate::" in rust_ty:
+                            needed |= _arbitrary_types(rust_ty, adts, user_impls)
+                    generated |= needed
+            except (AeneasError, RustTypeError) as exc:
                 skip_reason = str(exc)
         lines.append("")
         if skip_reason or fn_sig is None:
@@ -1011,6 +1078,8 @@ def render_spec_pbt_rs(manifest: ProjectManifest, signatures: dict[str, RustSign
                 "}",
             ]
         )
+    for adt in generated.values():
+        lines.extend(_render_arbitrary_impl(adt, crate))
     return "\n".join(lines) + "\n"
 
 
@@ -1375,7 +1444,7 @@ def sync_rust_project(
             existing_manifest=existing,
             run_stage1=run_stage1,
         )
-        backend = resolve_transpiler_backend(transpiler_mode, proj_dir)
+        backend = resolve_transpiler_backend(transpiler_mode)
         split_res = transpile_file_split(
             spec_py,
             types_namespace="GeneratedTypes",
@@ -1395,7 +1464,6 @@ def sync_rust_project(
                 _set_writable(gen_types)
                 gen_types.unlink()
         _write_locked(lean_dir / "GeneratedSpec.lean", split_res.spec_lean)
-        _write_locked(lean_dir / "RustBridge.lean", render_rust_bridge_lean())
 
     if existing.has_user_locked_spec_lean:
         spec_lean = lean_dir / "Spec.lean"
@@ -1414,6 +1482,14 @@ def sync_rust_project(
     report = translate_rust_crate(rust_dir, lean_dir / namespace, namespace, toolchain, timeout_s=timeout_s)
     existing.rust_crate_name = crate
     existing.rust_namespace = namespace
+    if py_analysis is not None:
+        spec_types = [ty for t in py_analysis.manifest.targets for ty in (*(p for _, p in t.lean_params), t.lean_ret_type)]
+        _write_locked(
+            lean_dir / "RustBridge.lean",
+            project_rust_bridge_lean(
+                (proj_dir / "spec" / "spec.py").read_text(encoding="utf-8"), spec_types, report.rust_adts, namespace
+            ),
+        )
     # Before analysis, include `Spec` only when user-locked `Spec.lean` already exists; omit `SpecEquiv`.
     write_aeneas_lake_config(
         lean_dir,
@@ -1526,7 +1602,12 @@ def sync_rust_project(
     if spec_lang == "rust":
         _write_if_missing_or_marker(
             tests_dir / "spec_pbt.rs",
-            render_spec_pbt_rs(manifest, report.rust_signatures),
+            render_spec_pbt_rs(
+                manifest,
+                report.rust_signatures,
+                report.rust_adts,
+                (tests_dir / "common" / "mod.rs").read_text(encoding="utf-8"),
+            ),
             RUST_AUTOGEN_HEADER,
         )
     elif spec_lang == "python":

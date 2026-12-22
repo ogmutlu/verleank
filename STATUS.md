@@ -6,12 +6,12 @@
 * **Python Environment:** root `uv 0.12.21` (`pyproject.toml` + `uv.lock` -> `.venv`, Python 3.13.5, `ty 1.1.0`, `hypothesis 6.170.28`, `pytest 9.2.0`; no `mypy`/`pyright`)
 * **Latest verification gates**
   * `./scripts/verify_lean.sh` exited `0`:
-    * `core/lean` (TCB): `lake build` (29 jobs, including binary `FFI.Transpiler`), `bwrap` `lake check` accepted (`Classical.choice`, `propext`, `Quot.sound`), `lake test` (`core_pbt`: `20 passed, 0 failed`).
+    * `core/lean` (TCB): `lake build` (32 jobs, including binary `FFI.Transpiler` and `ContractProof`), `bwrap` `lake check` accepted (`Classical.choice`, `propext`, `Quot.sound`), `lake test` (`core_pbt`: `21 passed, 0 failed`).
     * `examples/lean`: `lake build` (76 jobs), staged `bwrap` `lake check` accepted (`Classical.choice`, `propext`, `Quot.sound`), `lake test` (`benchmark_pbt`: `16 passed, 0 failed`).
-  * `lean_verify` audited new and updated theorems/exports (`FFI.Codec.decUnit_encUnit`, `FFI.Codec.decProd_encProd`, `FFI.Transpiler.export_transpile_module`, `FFIExports.export_solve_sat_sound`) — all `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]` (or subset), `warnings: []` (zero `Lean.Elab` warnings).
+  * `lean_verify` audited new and updated theorems/exports (`FFI.Codec.decUnit_encUnit`, `FFI.Codec.decProd_encProd`, `FFI.Transpiler.export_transpile_module`, `FFIExports.export_solve_sat_sound`, `ContractProof.{lower_form_sound,contract_sound,lower_logic_decl_sound}`) — all `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]` (or subset), `warnings: []` (zero `Lean.Elab` warnings).
   * `uv run --offline --frozen --no-sync ty check --error-on-warning core/python/pyspec cli/verleank scripts tests` reported `All checks passed!`.
-  * `uv run --offline --frozen --no-sync pytest -v tests` reported `196 passed in 435.31s` (0 failed, 0 skipped).
-  * `uv run --offline --frozen --no-sync verleank audit projects/sat_solver` reported `PASS` across all 9 checks (binary native transpiler determinism, biconditional `SpecEquiv`, `bwrap` `lake comparator`, `3/3` Lean Plausible + `5/5` Python Hypothesis PBT, and kernel-verified FFI for BOTH direct ADT `solve_sat(CNF) -> SatResult` and `solve_dimacs` with runtime precondition enforcement).
+  * `pytest` over all of `tests`, run in parallel groups (2026-12-22): `386 passed, 3 skipped, 13 xfailed`, 0 failed. The 3 skipped tests need NumPy; `uv run --with numpy pytest tests/test_contract_fuzz.py -k 'wrapper or struct_fields or arrays_are or default'` reported `16 passed`. The `xfail`s are the thirteen contract forms that do not compile in Lean.
+  * `verleank audit` reported `PASS` for `projects/sat_solver`, `projects/rust_isqrt` and `projects/numpy_verified`.
 
 ---
 
@@ -433,8 +433,34 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
   - `uv run --offline --frozen --no-sync verleank audit projects/numpy_verified`: PASS (`python->rust`, fingerprint `6f51c6b4…`).
   - `uv run --offline --frozen --no-sync pytest -v tests`: **294 passed in 963.41s** (0 failed, 0 skipped).
 
+## Audit Sandbox, Structs/Enums for Rust, Contract Lowering Fixes & Random Contracts (ADR-038..042 — COMPLETE)
+
+- [x] **Audit sandbox (ADR-038):** every audit step that elaborates, builds or runs agent code (Lean, `cargo`, Charon, Python/FFI tests) runs inside `bwrap` (`cli/verleank/sandbox.py`).
+- [x] **Structs and enums with a Python spec and Rust (ADR-039):** `RustBridge.lean` and the PyO3 wrapper match dataclasses and unions to Rust types by name (`cli/verleank/rust_types.py`); generated `Arbitrary` implementations for `spec_pbt.rs`.
+- [x] **Contract lowering and `@requires` checks (ADR-040, `core/`):** tuple indexing and boolean tuple elements in contract lambdas; wrappers rebuild user classes before the check. `projects/sat_solver/dist` rebuilt.
+- [x] **Random contracts (ADR-041):** `tests/contract_fuzz.py`, `tests/test_contract_fuzz.py`. No contract that compiled had a different truth value in Lean. Both tests also passed on extra seeds, and they catch the re-planted ADR-040 class bug and ten other planted translation bugs.
+- [x] **Exact values for `@requires` (ADR-042):** both wrappers convert arguments by declared type before the check; `projects/{sat_solver,numpy_verified}` rebuilt.
+- **Known issues:**
+  - (strict `xfail` tests in `tests/test_contract_fuzz.py`) Nine contract forms pass the checker but produce Lean that does not compile (for example `len(<str>)` and `x if c else None`).
+- Verification (2026-12-22): `ty` `All checks passed!`; `pytest` `341 passed, 2 skipped, 11 xfailed`; `./scripts/verify_lean.sh` exited `0` (`core_pbt` 21/21, `benchmark_pbt` 16/16, axioms `{Classical.choice, propext, Quot.sound}`); `scripts/generate_specs.py` changed nothing; audits PASS: `sat_solver` (`fbca2e60…`), `rust_isqrt` (`eee640c7…`), `numpy_verified` (`6f51c6b4…`).
+
+## Preconditions Left to the Caller & Verified Contract Translation (ADR-043..047 — COMPLETE)
+
+- [x] **Preconditions (ADR-043):** the wrappers no longer check `@requires` by default; `CHECK_REQUIRES = True` turns the check on, and it warns when `spec/spec.py` or the function in it is missing. The audit report calls preconditions the caller's responsibility.
+- [x] **Contract translation (ADR-044):** `ast_lower.py` builds a `PyForm`; `lower_form` in `transpiler_core.py` translates it; `core/lean/ContractProof.lean` proves that the Lean formula means what the Python contract means (`lower_form_sound`, `contract_sound`, `lower_logic_decl_sound`).
+  - `lean_verify` on all three: `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, `warnings: []`.
+  - Generated Lean is byte-identical for all specs in the repository and 1,500 random contracts.
+- [x] **Comparison with CPython, lambdas and `match` (ADR-045):** `tests/test_contract_fuzz.py` compares the proof's definition of Python's meaning (`evalWith`) with CPython. The proof now covers lambdas in `count_p` / `forall_in_range` / `exists_in_range`, and `match`.
+  - Covers all 19 contracts and 8 helper definitions in `examples/` and `projects/`.
+  - The proof fails for 12 of 14 planted translation bugs; the other two are harmless (ADR-045).
+- [x] **Optionals (ADR-046):** fixed two bugs where accepted Python meant something else in Lean: `as` patterns on optionals, and optionals inside optionals (now rejected).
+- [x] **`all`, `any` and list comprehensions everywhere (ADR-047):** all three work in function bodies and in contracts, also as `all([...])` and `all(flags)`. `ContractProof.lean` covers comprehensions; the same random expressions are now also tested as function bodies against CPython.
+- **Known issue:** thirteen contract forms pass the checker but produce Lean that does not compile (strict `xfail` tests in `tests/test_contract_fuzz.py`). They cannot cause a wrong proof, so they have low priority.
+- **`lean_verify` after regenerating `TranspilerCore.lean`:** the editor server may still use the old build and report `sorryAx`. Repeat the call, or use `#print axioms` on the built files.
+- **Not covered by the proof:** a named function as the predicate of `count_p` / `forall_in_range` / `exists_in_range`; `len` of a string. `forall` / `exists` are covered, but their definition cannot be compared with CPython.
+- Verification (2026-12-22): `ty` `All checks passed!`; `pytest` over all of `tests` in parallel groups: `386 passed, 3 skipped, 13 xfailed`, 0 failed (the 3 skipped need NumPy and pass with `uv run --with numpy`); `./scripts/verify_lean.sh` exited `0` (`core/lean` 32 jobs, `core_pbt` 21/21, `examples/lean` 76 jobs, `benchmark_pbt` 16/16, kernel replay accepted, axioms `{Classical.choice, propext, Quot.sound}`); audits PASS: `sat_solver` (`fbca2e60…`), `rust_isqrt` (`eee640c7…`), `numpy_verified` (`6f51c6b4…`).
+
 ## Concrete Starting Task for Next Session
 
-1. Review and commit the ADR-033 + ADR-034 working tree (`verleank hunt`, Python-spec Rust + `RustBridge`, `TimeM`, PyO3/`rust-numpy` FFI, `verleank bench`, and verified + optimized `projects/numpy_verified/`).
-2. Next optional frontend milestone: `--from c` (Meta `proofcert` + `lean-compcert` verified C-to-x86-64 assembly → `.so` → Python `ctypes`/PyO3).
-3. Remaining hardening items: print spec fingerprint during `verleank sync`, sandbox FFI PBT / `cargo test` in `verleank audit`, and audit `len(str)` / string indexing / `Inhabited` for generated sums.
+1. Verified PyYAML double-quoted string writer in `projects/` (`yaml.safe_dump` changes some strings in deeply nested data).
+2. Optional: `verleank eval` (batch runner over Verina / AlgoVeri), a verified `np.unpackbits`, and printing the spec fingerprint during `verleank sync`.

@@ -435,6 +435,147 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or design
   - Every supported `(spec, impl, spec_mode)` combination shares one orthogonal CLI, one manifest schema, and one uniform audit trust boundary.
   - Migrated all three showcase projects (`projects/sat_solver`, `projects/rust_isqrt`, `projects/numpy_verified`) to the clean manifest format and added full E2E coverage for `--spec-mode extend` (Lean and Rust), extra Lean-only targets, standalone `Spec.*_prop` theorems, `--spec lean --impl python`, and `--spec lean --impl lean --lock-impl`.
 
+## ADR-038: One Sandbox for All Agent Code in `verleank audit` (Lean, Rust, Python)
+* **Context:** ADR-032 sandboxed Lean only; `cargo test` and the Python/FFI tests still ran agent code with the auditor's privileges. Closing that gap turned up further ways for project files to run code outside the sandbox. The first four were reproduced with harmless probes; the last two follow from how elan and nightly cargo resolve those files:
+  1. A crate could run code during `cargo check` and Charon, not only `cargo test`: a `path` dependency brings its own `build.rs`, and the policy scan did not look at dependencies.
+  2. A `rust-toolchain.toml` in the project makes the rustup shim run a project-supplied `cargo` / `rustc`.
+  3. The compiled `py2lean` backend was cached in `<project>/.verleank/native_transpiler/` and loaded into the audit process itself, guarded only by the hash of a public file. A planted build could have forged a passing report.
+  4. The Lean sandbox bound `/` read-only, which left Unix sockets usable: code inside it could connect to the session bus and to the user's `systemd`, which start programs outside the sandbox. `lake comparator` was not affected (it hides `/run/user`).
+  5. elan follows the project's `lean-toolchain`, which can name a release of any GitHub repository, and the audit started `lean` in the project to locate the toolchain.
+  6. `cargo-features` in `Cargo.toml` unlocks nightly-only profile settings such as `rustflags`, and Charon uses a nightly cargo.
+* **Decision:**
+  - `cli/verleank/sandbox.py` holds the one `bwrap` policy: ADR-032's, plus `/run` and `/var` hidden (as in Lake's own sandbox) and a refusal to expose any directory that contains a hidden one. `LeanRunner` uses it for `lake` / `lean`; `AgentSandbox` uses it for `cargo check`, `cargo test`, Charon and pytest.
+  - Cargo and Charon work on a throwaway copy of `rust/` without `target/`, mounted at the crate's own path. The project is read-only and no cached build output is trusted.
+  - Python tests see the project read-only. `[hunt].packages` are installed on the host from wheels only (`uv pip install --only-binary :all:`, cache first), because building a source distribution runs its code. `[hunt].python` is located without being run and starts only inside the sandbox.
+  - `validate_rust_crate_policy` allows only `Cargo.toml` tables that describe the crate itself, and rejects dependencies, toolchain files and enclosing workspaces. It applies to every `verleank` command that builds the crate, not only to the audit.
+  - The compiled transpiler is cached in `core/lean/.lake/native_transpiler/<source hash>/`, never in a project.
+  - The audit requires `lean/lean-toolchain` to equal verleank's own pin, refuses an `[rust].aeneas_dir` inside the project, refuses projects with symlinks that lead outside them (new `project_symlinks` check, reported only on failure), and exposes `path` dependencies only if they are Lake packages.
+  - The check keeps the name `lean_sandbox` so `--json` consumers do not break; it now covers all agent code.
+* **Consequence:**
+  - Rust crates with dependencies are now rejected by `sync`, `translate`, `pbt`, `ffi` and `audit`. The guide already described `rust/` as dependency-free.
+  - Property tests that write into the project, or need the network, fail under `verleank audit` (they still work under `verleank pbt`).
+  - Remaining limits:
+    - `verleank pbt`, `hunt`, `bench` and `ffi` still run agent code on the host; only `audit` is meant for untrusted projects.
+    - The rest of the host filesystem (`/etc`, `/usr`, `/opt`, ...) stays readable inside the sandbox.
+    - An `[rust].aeneas_dir` elsewhere on the machine is trusted. Pass `--aeneas-dir` to choose the checkout yourself.
+    - The Rust FFI `.so` is checked against `locks.json`, which the agent can write, and is not rebuilt. It is only ever loaded inside the sandbox.
+
+## ADR-039: Rust Structs and Enums in Python Specs and the Python FFI
+* **Context:** Aeneas translates structs and enums, but verleank stopped at its own two borders. `rust_bridge_fn` rejected user types under `--spec python`, and `rust_ffi.py` rejected them for every spec language. Tuples with a Python spec also failed, because `analyze.py` left `tuple[...]` untranslated. The main risk is a silent mismatch: two swapped fields of one type still typecheck in Lean. Aeneas's Lean output cannot rule that out, because it drops the field names of enum variants.
+* **Decision:**
+  - `cli/verleank/rust_types.py` reads types, field names and variant names from Charon's LLBC (`TranslationReport.rust_adts`).
+  - `render_adt_bridges` pairs a Python dataclass or union with the Rust struct or enum of the same name and requires equal sets of field and variant names. Order is free. Unnamed fields, generic types and a missing or duplicate Rust type are errors. A variant that wraps one struct (`Mark(Point)`) takes that struct's field names.
+  - The generated functions (`RustBridge.toSpec_<T>`, `@[simp]`) are appended to the locked `lean/RustBridge.lean`. `sync` now writes that file after the translation, and `audit` compares it in `retranslate_determinism`, where the fresh LLBC exists, instead of `retranspile_determinism`. Projects without such types keep the same file byte for byte.
+  - The PyO3 bridge converts through a local `Bridge` trait. The Rust code names every field, so `rustc` checks names and types again. The facade's dataclasses are keyword-only and are passed to each native call as `_TYPES`; there is no global state in the extension. `@requires` predicates get values rebuilt with the spec's own classes, so `match` in a predicate works.
+  - `verleank ffi` runs Charon + Aeneas only when a target needs this bridge, for the field names and to tell `&T` from `T`.
+  - `spec_pbt.rs` gets generated `Arbitrary` impls, except for types that `tests/common/mod.rs` already covers. Python strategies for dataclasses are deferred, so recursive types no longer overflow the stack.
+* **Consequence:**
+  - Values with user types are copied, not shared; NumPy arrays stay zero-copy only as direct arguments and results.
+  - `RustBridge.lean` is part of the TCB and now depends on Charon's field names, which the audit already trusts for the translation itself.
+  - A type used by a Python spec must live in the locked `rust/src/types.rs`; `check_locked_spec_closure` enforces it.
+
+## ADR-040: Typed Contract Formulas and Class-Correct Precondition Checks (`core/`)
+* **Context:** Two bugs in the TCB, both older than ADR-039.
+  1. `ast_lower._logic` (contract lambdas and `Prop` definitions) did not track the types of lambda and comprehension variables. `res[0]` on a tuple became a list lookup, and a comparison inside a tuple (`(xs, len(xs) > 0)`) stayed a `Prop` where Lean needs a `Bool`. Both produced Lean that does not compile. Executable functions use a different path and were correct.
+  2. The generated Lean FFI wrapper evaluated `@requires` on the caller's dataclasses, while the predicate's `match` tests the classes of `spec.py`. A valid value could be rejected, and with a `case _: return True` branch an invalid one was accepted, so the exported theorem's hypothesis did not hold for that call. Kernel-checked proofs were not affected.
+* **Decision:**
+  - `_bound` scopes variable types while a lambda or comprehension body is lowered. Tuple indexing emits the new `tuple_get` operation, printed like the executable path's projection. Tuple and list elements that are propositions are wrapped in `decide`.
+  - Elements that `decide` cannot handle (`forall`/`exists`, equality of union values) raise a `LowerError` that points to a `@spec` function.
+  - `ffi_gen.PY_TO_SPEC` rebuilds arguments that contain user types with the classes of `spec.py` before the check. The Rust wrapper uses the same function; its first version skipped sequences other than `list` and `tuple`.
+* **Consequence:**
+  - Every existing spec translates byte for byte as before. `transpiler_core.py` is unchanged, so `TranspilerCore.lean` and its proofs are too.
+  - Lean FFI wrappers with user types must be rebuilt with `verleank ffi`; until then `audit` reports them as stale. `projects/sat_solver` was rebuilt. Its precondition reads fields only, so it was never affected.
+  - The check walks the whole argument once more in Python on each call.
+
+## ADR-041: Random Contracts as the Test Oracle for Contract Lowering and FFI Preconditions
+* **Context:** Function-body lowering is proved and fuzzed, but only one hand-written contract was ever compared between Python and Lean. A contract that is translated wrongly but still compiles makes Lean prove the wrong statement, and `verleank audit` cannot notice because it re-runs the same translator. ADR-040 fixed two bugs in this untested area.
+* **Decision:**
+  - `tests/contract_fuzz.py` generates well-typed contracts. It goes through every contract operation in turn instead of picking at random, and most contracts have the form `res == <expression>` with `res` set to the true value half of the time. An earlier version made mostly trivial contracts and missed a re-planted ADR-040 bug.
+  - `tests/test_contract_fuzz.py` compares the Python predicate with `decide` on the Lean proposition, and calls the real generated Lean and Rust wrappers (compiled library stubbed) with dataclasses from the wrapper and from a second import of `spec.py`.
+  - Known gaps are strict `xfail` tests and are left out of the generator, so closing one makes its test fail until the mark is removed.
+* **Consequence:**
+  - No contract that compiled had a different truth value in Lean.
+  - The tests exposed that both wrappers evaluated `@requires` on inexact values; ADR-042 fixes it.
+  - **Open, fails loudly:** nine contract forms pass the checker but produce Lean that does not compile; `test_accepted_contract_compiles` lists them.
+  - Three wrapper cases need `uv run --with numpy pytest tests/test_contract_fuzz.py`; the project environment has no NumPy and skips them.
+
+## ADR-042: `@requires` Is Checked on Exact Values
+* **Context:** The wrappers evaluated `@requires` on the caller's own values. In the Rust wrapper these could be 64-bit NumPy integers, also nested in lists, tuples, structs and `Option`, so `x * x < 100` passed for `x = 2**32`. In the Lean wrapper a `tuple` or `deque` given for a `list` never equals a list, so `xs != [1]` passed for `(1,)`. The proof's hypothesis was then false for an accepted call.
+* **Decision:**
+  - `_to_spec(value, ty)` follows the declared type: exact `int`s, real lists and tuples, and the classes of `spec.py`. Both generators render `ty` and the `_SPEC_FIELDS` table; an unknown class is a `TypeError`.
+  - The Rust wrapper converts array parameters with `.tolist()`, except when `spec.py` uses the parameter only as `len(...)` in `@requires` (`_only_measured`). Conversion made `take_wrap` about 55 times slower at 1e6 elements, and the length of an array is already exact.
+* **Consequence:**
+  - `generate_rust_python_wrapper` takes the text of `spec.py`; `verleank audit` passes the locked file, so the exemption is re-derived.
+  - A rule that reads the contents of an array costs one conversion of that array per call.
+  - `projects/sat_solver` and `projects/numpy_verified` were rebuilt; the `numpy_verified` wrapper is unchanged.
+  - When `spec/spec.py` was missing at run time, both wrappers skipped the check without a warning; ADR-043 adds one.
+
+## ADR-043: Preconditions Are the Caller's Responsibility
+* **Context:** The exported theorem says "precondition implies postcondition", so it holds whether or not anybody checks the input. The audit report nevertheless said that preconditions are "enforced in Python FFI wrapper", which made the check look like part of the guarantee. It also costs time: a sortedness rule takes longer than the binary search it guards.
+* **Decision (user, 2026-12-22):**
+  - The wrappers of both lanes do **not** check `@requires` by default. `CHECK_REQUIRES = True` in `dist/<pkg>_ffi.py` turns the check on, for example while debugging. The generated `playground.py` turns it on, because its sample arguments may violate a rule.
+  - The audit report and the docs call preconditions the caller's responsibility.
+  - If the check is on but the function cannot be found in `spec/spec.py`, for example because the file is missing, its first call emits a `RuntimeWarning`.
+  - The check is not moved into Lean (see ADR-035). A function that has to handle bad input should say so in its postcondition.
+* **Consequence:**
+  - A call that violates `@requires` usually returns a meaningless result without an error: `take_wrap` on an empty array returns `[0, 0]`, and `solve_sat` with an undeclared variable returns `Sat([False])`. Type errors, and negative values for `nat`, are still rejected.
+  - `PY_CHECK_REQUIRES` in `core/python/pyspec/ffi_gen.py` is the one implementation for both lanes. ADR-042 still describes how the values are converted when the check is on.
+  - `projects/sat_solver` and `projects/numpy_verified` were rebuilt; `sat_solver`'s domain tests turn the check on.
+
+## ADR-044: Verified Translation of Contracts
+* **Context:** The meaning of function bodies was proved to survive translation, but contracts went from the Python AST straight to the Lean formula in about 400 unproved lines, and the only theorem said that the finished formula is copied unchanged. A mistranslated contract makes Lean prove the wrong statement, and nothing later can notice.
+* **Decision:**
+  - `ast_lower.py` now only builds a `PyForm`, a tree of the contract as written, with names and the two meanings of `+` resolved. `lower_form` in `transpiler_core.py` makes every other choice: `Prop` or `Bool`, `decide`, quantifier bounds, filters, `= true`, and natural-number conversions.
+  - `core/lean/ContractProof.lean` defines what a `PyForm` means in Python (`evalForm`) and what a formula means in Lean (`meaning`). `lower_form_sound` proves that whenever Python has a value, Lean means the same value; `contract_sound` states it for `Prop`s and `lower_logic_decl_sound` for the generated `_pre` / `_post`.
+  - `evalForm` has no value where Python raises, for what the checker rejects (such as an unguarded index), and for constructs that are not covered yet.
+  - `meaning` gives a tuple or array with a bare `Prop` element an arbitrary value, because Lean would not elaborate it. The ADR-040 bug therefore breaks the proof.
+* **Consequence:**
+  - The generated Lean is byte-identical for every spec in the repository and for 1,500 random contracts.
+  - The proof fails for each of 7 planted bugs, among them the ADR-040 tuple bug, a wrong range bound, an ignored filter and swapped operands.
+  - Covered: 18 of the 19 contracts in `examples/` and `projects/`, and 92% of 3,000 random formulas. **Not covered:** lambdas given to `count_p`, `forall_in_range` and `exists_in_range`, `match` in `Prop` definitions, `len` and `<` on strings, and `in` on a list of optionals. The counts above only look for lambdas and `match`.
+  - **Still trusted:** that `evalForm` describes Python; parsing and name resolution (`ast_lower.py`); the printer and Lean's elaboration; and that `SpecCore` predicates match `pyspec.predicates`. `tests/test_contract_fuzz.py` tests these together.
+  - The theorem `lower_logic_decl_preserves_formulas` is replaced by `lower_logic_decl_sound`.
+  - ADR-045 extends the coverage and compares the definition of Python's meaning with CPython.
+
+## ADR-045: Contract Proof Compared with CPython, Lambdas and `match` Covered
+* **Context:** ADR-044 is only as good as its hand-written definition of what a contract means in Python, and nothing compared that definition with Python. It also left out lambdas given to `count_p`, `forall_in_range` and `exists_in_range`, and `match` in `Prop` definitions.
+* **Decision:**
+  - `evalWith` is a computable version of the definition with the meaning of `forall` / `exists` as a parameter; `evalForm` is `evalWith` with the real quantifiers. `tests/test_contract_fuzz.py` runs `evalWith` on random contracts, on contracts with unguarded indexing, on random `match` helpers, and on every built-in total function with all small arguments, and requires CPython's result.
+  - Optional values are represented as Python sees them, the value itself or `None`. The first version wrapped them in `some`, and the comparison showed that it was wrong for `a == Box(b, 2)` with an optional field: `False` in the definition, `True` in Python and in the real Lean.
+  - `FSpan` represents the three predicates with a lambda, and `lower_span` translates it. The proof uses the real `SpecCore.CountP`, `ForallInRange` and `ExistsInRange`. `match` is covered with nested, alternative and `as` patterns.
+  - `FLambda` is removed. A lambda anywhere else in a formula is rejected. Comparing two lambdas used to be accepted, although Python compares identity and Lean compares behaviour.
+* **Consequence:**
+  - All 19 contracts and 8 helper definitions in `examples/` and `projects/` are covered. The generated Lean did not change.
+  - The comparison catches 9 of 10 mistakes planted in the definition. The tenth, `some p` also matching `None`, makes no difference for the patterns that the test generates; looking into it led to the `as` bug of ADR-046. The proof fails for 12 of 14 bugs planted in the translator. The other two omit a `Prop`-to-`Bool` conversion that Lean inserts itself.
+  - **Not covered:** a named function as the predicate of the three span predicates; `len` of a string. `forall` and `exists` cannot be run in Python, so their definition is still reviewed by hand only. The assumptions in the header of `ContractProof.lean` remain.
+  - The comparison led to two soundness bugs in the unproved part of `core/`, fixed in ADR-046.
+
+## ADR-046: Optionals Mean the Same in Python and Lean
+* **Context:** ADR-045 exposed two places where accepted Python had a different meaning in Lean, in contracts and in function bodies. The generated Lean compiled, and the proof could not notice, because both happen before `lower_form`. No spec in this repository was affected.
+  1. `case Box(_ as v, _)` on an optional field became `Box.mk (some (v@_)) _`, which does not match `none`. Python matches `None`.
+  2. Python has a single `None`, but `Option (Option α)` has `none` and `some none`. For `a == [None]`, `get_opt(a, 0) is None` is `True` in Python and was false in Lean.
+* **Decision:**
+  - `_pattern` in `ast_lower.py` adds no `some` around an `as` pattern whose inner pattern can match `None`.
+  - The checker rejects `Optional[T]` when `T` is `None` or optional itself (`E_TYPE`), as the FFI already did.
+  - `ast_lower.py` rejects `get_opt` on a list whose elements may be `None`, and on a list whose element type it cannot determine. `get_or(xs, i, None)` reads such a list. The variable of a lambda in `count_p`, `forall_in_range` and `exists_in_range` now has a type, so the check also works there.
+* **Consequence:**
+  - The generated Lean is byte-identical for every spec in the repository and for 1,500 random contracts, and none of them is rejected.
+  - `tests/test_formula_lowering.py` covers both. The random `match` helpers now contain `as` patterns, and with the old behaviour put back, the comparison of ADR-045 fails.
+  - Specs that use `Optional[Optional[T]]`, or `get_opt` on a `list[T | None]`, must be rewritten.
+
+## ADR-047: `all`, `any` and List Comprehensions in Bodies and Contracts
+* **Context:** `all(...)` / `any(...)` worked only in contracts, and list comprehensions only in function bodies. The two are translated by different code.
+* **Decision:**
+  - **Bodies:** two new primitives, `PrimAll` and `PrimAny`, apply to a comprehension. The printer fuses the two into `xs.attach.toList.all (fun ⟨x, _⟩ => ...)` or `(List.finRange n).all (...)`. `attach` keeps recursive functions terminating. `toList` is there because `simp` gets stuck on `xs.attach.all`.
+  - **Contracts:** a new form `FComp` becomes `Array.map` over `Array.filter`; `range(lo, hi)` becomes an array. The variable has a type in the generated Lean, because Lean otherwise takes a `bool` variable for a `Prop`.
+  - `all([...])` and `all(flags)` mean the same as the generator form in both places. `flags` becomes `flag for flag in flags`.
+  - The checker rejects `all` and `any` over values that are not `bool`, and `if n` with an `int` in a generator.
+* **Consequence:**
+  - `ContractProof.lean` covers `FComp` and `range`; its theorems are unchanged. The proof fails for each of 5 bugs planted in the new translation. The printer is outside the proof: random tests or the exhaustive range check catch each of 5 bugs planted there.
+  - Random contracts now contain comprehensions, and the same generator also tests function bodies against CPython.
+  - The generated Lean of every existing spec is unchanged.
+  - **Known gaps (Lean does not compile, so nothing wrong can be proved):** `any(... for v in [None, a])` as an argument of a class or function in a contract; `[get_opt(xs, i), None]` in a body.
+
 <!-- Template for new entries:
 ## ADR-NNN: Short Title
 * **Context:** What problem, quirk, or trade-off came up?

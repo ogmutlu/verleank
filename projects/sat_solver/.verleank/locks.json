@@ -9,7 +9,7 @@
   "ffi_impl_sha256": "203ac8417ed5f0b759fdfc801813042214b4d284413445f4c6a3a7c69c8411ea",
   "ffi_artifacts": {
     "dist/_sat_solver_capi.cpython-313-x86_64-linux-gnu.so": "79e2ba8a88b2531532ae386619a4eef830ada61c4c73723f993a3e1a1504a4d4",
-    "dist/sat_solver_ffi.py": "252952d5b68c9f7062ed980918603d1b10047b480fce2588f092933e9ed03aaa",
+    "dist/sat_solver_ffi.py": "0c56bd194f745513840c2a90a31964916d72311b3cbfa2932570ee5b7621b1f9",
     "dist/sat_solver_shim.c": "a0ebea810911f899546af30cca2fbaf7b5d87cd3dc889280a24fb518466da304",
     "lean/FFIExports.lean": "5edb3126e4d62bd4cbc6b3a10bb1cad75d06c5f5949b5537460a24228cdd596b"
   }

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import shutil
 import stat
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from pyspec import ffi_gen, transpiler_core
 from pyspec.ffi_gen import BuiltFFILibrary, extension_filename
 from pyspec.transpiler import TranspileBackend, transpile_file_split
 from pyspec.transpiler_native import NativeTranspiler, build_native_transpiler
@@ -1415,6 +1419,13 @@ def render_playground_py(manifest: ProjectManifest, project_dir: Path | None = N
                     ]
                 )
 
+    if manifest.spec_lang == "python" and any(t.source_has_pre and t.pre_decidable for t in ffi_targets):
+        lines.extend(["", "# Off by default: report calls that violate `@requires` instead of running them."])
+        if ffi_optional:
+            lines.extend(["if verified is not None:", "    verified.CHECK_REQUIRES = True"])
+        else:
+            lines.append("verified.CHECK_REQUIRES = True")
+
     target_names_csv = ", ".join(t.name for t in ffi_targets) if ffi_targets else "(none)"
     py_names_csv = ", ".join(py_callables)
     lines.extend(
@@ -1548,43 +1559,52 @@ class SyncReport:
     prompt_path: Path | None = None
 
 
+def _native_transpiler_stamp(repo_lean_dir: Path) -> str:
+    """Digest of everything the compiled transpiler is built from."""
+    digest = hashlib.sha256()
+    sources = [
+        repo_lean_dir / "lean-toolchain",
+        repo_lean_dir / "TranspilerCore.lean",
+        *sorted((repo_lean_dir / "FFI").iterdir()),
+        *(Path(m.__file__) for m in (ffi_gen, transpiler_core)),
+    ]
+    for src in sources:
+        digest.update(f"{src.name} {sha256_file(src)}\n".encode())
+    return digest.hexdigest()[:32]
+
+
 def resolve_transpiler_backend(
     mode: TranspilerMode,
-    project_dir: Path,
     *,
     repo_lean_dir: Path = REPO_LEAN_DIR,
 ) -> TranspileBackend:
-    """Resolve `"python"` or `"native"` (compiled Lean `TranspilerCore` `.so`) transpiler backend."""
+    """Resolve `"python"` or `"native"` (compiled Lean `TranspilerCore` `.so`) transpiler backend.
+
+    The compiled backend is loaded into this process, so it is cached next to verleank's own Lean
+    build products and never inside a project, where the agent could replace it.
+    """
     if mode == "python":
         return "verified"
-    cache_dir = project_dir.resolve() / ".verleank" / "native_transpiler"
-    so_path = cache_dir / extension_filename("verleank_transpiler")
-    wrapper_path = cache_dir / "verleank_transpiler_ffi.py"
-    shim_path = cache_dir / "verleank_transpiler_shim.c"
-    stamp_path = cache_dir / "transpiler_lean.sha256"
-    transpiler_lean = repo_lean_dir.resolve() / "FFI" / "Transpiler.lean"
-    expected_stamp = sha256_file(transpiler_lean) if transpiler_lean.exists() else ""
-    if (
-        so_path.exists()
-        and wrapper_path.exists()
-        and stamp_path.exists()
-        and stamp_path.read_text(encoding="utf-8").strip() == expected_stamp
-        and "def transpile_module(" in wrapper_path.read_text(encoding="utf-8")
-    ):
-        return NativeTranspiler(
-            BuiltFFILibrary(
-                module_name="verleank_transpiler",
-                so_path=so_path,
-                wrapper_path=wrapper_path,
-                c_shim_path=shim_path,
-                lean_export_path=None,
-                init_symbol="cached",
-            )
+    lean_dir = repo_lean_dir.resolve()
+    cache_root = lean_dir / ".lake" / "native_transpiler"
+    cache_dir = cache_root / _native_transpiler_stamp(lean_dir)
+    if not cache_dir.is_dir():
+        cache_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="build-", dir=cache_root) as tmp:
+            build_native_transpiler(Path(tmp) / "out", lean_project_dir=lean_dir)
+            # Publish atomically; if a concurrent run got there first, use its identical build.
+            with contextlib.suppress(OSError):
+                (Path(tmp) / "out").rename(cache_dir)
+    return NativeTranspiler(
+        BuiltFFILibrary(
+            module_name="verleank_transpiler",
+            so_path=cache_dir / extension_filename("verleank_transpiler"),
+            wrapper_path=cache_dir / "verleank_transpiler_ffi.py",
+            c_shim_path=cache_dir / "verleank_transpiler_shim.c",
+            lean_export_path=None,
+            init_symbol="cached",
         )
-    built = build_native_transpiler(cache_dir, lean_project_dir=repo_lean_dir)
-    if expected_stamp:
-        stamp_path.write_text(expected_stamp + "\n", encoding="utf-8")
-    return built
+    )
 
 
 def init_project(
@@ -1740,9 +1760,7 @@ def sync_project(
         manifest.transpiler = transpiler_mode
 
         # Deterministic verified py2lean generation -> locked GeneratedTypes (if ADTs) + GeneratedSpec (`@oracle` skipped)
-        backend = resolve_transpiler_backend(
-            transpiler_mode, proj_dir, repo_lean_dir=repo_lean_dir
-        )
+        backend = resolve_transpiler_backend(transpiler_mode, repo_lean_dir=repo_lean_dir)
         split = transpile_file_split(
             spec_py,
             types_namespace="GeneratedTypes",

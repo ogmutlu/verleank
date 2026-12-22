@@ -47,7 +47,7 @@ Under **`--spec-mode extend`** (or `--spec lean`), you own and SHA-256-lock `lea
 
 Required system tools:
 - **Lean 4.36.0** (`lean`, `lake`) — pinned in [`core/lean/lean-toolchain`](core/lean/lean-toolchain) (`leanprover/lean4:v4.36.0`).
-- **Bubblewrap (`bwrap`)** — used by Lean 4.36's `lake comparator` for sandboxed kernel replay.
+- **Bubblewrap (`bwrap`)** — used by Lean 4.36's `lake comparator` for sandboxed kernel replay, and by `verleank audit` to run all agent code (Lean, Rust, Python).
 - **`uv`** — manages the Python 3.13+ environment (`ty`, `hypothesis`, `pytest`).
 - **C compiler (`cc`, `gcc`, or `clang`)** — required for `verleank ffi` and `--transpiler native`.
 - *(Optional, only for `--impl rust`)* **`cargo`** and a built **[Aeneas](https://github.com/AeneasVerif/aeneas)** checkout (with its bundled Charon) pinned to Lean `v4.36.0` — see [docs/rust_aeneas_guide.md](docs/rust_aeneas_guide.md#1-prerequisites).
@@ -197,7 +197,7 @@ verleank pbt projects/tri_sum --lean
 verleank ffi projects/tri_sum --bench
 ```
 
-This compiles `lean/Impl.lean` and its transitive C IR into `dist/_tri_sum_capi.*.so` + a `ty`-clean Python wrapper `dist/tri_sum_ffi.py`, records `Impl.lean` and FFI artifact SHA-256 hashes in `.verleank/locks.json`, enforces decidable `@requires` preconditions in the Python wrapper (`ValueError`, assumed in conditional kernel-checked `export_<fn>_sound`), generates/refreshes an interactive `playground.py`, runs Hypothesis binary PBT on the compiled `.so`, and benchmarks native vs. Python speed.
+This compiles `lean/Impl.lean` and its transitive C IR into `dist/_tri_sum_capi.*.so` + a `ty`-clean Python wrapper `dist/tri_sum_ffi.py`, records `Impl.lean` and FFI artifact SHA-256 hashes in `.verleank/locks.json`, leaves `@requires` preconditions to the caller (the kernel-checked `export_<fn>_sound` assumes them; set `CHECK_REQUIRES = True` in the wrapper to get a `ValueError` for bad calls while debugging), generates/refreshes an interactive `playground.py`, runs Hypothesis binary PBT on the compiled `.so`, and benchmarks native vs. Python speed.
 
 *(Supported Lean FFI types: primitives `int`, `nat`, `bool`, `str`, `None`, arbitrarily nested `list[T]`, `Optional[T]` / `T | None`, `tuple[...]`, `Graph`, and user-defined frozen `@dataclass` records & tagged-union ADTs — including recursive ADTs — automatically discovered from `spec/spec.py` or `lean/Spec.lean`. Use `@target(ffi=False)` to opt out of FFI for a specific target.)*
 
@@ -213,9 +213,9 @@ verleank audit projects/tri_sum
 1. **SHA-256 locks** — `spec/spec.py`, `lean/GeneratedSpec.lean`, `lean/Challenge.lean`, and `lean/comparator.json` are untouched.
 2. **Deterministic re-transpilation** — re-running `pyspec.checker` + `py2lean` reproduces `lean/GeneratedSpec.lean` byte-for-byte.
 3. **Static source-escape scan** — rejects `sorry`, `admit`, custom `axiom`, `opaque`, `native_decide`, `unsafe`, `@[implemented_by]`, `@[extern]`, `@[csimp]`, `partial def`, `set_option debug.*`, `Lean.ofReduceBool`, and `Lean.trustCompiler`.
-4. **Sandboxed `lake build` + `#print axioms`** — confirms clean compilation and fast-fails on weakened `SpecEquiv` signatures or non-standard axioms. Every step that elaborates or runs agent Lean code (builds, `#print axioms`, `lake test`) runs inside `bwrap`: no network, `$HOME` and `/tmp` hidden, empty environment, writes limited to the workspace's `.lake/` (dependency packages read-only). Without a working `bwrap` the audit refuses to run them; `--allow-unsandboxed` overrides this and marks the report `TAINTED`.
+4. **Sandboxed `lake build` + `#print axioms`** — confirms clean compilation and fast-fails on weakened `SpecEquiv` signatures or non-standard axioms. Every step that runs agent code (Lean builds, `#print axioms`, `lake test`, `cargo`, Charon, Python and FFI tests) runs inside `bwrap`: no network, `$HOME`, `/tmp`, `/run` and `/var` hidden, empty environment, project read-only except the workspace's `.lake/` (dependency packages read-only). Without a working `bwrap` the audit refuses to run them; `--allow-unsandboxed` overrides this and marks the report `TAINTED`.
 5. **`bwrap`-sandboxed `lake comparator`** — independently replays `Challenge` vs. `Proof` through Lean's kernel inside Bubblewrap, verifying exact signatures and permitted axioms (`propext`, `Classical.choice`, `Quot.sound`) for `Spec.*`, `SpecEquiv.*_equiv`, `Impl.*`, and `*_correct` in a single pass.
-6. **PBT suites** — runs Lean `Plausible` and Python Hypothesis tests.
+6. **PBT suites** — runs Lean `Plausible` and Python Hypothesis tests in the same sandbox, so tests that write into the project or need the network fail here.
 7. **FFI binary integrity** (if `dist/` was built) — re-derives `lean/FFIExports.lean`, the C shim, the Python wrapper and the `.so` (relinked from the freshly built Lean) and requires each to match the shipped artifact byte-for-byte; `ty check` passes on the wrapper, and binary PBT passes.
 8. **Spec fingerprint** — prints a SHA-256 over the current contents of every locked file. `.verleank/locks.json` lives in the project, so an agent could re-lock a changed spec; record the fingerprint once after reviewing the spec and pass it as `--expect-fingerprint <sha256>` to pin it.
 9. **TCB Footprint Report** — prints the exact files, line counts, `SpecCore` predicates, and Lean axioms you actually trust.
@@ -278,12 +278,12 @@ verleank audit projects/my_crate            # Zero-trust gate: locks, safe Rust,
 Key capabilities built on top of `--impl rust`:
 - **External bug hunting (`verleank hunt`):** Fuzzes an untrusted SUT in `pbt/sut.py` inside a warm isolated worker subprocess with a hard `SIGKILL` watchdog timeout (catching uninterruptible C hangs), zero-dependency PEP 669 line & branch coverage (`--coverage`, `--coverage-module`), offline-first `uv` package resolution, and saved shrunk counterexamples in `pbt/counterexamples.json` (`--save` / `--repro`) that are automatically replayed against the verified FFI drop-in.
 - **Worst-case complexity bounds (`TimeM`):** Declaring `@spec def <t>_time_bound(...) -> int` in `spec/spec.py` (or `Spec.<t>_time_bound` in `lean/Spec.lean`) unlocks locked `lean/TimeM.lean` + mechanically derived `lean/TimedFuns.lean`, requiring a kernel-verified loop-iteration upper bound `<t>_time_bound` alongside an Environment-level `time_complexity_policy` check rejecting hidden inner loops or recursion.
-- **Zero-copy PyO3 + `rust-numpy` FFI (`verleank ffi`):** Generates an isolated `dist/py_bridge/` `cdylib` (`lto = "thin"`, optional `--native-cpu`) borrowing 1D C-contiguous NumPy arrays zero-copy as `&[T]` and returning `Vec<T>` zero-copy, while keeping `rust/` dependency-free and `-F unsafe-code`. The Python facade `dist/<pkg>_ffi.py` enforces decidable `@requires` preconditions (`ValueError`) and wires directly into `playground.py`.
+- **Zero-copy PyO3 + `rust-numpy` FFI (`verleank ffi`):** Generates an isolated `dist/py_bridge/` `cdylib` (`lto = "thin"`, optional `--native-cpu`) borrowing 1D C-contiguous NumPy arrays zero-copy as `&[T]` and returning `Vec<T>` zero-copy, while keeping `rust/` dependency-free and `-F unsafe-code`. Structs, enums and tuples cross as Python dataclasses and tuples, copied and matched field by field by name. The Python facade `dist/<pkg>_ffi.py` checks decidable `@requires` preconditions on demand (`CHECK_REQUIRES = True`, off by default) and wires directly into `playground.py`.
 - **Verified-optimization benchmarking (`verleank bench` & `verleank prompt --optimize`):** Runs multi-scenario benchmarks from `pbt/bench.py` (optionally SHA-256 locked via `[bench].lock = true`) with a `SIGKILL` watchdog, output-equivalence checks, wrapper vs. raw `_NATIVE` overhead split, verified-only baselines (`--save-baseline` / `--compare`), speedup gates (`--check`), and release assembly DIV/SIMD inspection (`--asm`).
 
 `f args ⦃ res => P res ⦄` is Aeneas's total-correctness triple: the Rust function terminates without panicking or overflowing and its result satisfies `P`.
 
-`verleank audit` for Rust projects checks SHA-256 locks, a **safe-Rust policy** (no `unsafe`, raw pointers, `extern`, `build.rs`, proc macros, `.cargo/config*`, or conditional compilation other than `#[cfg(test)]`; `cargo check` with `-F unsafe-code`), **deterministic re-transpilation** (`--spec python`), **byte-for-byte re-translation** of the crate (including locked snapshots of every Lean declaration generated from `types.rs` / `spec.rs`), `time_complexity_policy` (when timed), the Lean source-escape scan, `#print axioms` + biconditional `SpecEquiv`, locked-spec closure, `bwrap`-sandboxed `lake comparator` in a workspace rebuilt from scratch, `cargo test` + Python Hypothesis PBT, and PyO3 FFI binary integrity (if `dist/` was built). Charon + Aeneas are reported as trusted translators in the TCB footprint.
+`verleank audit` for Rust projects checks SHA-256 locks, a **safe-Rust policy** (no `unsafe`, raw pointers, `extern`, dependencies, `build.rs`, proc macros, `.cargo/config*`, `rust-toolchain*`, or conditional compilation other than `#[cfg(test)]`; `cargo check` with `-F unsafe-code`), **deterministic re-transpilation** (`--spec python`), **byte-for-byte re-translation** of the crate (including locked snapshots of every Lean declaration generated from `types.rs` / `spec.rs`), `time_complexity_policy` (when timed), the Lean source-escape scan, `#print axioms` + biconditional `SpecEquiv`, locked-spec closure, `bwrap`-sandboxed `lake comparator` in a workspace rebuilt from scratch, `cargo test` + Python Hypothesis PBT, and PyO3 FFI binary integrity (if `dist/` was built). Charon + Aeneas are reported as trusted translators in the TCB footprint.
 
 Worked examples:
 - [`projects/rust_isqrt/`](projects/rust_isqrt) — pure `--spec lean --impl rust` verification (`isqrt` loop, `&mut u64`, locked `struct`).
@@ -362,7 +362,8 @@ The repository strictly separates the **Trusted Computing Base (`core/`)** from 
 │   │   ├── SpecCore/          # Idiomatic Lean 4 spec library (Order, Bag, Frame, Aggregate, Search, Refine, PBT)
 │   │   ├── FFI/               # Verified binary `Codec.lean`, `Transpiler.lean`, 45-LOC `verleank_runtime.h`
 │   │   ├── TranspilerCore.lean  # Self-transpiled pure total PyIR -> LeanIR lowering pass
-│   │   ├── TranspilerProof.lean # Kernel-verified big-step semantic preservation proof
+│   │   ├── TranspilerProof.lean # Kernel-verified big-step semantic preservation proof (function bodies)
+│   │   ├── ContractProof.lean   # Kernel-verified translation of `@requires` / `@ensures`
 │   │   └── Tests/CorePBT.lean   # Plausible PBT for SpecCore + TranspilerCore
 │   └── python/pyspec/         # Pure total immutable Python DSL, 2-stage checker, transpiler & FFI codegen
 ├── cli/verleank/              # Project workflow CLI (`init`, `hunt`, `sync`, `translate`, `pbt`, `prompt`, `ffi`, `bench`, `audit`, `guide`)

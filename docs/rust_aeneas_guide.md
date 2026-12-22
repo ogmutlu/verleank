@@ -33,7 +33,7 @@ spec/spec.py  or  rust/src/spec.rs  or  lean/Spec.lean        (you write; LOCKED
 | Aeneas | A **built** checkout whose `backends/lean/lean-toolchain` is `v4.36.0`: `bin/aeneas`, `backends/lean/.lake` (Aeneas + Mathlib build) |
 | Charon | `<aeneas>/charon/bin/charon` (or `VERLEANK_CHARON_BIN`, or `charon` on `PATH`) |
 | Rust | `cargo` on `PATH` (Charon drives its own pinned nightly through `rustup`) |
-| `bwrap` | For the sandboxed `lake comparator` (as for every other `verleank audit`) |
+| `bwrap` | For the sandboxed `lake comparator`, `cargo`, Charon and property tests in `verleank audit` |
 
 The toolchain is located in this order: `--aeneas-dir PATH` → `[rust].aeneas_dir` in `verleank.toml` →
 `$VERLEANK_AENEAS_DIR` / `$AENEAS_HOME` → `aeneas` on `PATH` → a sibling checkout `<verleank>/../aeneas`.
@@ -97,6 +97,7 @@ How Rust signatures look in Lean:
 | `&mut T` argument | `T` argument **and** the updated value in the result (`fn f(x: &mut u64)` ⇒ `f (x : U64) : Result U64`; with a return value `Result (R × U64)`) |
 | `&[T]`, `Vec<T>`, `[T; N]` | `Slice T`, `alloc.vec.Vec T`, `Array T N#usize` |
 | `struct S { .. }` in `types.rs` | `<Crate>.types.S` (a Lean `structure`) |
+| `enum E { .. }` in `types.rs` | `<Crate>.types.E` (a Lean `inductive`; variant fields lose their names) |
 
 **Verify existing code:** add `--lock-impl` (`verleank init <dir> --spec lean --impl rust --lock-impl` on a
 directory that already contains `rust/`). Every file under `rust/src/` is then SHA-256 locked and only
@@ -158,6 +159,29 @@ transpiled to locked `lean/GeneratedSpec.lean` alongside locked `lean/RustBridge
 `Aeneas.Std` fixed-width scalars `I8`..`I128`/`U8`..`U128`/`Isize`/`Usize`, `Slice`, `alloc.vec.Vec`,
 `Option`, and tuples to mathematical `Int`/`Array`/`Option`/`Prod`).
 
+**Your own types.** A frozen dataclass in `spec.py` corresponds to the Rust struct with the same name, and a
+union of dataclasses to the enum with the same name. Define them in `rust/src/types.rs`:
+
+```python
+@dataclass(frozen=True)                      # pub struct Point { pub x: i64, pub y: i64 }
+class Point:                                 #
+    x: int                                   # pub enum Shape {
+    y: int                                   #     Empty,
+                                             #     Mark(Point),   // or Mark { x: i64, y: i64 }
+Shape: TypeAlias = Circle | Mark | Empty     #     Circle { center: Point, radius: u32 },
+                                             # }
+```
+
+- Fields and variants are matched **by name**, in any order, and `sync` stops if a name is missing on
+  either side. Fields must have names: `struct Point(i64, i64)` is rejected, because nothing would reveal
+  two swapped fields of the same type. A variant that only wraps a struct uses the struct's field names.
+- `sync` adds one function per type to the locked `RustBridge.lean` (`RustBridge.toSpec_Point`), and
+  `audit` derives the file again from `spec.py` and a fresh Charon run.
+- Direct recursion through `Box` works (`Tree = Leaf | Node`); recursion through a list, an `Option` or a
+  second type does not. Generic types are not supported in specifications.
+- Python integers are unbounded, so state a narrower Rust range in `@requires` (for `radius: u32`,
+  `0 <= r and r < 4294967296`). Otherwise the generated FFI tests try values that Rust cannot hold.
+
 - **`--spec-mode idiomatic` (default for `--spec python`):** The agent writes a clean, readable
   `lean/Spec.lean` directly in **Aeneas types** (`I64`, `Usize`, `Slice`, `alloc.vec.Vec`,
   `<Crate>.Types` — matching `--spec lean`, never importing `GeneratedSpec`, `RustBridge`, `<Crate>.Funs`,
@@ -188,7 +212,8 @@ transpiled to locked `lean/GeneratedSpec.lean` alongside locked `lean/RustBridge
   (`pyo3 = "0.25"`, `numpy = "0.25"`, `lto = "thin"`, optional `--native-cpu`) depending on `../../rust` by
   path so `rust/` stays dependency-free and `-F unsafe-code`. 1D C-contiguous NumPy arrays are borrowed
   zero-copy as `&[T]` and `Vec<T>` returns zero-copy via `into_pyarray`, while `dist/<pkg>_ffi.py`
-  enforces decidable `@requires` preconditions (`ValueError`) and powers `playground.py`.
+  can check decidable `@requires` preconditions (`CHECK_REQUIRES = True`, off by default) and powers
+  `playground.py`.
 - **Verified-optimization benchmarking (`verleank bench` & `verleank prompt --optimize`):** Benchmarks
   `dist/<pkg>_ffi.py` (showing wrapper vs. raw `_NATIVE` timings) against `pbt/bench.py` / `pbt/sut.py` /
   `@oracle`, checks output equivalence, saves verified baselines (`--save-baseline` / `--compare`),
@@ -312,8 +337,9 @@ inline; `#setup_aeneas_simps` is deprecated and unnecessary.
 `verleank pbt` runs `cargo test` on the crate with `RUSTFLAGS="-F unsafe-code"`. The generated
 `rust/tests/common/mod.rs` provides a deterministic SplitMix64 `Rng` and a boundary-biased `Arbitrary`
 trait for integers, `bool`, `char`, `String`, `Vec`, `Option`, arrays, and tuples, so tests need no
-external crates and no network. Implement `Arbitrary` for your own types in that file (it is yours and
-is never overwritten).
+external crates and no network. `spec_pbt.rs` also gets an `Arbitrary` for each struct and enum it needs.
+Implement `Arbitrary` yourself in `common/mod.rs` (it is yours and is never overwritten) to control the
+values, or for recursive types; the generated harness then uses yours.
 
 Run properties before investing in proofs: a `todo!()` stub or a wrong implementation fails in seconds.
 `spec_pbt.rs` is regenerated by `sync` while its first line is the `// verleank:autogen` marker; it
@@ -327,10 +353,10 @@ skips targets with `&mut` arguments, borrowed results, or generics (cover those 
 |---|---|---|
 | 1 | `spec_locks` | Any edit to the spec, `types.rs`, `Cargo.toml`, `Challenge.lean`, `comparator.json`, locked `RustBridge`/`TimeM`/`TimedFuns`, locked `pbt/{bench,sut}.py` (when `[bench].lock = true`), or `rust/src/` (`--lock-impl`) |
 | 2 | `retranspile_determinism` | (`--spec python`) Stale or tampered `GeneratedSpec.lean` / `GeneratedTypes.lean` |
-| 3 | `rust_escape_scan` | `unsafe`, raw pointers, `extern`, linkage attributes, inline asm, `#[path]`, `include!*`, `env!`, every `cfg` except exactly `#[cfg(test)]`, `build.rs`, proc-macro crates, a relocated `[lib] path`, `.cargo/config*`, leftover `todo!()`; then `cargo check` with `-F unsafe-code` |
-| 4 | `retranslate_determinism` | Hand-edited or stale `lean/<Crate>/` (a fresh Charon + Aeneas run must match byte-for-byte, with no extra files), changed `TimedFuns.lean`, and any change to the Lean text generated from locked Rust sources |
+| 3 | `rust_escape_scan` | `unsafe`, raw pointers, `extern`, linkage attributes, inline asm, `#[path]`, `include!*`, `env!`, every `cfg` except exactly `#[cfg(test)]`, `build.rs`, proc-macro crates, dependencies and any other `Cargo.toml` table that can run code at build time, a relocated `[lib] path`, `.cargo/config*`, `rust-toolchain*`, an enclosing Cargo workspace, leftover `todo!()`; then `cargo check` with `-F unsafe-code` |
+| 4 | `retranslate_determinism` | Hand-edited or stale `lean/<Crate>/` (a fresh Charon + Aeneas run must match byte-for-byte, with no extra files), changed `RustBridge.lean` / `TimedFuns.lean`, and any change to the Lean text generated from locked Rust sources |
 | 5 | `source_escape_scan` | `sorry`, `axiom`, `native_decide`, `unsafe`, … or unfinished placeholders in `Proof.lean` (and `Spec.lean` / `SpecEquiv.lean` under `--spec python`, also forbidding `GeneratedSpec`/`RustBridge`/`<Crate>.Funs`/`TimedFuns`/`TimeM`/`SpecEquiv`/`Proof` imports in `Spec.lean`) |
-| 6 | `lean_sandbox` | Agent Lean code (elaboration, `#print axioms`) touching anything outside the workspace's `.lake/`: every Lean step runs in `bwrap` with no network, `$HOME` and `/tmp` hidden and an empty environment (`--allow-unsandboxed` marks the audit TAINTED) |
+| 6 | `lean_sandbox` | Agent code reaching the host: every Lean step, `cargo`, Charon and the property tests run in `bwrap` with no network, `$HOME`, `/tmp`, `/run` and `/var` hidden, an empty environment and a read-only project (Lean may write the workspace's `.lake/`; Cargo builds a throwaway copy of `rust/`) (`--allow-unsandboxed` marks the audit TAINTED) |
 | 7 | `lake_build` | A broken workspace |
 | 8 | `spec_equiv_and_axioms` | Non-standard axioms (in a workspace built from scratch), weakened `SpecEquiv` signatures (`↔`), or a specification whose meaning depends on agent-editable Rust |
 | 9 | `time_complexity_policy` | (When `<t>_time_bound` is used) Hidden inner loops or recursive helpers reachable from timed loop bodies or setup code |
@@ -366,7 +392,8 @@ You trust: the locked specification (`lean/Spec.lean`, `rust/src/spec.rs`, or `s
 `TimeM.lean` / `TimedFuns.lean`), `Challenge.lean`, the Lean kernel, **Charon + Aeneas** as a faithful
 Rust → Lean translation (reported with their versions in the audit's TCB footprint, including the Aeneas
 Lean library's models of the Rust standard library), and (when `verleank ffi` is used) the generated
-PyO3 glue (`dist/py_bridge/` + `dist/<pkg>_ffi.py`, which enforces decidable `@requires` preconditions).
+PyO3 glue (`dist/py_bridge/` + `dist/<pkg>_ffi.py`). Preconditions are the caller's responsibility: the
+wrapper's optional `@requires` check helps to catch mistakes but is not part of the guarantee.
 You do not trust `lib.rs`, the generated `<Crate>/*.lean` model, `SpecEquiv.lean`, or `Proof.lean`.
 
 ---
@@ -379,8 +406,14 @@ You do not trust `lib.rs`, the generated `<Crate>/*.lean` model, `SpecEquiv.lean
 - Verification targets must be **monomorphic crate-root functions** (generic helpers are fine).
 - `TimeM` complexity proofs currently support at most one top-level loop per timed target (with loop-free
   O(1) body/setup).
-- Rust PyO3 + `rust-numpy` FFI codegen currently supports integer/bool scalars, 1D C-contiguous `&[T]`,
-  `Vec<T>`, `Option<T>`, `Option<Vec<T>>`, and `()` (no custom Rust structs/enums across PyO3 yet).
+- The Python FFI passes integer/bool scalars, 1D C-contiguous `&[T]`, `Vec<T>`, `Option<T>`, `Option<Vec<T>>`
+  and `()` as before, zero-copy for NumPy arrays. Structs, enums, tuples and nested containers are
+  **copied** field by field: lists inside them are Python lists, not NumPy arrays. Not supported: `&mut`
+  arguments, borrowed results, generic types, unnamed fields, `Option<Option<T>>`, field names that are
+  Python keywords, and two different types or variants with one name.
+- The dataclasses in `dist/<pkg>_ffi.py` are keyword-only (`Point(x=1, y=2)`), since Rust and Python may
+  list the fields in a different order. `use_types(module)` returns results as your own dataclasses.
+- `verleank bench` shows no raw `_NATIVE` timing for targets that use such types.
 - Lean `Plausible` does not apply to Rust models; properties run via `cargo test` (plus Python Hypothesis
   on `--spec python` and FFI drop-ins).
 - `--no-compile` has no effect on Rust projects: `sync` needs Lean to read exact signatures.

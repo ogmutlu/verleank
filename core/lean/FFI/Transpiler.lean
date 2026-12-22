@@ -133,6 +133,10 @@ def dec_PurePrimitive (c : FFI.Codec.Cursor) : Option (TranspilerCore.PurePrimit
     pure (TranspilerCore.PurePrimitive.PrimGetOr, c)
   else if tag == 20 then
     pure (TranspilerCore.PurePrimitive.PrimSlice, c)
+  else if tag == 21 then
+    pure (TranspilerCore.PurePrimitive.PrimAll, c)
+  else if tag == 22 then
+    pure (TranspilerCore.PurePrimitive.PrimAny, c)
   else
     none
 
@@ -314,56 +318,129 @@ def dec_PyDataDecl (c : FFI.Codec.Cursor) : Option (TranspilerCore.PyDataDecl ×
   let (f4, c) ← FFI.Codec.decString c
   pure (TranspilerCore.PyDataDecl.mk f0 f1 f2 f3 f4, c)
 
-def dec_LogicExpr_go : Nat → FFI.Codec.Cursor → Option (TranspilerCore.LogicExpr × FFI.Codec.Cursor)
+def dec_PyForm_go : Nat → FFI.Codec.Cursor → Option (TranspilerCore.PyForm × FFI.Codec.Cursor)
   | 0, _ => none
   | fuel + 1, c => do
     let (tag, c) ← FFI.Codec.decByte c
     if tag == 0 then
       let (f0, c) ← FFI.Codec.decString c
-      pure (TranspilerCore.LogicExpr.LogicName f0, c)
+      pure (TranspilerCore.PyForm.FName f0, c)
     else if tag == 1 then
       let (f0, c) ← FFI.Codec.decInt c
-      pure (TranspilerCore.LogicExpr.LogicInt f0, c)
+      pure (TranspilerCore.PyForm.FInt f0, c)
     else if tag == 2 then
       let (f0, c) ← FFI.Codec.decBool c
-      let (f1, c) ← FFI.Codec.decBool c
-      pure (TranspilerCore.LogicExpr.LogicBool f0 f1, c)
+      pure (TranspilerCore.PyForm.FBool f0, c)
     else if tag == 3 then
       let (f0, c) ← FFI.Codec.decString c
-      pure (TranspilerCore.LogicExpr.LogicStr f0, c)
+      pure (TranspilerCore.PyForm.FStr f0, c)
     else if tag == 4 then
-      let (f0, c) ← FFI.Codec.decString c
-      let (f1, c) ← (FFI.Codec.decArray (dec_LogicExpr_go fuel)) c
-      pure (TranspilerCore.LogicExpr.LogicCall f0 f1, c)
+      pure (TranspilerCore.PyForm.FNone, c)
     else if tag == 5 then
-      let (f0, c) ← FFI.Codec.decString c
-      let (f1, c) ← (FFI.Codec.decArray (dec_LogicExpr_go fuel)) c
-      pure (TranspilerCore.LogicExpr.LogicOp f0 f1, c)
+      let (f0, c) ← (dec_PyForm_go fuel) c
+      let (f1, c) ← FFI.Codec.decString c
+      pure (TranspilerCore.PyForm.FField f0 f1, c)
     else if tag == 6 then
-      let (f0, c) ← FFI.Codec.decString c
-      let (f1, c) ← (FFI.Codec.decArray dec_PyParam) c
-      let (f2, c) ← FFI.Codec.decBool c
-      let (f3, c) ← (dec_LogicExpr_go fuel) c
-      pure (TranspilerCore.LogicExpr.LogicBind f0 f1 f2 f3, c)
+      let (f0, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
+      pure (TranspilerCore.PyForm.FList f0, c)
     else if tag == 7 then
-      let (f0, c) ← (dec_LogicExpr_go fuel) c
-      let (f1, c) ← (FFI.Codec.decArray (dec_LogicExpr_go fuel)) c
-      pure (TranspilerCore.LogicExpr.LogicMatch f0 f1, c)
+      let (f0, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
+      pure (TranspilerCore.PyForm.FTuple f0, c)
     else if tag == 8 then
+      let (f0, c) ← (dec_PyForm_go fuel) c
+      let (f1, c) ← FFI.Codec.decInt c
+      let (f2, c) ← FFI.Codec.decInt c
+      pure (TranspilerCore.PyForm.FTupleGet f0 f1 f2, c)
+    else if tag == 9 then
+      let (f0, c) ← FFI.Codec.decString c
+      let (f1, c) ← (dec_PyForm_go fuel) c
+      let (f2, c) ← (dec_PyForm_go fuel) c
+      pure (TranspilerCore.PyForm.FCompare f0 f1 f2, c)
+    else if tag == 10 then
+      let (f0, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
+      pure (TranspilerCore.PyForm.FAnd f0, c)
+    else if tag == 11 then
+      let (f0, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
+      pure (TranspilerCore.PyForm.FOr f0, c)
+    else if tag == 12 then
+      let (f0, c) ← (dec_PyForm_go fuel) c
+      pure (TranspilerCore.PyForm.FNot f0, c)
+    else if tag == 13 then
+      let (f0, c) ← (dec_PyForm_go fuel) c
+      let (f1, c) ← (dec_PyForm_go fuel) c
+      pure (TranspilerCore.PyForm.FImplies f0 f1, c)
+    else if tag == 14 then
+      let (f0, c) ← (dec_PyForm_go fuel) c
+      let (f1, c) ← (dec_PyForm_go fuel) c
+      pure (TranspilerCore.PyForm.FIff f0 f1, c)
+    else if tag == 15 then
+      let (f0, c) ← (dec_PyForm_go fuel) c
+      let (f1, c) ← (dec_PyForm_go fuel) c
+      let (f2, c) ← (dec_PyForm_go fuel) c
+      pure (TranspilerCore.PyForm.FIf f0 f1 f2, c)
+    else if tag == 16 then
+      let (f0, c) ← FFI.Codec.decString c
+      let (f1, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
+      pure (TranspilerCore.PyForm.FTotal f0 f1, c)
+    else if tag == 17 then
+      let (f0, c) ← FFI.Codec.decString c
+      let (f1, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
+      let (f2, c) ← FFI.Codec.decString c
+      pure (TranspilerCore.PyForm.FCall f0 f1 f2, c)
+    else if tag == 18 then
+      let (f0, c) ← FFI.Codec.decBool c
+      let (f1, c) ← FFI.Codec.decString c
+      let (f2, c) ← (dec_PyForm_go fuel) c
+      let (f3, c) ← (dec_PyForm_go fuel) c
+      let (f4, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
+      let (f5, c) ← (dec_PyForm_go fuel) c
+      pure (TranspilerCore.PyForm.FRange f0 f1 f2 f3 f4 f5, c)
+    else if tag == 19 then
+      let (f0, c) ← FFI.Codec.decBool c
+      let (f1, c) ← FFI.Codec.decString c
+      let (f2, c) ← (dec_PyForm_go fuel) c
+      let (f3, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
+      let (f4, c) ← (dec_PyForm_go fuel) c
+      pure (TranspilerCore.PyForm.FEach f0 f1 f2 f3 f4, c)
+    else if tag == 20 then
+      let (f0, c) ← dec_PyParam c
+      let (f1, c) ← FFI.Codec.decBool c
+      let (f2, c) ← (dec_PyForm_go fuel) c
+      let (f3, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
+      let (f4, c) ← (dec_PyForm_go fuel) c
+      pure (TranspilerCore.PyForm.FComp f0 f1 f2 f3 f4, c)
+    else if tag == 21 then
+      let (f0, c) ← FFI.Codec.decString c
+      let (f1, c) ← (dec_PyForm_go fuel) c
+      let (f2, c) ← (dec_PyForm_go fuel) c
+      let (f3, c) ← (dec_PyForm_go fuel) c
+      let (f4, c) ← FFI.Codec.decString c
+      let (f5, c) ← (dec_PyForm_go fuel) c
+      pure (TranspilerCore.PyForm.FSpan f0 f1 f2 f3 f4 f5, c)
+    else if tag == 22 then
+      let (f0, c) ← FFI.Codec.decBool c
+      let (f1, c) ← (FFI.Codec.decArray dec_PyParam) c
+      let (f2, c) ← (dec_PyForm_go fuel) c
+      pure (TranspilerCore.PyForm.FQuant f0 f1 f2, c)
+    else if tag == 23 then
+      let (f0, c) ← (dec_PyForm_go fuel) c
+      let (f1, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
+      pure (TranspilerCore.PyForm.FMatch f0 f1, c)
+    else if tag == 24 then
       let (f0, c) ← dec_PyPattern c
-      let (f1, c) ← (dec_LogicExpr_go fuel) c
-      pure (TranspilerCore.LogicExpr.LogicArm f0 f1, c)
+      let (f1, c) ← (dec_PyForm_go fuel) c
+      pure (TranspilerCore.PyForm.FArm f0 f1, c)
     else
       none
 
-def dec_LogicExpr (c : FFI.Codec.Cursor) : Option (TranspilerCore.LogicExpr × FFI.Codec.Cursor) :=
-  dec_LogicExpr_go (min (c.buf.size - c.pos + 1) 1000) c
+def dec_PyForm (c : FFI.Codec.Cursor) : Option (TranspilerCore.PyForm × FFI.Codec.Cursor) :=
+  dec_PyForm_go (min (c.buf.size - c.pos + 1) 1000) c
 
 def dec_PyLogicRule (c : FFI.Codec.Cursor) : Option (TranspilerCore.PyLogicRule × FFI.Codec.Cursor) := do
   let (f0, c) ← FFI.Codec.decString c
   let (f1, c) ← (FFI.Codec.decArray dec_PyParam) c
-  let (f2, c) ← (FFI.Codec.decArray dec_LogicExpr) c
-  let (f3, c) ← dec_LogicExpr c
+  let (f2, c) ← (FFI.Codec.decArray dec_PyForm) c
+  let (f3, c) ← dec_PyForm c
   pure (TranspilerCore.PyLogicRule.mk f0 f1 f2 f3, c)
 
 def dec_PyLogicDecl (c : FFI.Codec.Cursor) : Option (TranspilerCore.PyLogicDecl × FFI.Codec.Cursor) := do
@@ -372,7 +449,7 @@ def dec_PyLogicDecl (c : FFI.Codec.Cursor) : Option (TranspilerCore.PyLogicDecl 
   let (f2, c) ← FFI.Codec.decString c
   let (f3, c) ← (FFI.Codec.decArray dec_PyParam) c
   let (f4, c) ← dec_PyType c
-  let (f5, c) ← dec_LogicExpr c
+  let (f5, c) ← dec_PyForm c
   let (f6, c) ← (FFI.Codec.decArray dec_PyLogicRule) c
   let (f7, c) ← FFI.Codec.decString c
   pure (TranspilerCore.PyLogicDecl.mk f0 f1 f2 f3 f4 f5 f6 f7, c)
@@ -473,6 +550,8 @@ def enc_PurePrimitive (acc : ByteArray) (v : TranspilerCore.PurePrimitive) : Byt
   | .PrimGetOpt => acc.push 18
   | .PrimGetOr => acc.push 19
   | .PrimSlice => acc.push 20
+  | .PrimAll => acc.push 21
+  | .PrimAny => acc.push 22
 
 def enc_LeanExpr (acc : ByteArray) (v : TranspilerCore.LeanExpr) : ByteArray :=
   match v with

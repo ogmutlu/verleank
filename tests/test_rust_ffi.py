@@ -94,11 +94,17 @@ def test_pyo3_cargo_toml_and_lib_rs_codegen_for_numpy_targets() -> None:
     assert "Ok(_res.into_pyarray(py))" in lib_rs
     assert "fn _numpy_verified_py" in lib_rs
 
-    py_wrapper = generate_rust_python_wrapper(m, m.targets, "_numpy_verified_py.cpython-313.so")
+    # Without the specification every array is converted; `take_wrap` only needs the length of `a`.
+    so_name = "_numpy_verified_py.cpython-313.so"
+    assert "_check_requires('take_wrap', (_a_arr.tolist(), _indices_arr.tolist()))" in generate_rust_python_wrapper(
+        m, m.targets, so_name
+    )
+    rule = "@requires(lambda a, indices: len(a) > 0)\ndef take_wrap(a, indices): ...\n"
+    py_wrapper = generate_rust_python_wrapper(m, m.targets, so_name, spec_source=rule)
     assert "import numpy as np" in py_wrapper
     assert "_as_c_array(a, np.int64, 'a')" in py_wrapper
-    assert "_check_spec_pre('take_wrap', (_a_arr, _indices_arr))" in py_wrapper
-    assert "_check_spec_pre('arange_i64', (_start_val, _stop_val, _step_val, _max_len_val))" in py_wrapper
+    assert "_check_requires('take_wrap', (_a_arr, _indices_arr))" in py_wrapper
+    assert "_check_requires('arange_i64', (_start_val, _stop_val, _step_val, _max_len_val))" in py_wrapper
 
 
 def test_pyo3_scalar_only_omits_numpy_dependency() -> None:
@@ -226,6 +232,7 @@ theorem inc_i64_correct (x : I64) (h_pre : GeneratedSpec.inc_i64_pre (RustBridge
 
     native_mod = ffi_rep.built.load_module()
     assert native_mod.inc_i64(41) == 42
+    setattr(native_mod, "CHECK_REQUIRES", True)
     with pytest.raises(ValueError, match="Precondition"):
         native_mod.inc_i64(5000)
 

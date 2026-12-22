@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import pairwise
 
 from pyspec.checker import (
     FunctionEffects,
@@ -29,16 +32,31 @@ from pyspec.transpiler_core import (
     CmpLe,
     CmpLt,
     CmpNe,
-    LogicArm,
-    LogicBind,
-    LogicBool,
-    LogicCall,
-    LogicExpr,
-    LogicInt,
-    LogicMatch,
-    LogicName,
-    LogicOp,
-    LogicStr,
+    FAnd,
+    FArm,
+    FBool,
+    FCall,
+    FComp,
+    FCompare,
+    FEach,
+    FField,
+    FIf,
+    FIff,
+    FImplies,
+    FInt,
+    FList,
+    FMatch,
+    FName,
+    FNone,
+    FNot,
+    FOr,
+    FQuant,
+    FRange,
+    FSpan,
+    FStr,
+    FTotal,
+    FTuple,
+    FTupleGet,
     OpAdd,
     OpAnd,
     OpMul,
@@ -99,6 +117,8 @@ from pyspec.transpiler_core import (
     PrimSafeDiv,
     PrimSafeMod,
     PrimSlice,
+    PrimAll,
+    PrimAny,
     PrimSome,
     PrimStrBool,
     PrimStrInt,
@@ -111,6 +131,7 @@ from pyspec.transpiler_core import (
     PyCtorDecl,
     PyDataDecl,
     PyExpr,
+    PyForm,
     PyFunc,
     PyLogicDecl,
     PyLogicRule,
@@ -121,11 +142,24 @@ from pyspec.transpiler_core import (
     PyType,
     UnNeg,
     UnNot,
+    is_prop_form,
 )
 
 
 class LowerError(Exception):
     """Raised when an AST construct lies outside the pure total `PyIR` subset."""
+
+
+def _matches_none(pattern: ast.pattern) -> bool:
+    match pattern:
+        case ast.MatchSingleton(value=None) | ast.MatchAs(pattern=None):
+            return True
+        case ast.MatchAs(pattern=sub):
+            return sub is not None and _matches_none(sub)
+        case ast.MatchOr(patterns=patterns):
+            return any(_matches_none(p) for p in patterns)
+        case _:
+            return False
 
 
 def lower_type_ast(ann: ast.expr | None) -> PyType:
@@ -261,6 +295,21 @@ _CORE_CALLS = {
     "exists_in_range": _CoreCall("ExistsInRange", 4, (1, 2)),
 }
 
+# Built-in total functions that `transpiler_core.lower_total` accepts, with their number of arguments.
+_TOTAL_CALLS = {
+    "len": 1,
+    "abs": 1,
+    "min": 2,
+    "max": 2,
+    "fdiv": 2,
+    "fmod": 2,
+    "safe_div": 2,
+    "safe_mod": 2,
+    "get_opt": 2,
+    "get_or": 3,
+    "slice_list": 3,
+}
+
 _LOGIC_COMPARE: dict[type[ast.cmpop], str] = {
     ast.Eq: "eq",
     ast.NotEq: "ne",
@@ -273,6 +322,10 @@ _LOGIC_COMPARE: dict[type[ast.cmpop], str] = {
     ast.In: "mem",
     ast.NotIn: "not_mem",
 }
+
+
+def _is_range_call(expr: ast.expr) -> bool:
+    return isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "range"
 
 
 def _always_exits(stmts: list[ast.stmt]) -> bool:
@@ -545,6 +598,8 @@ class _Adapter:
                     return PTOption(PTInt())
                 if name in {"fdiv", "fmod", "len", "min", "max", "abs"}:
                     return PTInt()
+                if name in {"all", "any"}:
+                    return PTBool()
                 if name == "get_opt" and len(args) == 2:
                     arr_ty = self._type_of(args[0])
                     if isinstance(arr_ty, PTList):
@@ -563,6 +618,19 @@ class _Adapter:
                 if name in self.functions:
                     return lower_type_ast(self.functions[name].returns)
         return None
+
+    def _check_get_opt(self, xs: ast.expr) -> None:
+        """Reject `get_opt` where Lean would have `some none` and `none`, but Python only has `None`."""
+        ty = self._type_of(xs)
+        if isinstance(ty, PTList) and isinstance(ty.elem, (PTOption, PTUnit)):
+            raise LowerError(
+                "`get_opt` on a list that may contain `None` cannot tell a missing element from a `None` element; "
+                "use `get_or(xs, i, None)`, or a frozen dataclass as the element type."
+            )
+        if self.strict and not isinstance(ty, PTList):
+            raise LowerError(
+                "The element type of the list passed to `get_opt` is unknown; pass a variable with a type annotation."
+            )
 
     def _target_name(self, name: str) -> str:
         effect = self.effects.get(name)
@@ -623,7 +691,16 @@ class _Adapter:
             values.append(value)
         return PEApply(PrimCtor(self._ctor_name(name), [indices[n] for n, _, _ in fields]), values)
 
-    def _lower_listcomp(self, comp: ast.ListComp, expected: PyType | None) -> PyExpr:
+    def _comprehension(self, arg: ast.expr) -> ast.ListComp | ast.GeneratorExp:
+        """The argument of `all` or `any` as a comprehension: `flags` means `flag for flag in flags`."""
+        if isinstance(arg, (ast.ListComp, ast.GeneratorExp)):
+            return arg
+        var = f"__pyspec_item_{self.temp}"
+        self.temp += 1
+        loop = ast.comprehension(target=ast.Name(id=var, ctx=ast.Store()), iter=arg, ifs=[], is_async=0)
+        return ast.GeneratorExp(elt=ast.Name(id=var, ctx=ast.Load()), generators=[loop])
+
+    def _lower_listcomp(self, comp: ast.ListComp | ast.GeneratorExp, expected: PyType | None) -> PyExpr:
         if len(comp.generators) != 1:
             raise LowerError("List comprehensions require a single `for` clause.")
         gen = comp.generators[0]
@@ -809,6 +886,7 @@ class _Adapter:
                 if name == "fmod" and len(args) == 2:
                     return PEApply(PrimFMod(), [self.expr(args[0]), self.expr(args[1])])
                 if name == "get_opt" and len(args) == 2:
+                    self._check_get_opt(args[0])
                     return PEApply(PrimGetOpt(), [self.expr(args[0]), self.expr(args[1])])
                 if name == "get_or" and len(args) == 3:
                     arr_ty = self._type_of(args[0])
@@ -822,6 +900,9 @@ class _Adapter:
                         PrimSlice(),
                         [self.expr(args[0]), self.expr(args[1]), self.expr(args[2])],
                     )
+                if name in {"all", "any"} and len(args) == 1:
+                    tests = self._lower_listcomp(self._comprehension(args[0]), PTList(PTBool()))
+                    return PEApply(PrimAll() if name == "all" else PrimAny(), [tests])
                 if name in _CORE_CALLS:
                     return self._core_exec_call(name, args, _CORE_CALLS[name])
                 if name in {"min", "max"} and len(args) == 2:
@@ -870,6 +951,11 @@ class _Adapter:
                     assert name is not None
                     self.locals[name] = ty
                     return PatCapture(name)
+                case ast.MatchAs(pattern=sub, name=name) if (
+                    sub is not None and name is not None and not narrow_option and _matches_none(sub)
+                ):
+                    self.locals[name] = ty
+                    return PatAs(self._pattern(sub, ty), name)
                 case _:
                     return PatCtor("some", [self._pattern(pattern, ty.elem)])
         match pattern:
@@ -1201,47 +1287,87 @@ class _Adapter:
             params.append(PyParam(name, self._resolved(ty)))
         return params, inner
 
-    def _logic_generator(
-        self, kind: str, gen: ast.GeneratorExp, rename: dict[str, str]
-    ) -> LogicExpr:
-        if len(gen.generators) != 1:
-            raise LowerError("A logical comprehension requires one loop.")
-        loop = gen.generators[0]
+    @contextmanager
+    def _bound(self, args: list[ast.arg], types: Sequence[PyType | None]) -> Generator[None]:
+        """Type the variables of a lambda or comprehension while its body is lowered."""
+        saved = self.locals
+        names = [a.arg for a in args]
+        outer = {name: ty for name, ty in saved.items() if name not in names}
+        self.locals = outer | {n: ty for n, ty in zip(names, types, strict=True) if ty is not None}
+        try:
+            yield
+        finally:
+            self.locals = saved
+
+    def _logic_value(self, expr: ast.expr, rename: dict[str, str]) -> PyForm:
+        """Lower a tuple or list element, or a comprehension's condition; `lower_form` wraps a `Prop` in `decide`."""
+        term = self._logic(expr, rename)
+        if not is_prop_form(term):
+            return term
+        for node in ast.walk(expr):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in {"forall", "exists"}
+            ) or (
+                isinstance(node, ast.Compare)
+                and any(
+                    ty is not None and self._needs_beq(ty)
+                    for ty in map(self._type_of, (node.left, *node.comparators))
+                )
+            ):
+                raise LowerError(
+                    "`forall`, `exists` or a comparison of union values cannot be a tuple or list element, "
+                    "or part of a list comprehension, inside a formula; compute it in a @spec function."
+                )
+        return term
+
+    def _logic_loop(
+        self,
+        comp: ast.ListComp | ast.GeneratorExp,
+        rename: dict[str, str],
+        lower: Callable[[ast.expr, dict[str, str]], PyForm],
+    ) -> tuple[PyParam, bool, list[PyForm], PyForm]:
+        """The variable of a comprehension, whether its type is known, the conditions, and the body.
+
+        `lower` translates the conditions and the body.
+        """
+        if len(comp.generators) != 1:
+            raise LowerError("A comprehension inside a formula requires a single `for` clause.")
+        loop = comp.generators[0]
         if loop.is_async or not isinstance(loop.target, ast.Name):
-            raise LowerError("A logical comprehension requires a plain variable binder.")
-        params, inner = self._logic_params([ast.arg(arg=loop.target.id)], [PTInt()], rename)
-        var = LogicName(params[0].name)
-        body = self._logic(gen.elt, inner, prop=True)
-        for condition in reversed(loop.ifs):
-            guard = self._logic(condition, inner, prop=True)
-            body = LogicOp("implies" if kind == "all" else "and", [guard, body])
-        if (
-            isinstance(loop.iter, ast.Call)
-            and isinstance(loop.iter.func, ast.Name)
-            and loop.iter.func.id == "range"
-        ):
-            if loop.iter.keywords or len(loop.iter.args) not in {1, 2}:
-                raise LowerError("A logical range requires one or two integer bounds.")
-            lo = self._logic(loop.iter.args[0], rename) if len(loop.iter.args) == 2 else LogicInt(0)
-            hi = self._logic(loop.iter.args[-1], rename)
-            bounds = [LogicOp("le", [lo, var]), LogicOp("lt", [var, hi])]
-            if kind == "all":
-                return LogicBind("forall", params, True, LogicOp("implies", bounds + [body]))
-            return LogicBind("exists", params, True, LogicOp("and", bounds + [body]))
-        region = LogicOp("mem", [var, self._logic(loop.iter, rename)])
-        bind = "forall" if kind == "all" else "exists"
-        connect = "implies" if kind == "all" else "and"
-        return LogicBind(bind, params, False, LogicOp(connect, [region, body]))
+            raise LowerError("A comprehension inside a formula requires a single variable name.")
+        binder = [ast.arg(arg=loop.target.id)]
+        iter_ty = self._type_of(loop.iter)
+        var_ty = PTInt() if _is_range_call(loop.iter) else iter_ty.elem if isinstance(iter_ty, PTList) else None
+        [var], inner = self._logic_params(binder, [var_ty or PTUnit()], rename)
+        with self._bound(binder, [var_ty]):
+            body = lower(comp.elt, inner)
+            guards = [lower(condition, inner) for condition in loop.ifs]
+        return var, var_ty is not None, guards, body
+
+    def _logic_range(self, items: ast.expr, rename: dict[str, str]) -> list[PyForm]:
+        """The two bounds if `items` is a `range(...)`, otherwise nothing."""
+        if not (isinstance(items, ast.Call) and _is_range_call(items)):
+            return []
+        if items.keywords or len(items.args) not in {1, 2}:
+            raise LowerError("A logical range requires one or two integer bounds.")
+        bounds = [self._logic(arg, rename) for arg in items.args]
+        return bounds if len(bounds) == 2 else [FInt(0), *bounds]
+
+    def _logic_quantified(
+        self, every: bool, comp: ast.ListComp | ast.GeneratorExp, rename: dict[str, str]
+    ) -> PyForm:
+        var, _, guards, body = self._logic_loop(comp, rename, self._logic)
+        items = comp.generators[0].iter
+        bounds = self._logic_range(items, rename)
+        if bounds:
+            return FRange(every, var.name, bounds[0], bounds[1], guards, body)
+        return FEach(every, var.name, self._logic(items, rename), guards, body)
 
     def _logic_call(
-        self,
-        name: str,
-        args: list[ast.expr],
-        keywords: list[ast.keyword],
-        rename: dict[str, str],
-        *,
-        prop: bool,
-    ) -> LogicExpr:
+        self, name: str, args: list[ast.expr], keywords: list[ast.keyword], rename: dict[str, str]
+    ) -> PyForm:
         if name in self.classes:
             fields = self._fields(name)
             by_name = {kw.arg: kw.value for kw in keywords}
@@ -1253,152 +1379,132 @@ class _Adapter:
                 if arg is None:
                     raise LowerError(f"Missing field {field!r} in a formula.")
                 values.append(self._logic(arg, rename))
-            return LogicCall(self._ctor_name(name), values)
+            return FCall(self._ctor_name(name), values, "value")
         if keywords:
             raise LowerError(f"Keyword arguments to {name!r} are unsupported inside a formula.")
         if name in {"forall", "exists"} and len(args) >= 2 and isinstance(args[-1], ast.Lambda):
             fn = args[-1]
-            params, inner = self._logic_params(
-                fn.args.args, [lower_type_ast(t) for t in args[:-1]], rename
-            )
-            return LogicBind(name, params, True, self._logic(fn.body, inner, prop=True))
-        if name in {"all", "any"} and len(args) == 1 and isinstance(args[0], ast.GeneratorExp):
-            return self._logic_generator(name, args[0], rename)
+            types = [lower_type_ast(t) for t in args[:-1]]
+            params, inner = self._logic_params(fn.args.args, types, rename)
+            with self._bound(fn.args.args, types):
+                return FQuant(name == "forall", params, self._logic(fn.body, inner))
+        if name in {"all", "any"} and len(args) == 1:
+            return self._logic_quantified(name == "all", self._comprehension(args[0]), rename)
         if name in {"implies", "iff"} and len(args) == 2:
-            return LogicOp(name, [self._logic(arg, rename, prop=True) for arg in args])
-        if name == "len" and len(args) == 1:
-            return LogicOp("len", [self._logic(args[0], rename)])
-        if name == "abs" and len(args) == 1:
-            return LogicOp("int_cast", [LogicCall("Int.natAbs", [self._logic(args[0], rename)])])
-        if name in {"min", "max"} and len(args) == 2:
-            return LogicCall(name, [self._logic(arg, rename) for arg in args])
-        if name == "fdiv" and len(args) == 2:
-            return LogicCall("Int.fdiv", [self._logic(arg, rename) for arg in args])
-        if name == "fmod" and len(args) == 2:
-            return LogicCall("Int.fmod", [self._logic(arg, rename) for arg in args])
-        if name == "safe_div" and len(args) == 2:
-            return LogicOp("safe_div", [self._logic(arg, rename) for arg in args])
-        if name == "safe_mod" and len(args) == 2:
-            return LogicOp("safe_mod", [self._logic(arg, rename) for arg in args])
-        if name == "get_opt" and len(args) == 2:
-            return LogicOp("get_opt", [self._logic(arg, rename) for arg in args])
-        if name == "get_or" and len(args) == 3:
-            return LogicOp("get_or", [self._logic(arg, rename) for arg in args])
-        if name == "slice_list" and len(args) == 3:
-            return LogicOp("slice_list", [self._logic(arg, rename) for arg in args])
+            left, right = (self._logic(arg, rename) for arg in args)
+            return FImplies(left, right) if name == "implies" else FIff(left, right)
+        if _TOTAL_CALLS.get(name) == len(args):
+            if name == "get_opt":
+                self._check_get_opt(args[0])
+            return FTotal(name, [self._logic(arg, rename) for arg in args])
         if name == "str" and len(args) == 1:
             term = self._logic(args[0], rename)
             if isinstance(self._type_of(args[0]), PTBool):
-                return LogicOp("if", [term, LogicStr("True"), LogicStr("False")])
-            return LogicCall("toString", [term])
+                return FIf(term, FStr("True"), FStr("False"))
+            return FTotal("str", [term])
         if name in _CORE_CALLS:
             core = _CORE_CALLS[name]
             if len(args) != core.arity:
                 raise LowerError(f"Incorrect argument count for {name!r}.")
-            values = [
-                self._logic(arg, rename, prop=name.endswith("_in_range") and i == 3)
-                for i, arg in enumerate(args)
-            ]
+            if name in {"count_p", "forall_in_range", "exists_in_range"}:
+                fn, spanned = (args[0], args[1:]) if name == "count_p" else (args[3], args[:3])
+                if isinstance(fn, ast.Lambda):
+                    if len(fn.args.args) != 1:
+                        raise LowerError(f"The lambda of {name!r} must have one parameter.")
+                    items, lo, hi = (self._logic(arg, rename) for arg in spanned)
+                    [param], inner = self._logic_params(fn.args.args, [PTUnit()], rename)
+                    items_ty = self._type_of(spanned[0])
+                    with self._bound(fn.args.args, [items_ty.elem if isinstance(items_ty, PTList) else None]):
+                        return FSpan(name, items, lo, hi, param.name, self._logic(fn.body, inner))
+            values = [self._logic(arg, rename) for arg in args]
             for i in core.naturals:
-                values[i] = LogicCall("Int.toNat", [values[i]])
-            result: LogicExpr = LogicCall(f"SpecCore.{core.name}", values)
+                values[i] = FTotal("to_nat", [values[i]])
+            result = FCall(
+                f"SpecCore.{core.name}", values, "prop" if isinstance(core.result, PTBool) else "value"
+            )
             if name == "first_index_of":
-                return LogicOp("option_int", [result])
-            if name == "count_p":
-                return LogicOp("int_cast", [result])
-            if isinstance(core.result, PTBool) and not prop:
-                return LogicCall("decide", [result])
-            return result
+                return FTotal("option_int", [result])
+            return FTotal("int_cast", [result]) if name == "count_p" else result
+        returns_bool = name in self.functions and isinstance(
+            lower_type_ast(self.functions[name].returns), PTBool
+        )
         target = self._target_name(name) if name in self.functions else rename.get(name, name)
-        term: LogicExpr = LogicCall(target, [self._logic(arg, rename) for arg in args])
-        if (
-            prop
-            and name in self.functions
-            and isinstance(lower_type_ast(self.functions[name].returns), PTBool)
-        ):
-            return LogicOp("eq", [term, LogicBool(True, False)])
-        return term
+        return FCall(target, [self._logic(arg, rename) for arg in args], "bool" if returns_bool else "value")
 
-    def _logic(
-        self,
-        expr: ast.expr,
-        rename: dict[str, str],
-        *,
-        prop: bool = False,
-    ) -> LogicExpr:
+    def _logic(self, expr: ast.expr, rename: dict[str, str]) -> PyForm:
         match expr:
             case ast.Constant(value=value):
                 if isinstance(value, bool):
-                    return LogicBool(value, prop)
+                    return FBool(value)
                 if isinstance(value, int):
-                    return LogicInt(value)
+                    return FInt(value)
                 if isinstance(value, str):
-                    return LogicStr(value)
+                    return FStr(value)
                 if value is None:
-                    return LogicOp("none", [])
+                    return FNone()
             case ast.Name(id=name):
-                return LogicName(rename.get(name, name))
+                return FName(rename.get(name, name))
             case ast.Attribute(value=base, attr=attr):
-                return LogicOp("field", [self._logic(base, rename), LogicName(attr)])
-            case ast.List(elts=items) | ast.Tuple(elts=items):
-                kind = "array" if isinstance(expr, ast.List) else "tuple"
-                return LogicOp(kind, [self._logic(item, rename) for item in items])
+                return FField(self._logic(base, rename), attr)
+            case ast.List(elts=items):
+                return FList([self._logic_value(item, rename) for item in items])
+            case ast.ListComp():
+                var, typed, guards, body = self._logic_loop(expr, rename, self._logic_value)
+                bounds = self._logic_range(expr.generators[0].iter, rename)
+                items = FTotal("range", bounds) if bounds else self._logic(expr.generators[0].iter, rename)
+                return FComp(var, typed, items, guards, body)
+            case ast.Tuple(elts=items):
+                return FTuple([self._logic_value(item, rename) for item in items])
             case ast.Compare(left=left, ops=ops, comparators=rights):
-                terms: list[LogicExpr] = []
-                lhs = self._logic(left, rename)
-                for op, right in zip(ops, rights, strict=True):
-                    rhs = self._logic(right, rename)
-                    terms.append(LogicOp(_LOGIC_COMPARE[type(op)], [lhs, rhs]))
-                    lhs = rhs
-                return terms[0] if len(terms) == 1 else LogicOp("and", terms)
+                terms = [self._logic(term, rename) for term in (left, *rights)]
+                links: list[PyForm] = [
+                    FCompare(_LOGIC_COMPARE[type(op)], a, b) for op, (a, b) in zip(ops, pairwise(terms), strict=True)
+                ]
+                return links[0] if len(links) == 1 else FAnd(links)
             case ast.BoolOp(op=op, values=values):
-                return LogicOp(
-                    "and" if isinstance(op, ast.And) else "or",
-                    [self._logic(v, rename, prop=True) for v in values],
-                )
+                items = [self._logic(v, rename) for v in values]
+                return FAnd(items) if isinstance(op, ast.And) else FOr(items)
             case ast.BinOp(op=ast.BitAnd() | ast.BitOr(), left=left, right=right):
-                return LogicOp(
-                    "and" if isinstance(expr.op, ast.BitAnd) else "or",
-                    [self._logic(left, rename, prop=True), self._logic(right, rename, prop=True)],
-                )
-            case ast.BinOp(op=op, left=left, right=right):
-                terms = [self._logic(left, rename), self._logic(right, rename)]
+                items = [self._logic(left, rename), self._logic(right, rename)]
+                return FAnd(items) if isinstance(expr.op, ast.BitAnd) else FOr(items)
+            case ast.BinOp(op=ast.Add() | ast.Sub() | ast.Mult() as op, left=left, right=right):
+                name = "sub" if isinstance(op, ast.Sub) else "mul"
                 if isinstance(op, ast.Add):
                     cat = any(isinstance(self._type_of(a), (PTStr, PTList)) for a in (left, right))
-                    return LogicOp("concat" if cat else "add", terms)
-                if isinstance(op, (ast.Sub, ast.Mult)):
-                    return LogicOp("sub" if isinstance(op, ast.Sub) else "mul", terms)
+                    name = "concat" if cat else "add"
+                return FTotal(name, [self._logic(left, rename), self._logic(right, rename)])
             case ast.UnaryOp(op=ast.Not() | ast.Invert(), operand=value):
-                return LogicOp("not" if prop else "bool_not", [self._logic(value, rename, prop=prop)])
+                return FNot(self._logic(value, rename))
             case ast.UnaryOp(op=ast.USub(), operand=value):
-                return LogicOp("neg", [self._logic(value, rename)])
+                return FTotal("neg", [self._logic(value, rename)])
             case ast.UnaryOp(op=ast.UAdd(), operand=value):
-                return self._logic(value, rename, prop=prop)
+                return self._logic(value, rename)
             case ast.IfExp(test=test, body=yes, orelse=no):
-                return LogicOp(
-                    "if",
-                    [
-                        self._logic(test, rename, prop=True),
-                        self._logic(yes, rename, prop=prop),
-                        self._logic(no, rename, prop=prop),
-                    ],
-                )
+                return FIf(self._logic(test, rename), self._logic(yes, rename), self._logic(no, rename))
             case ast.Subscript(value=items, slice=index):
                 if isinstance(index, ast.Slice):
                     raise LowerError("Raw slicing is banned inside a formula; use slice_list(xs, lo, hi).")
                 base = self._logic(items, rename)
                 i = _int_literal(index)
+                items_ty = self._type_of(items)
+                if isinstance(items_ty, PTPair):
+                    arity = _tuple_arity(items_ty)
+                    if i is None or not 0 <= i < arity:
+                        raise LowerError(f"A tuple index must be a constant between 0 and {arity - 1}.")
+                    return FTupleGet(base, i, arity)
                 if i is not None and i < 0:
-                    return LogicOp("index_from_end", [base, LogicInt(-i)])
-                return LogicOp("index", [base, self._logic(index, rename)])
-            case ast.Lambda(args=args, body=body):
-                params, inner = self._logic_params(args.args, [PTUnit() for _ in args.args], rename)
-                return LogicBind("lambda", params, False, self._logic(body, inner, prop=prop))
+                    raise LowerError("Negative indexing is banned inside a formula.")
+                return FTotal("index", [base, self._logic(index, rename)])
+            case ast.Lambda():
+                raise LowerError(
+                    "Inside a formula, a lambda is only allowed as an argument of forall, exists, count_p, "
+                    "forall_in_range or exists_in_range."
+                )
             case ast.Call(func=ast.Name(id=name), args=args, keywords=keywords):
-                return self._logic_call(name, args, keywords, rename, prop=prop)
+                return self._logic_call(name, args, keywords, rename)
         raise LowerError(f"Unsupported syntax inside a formula: {ast.dump(expr)}")
 
-    def _logic_body(self, body: list[ast.stmt]) -> LogicExpr:
+    def _logic_body(self, body: list[ast.stmt]) -> PyForm:
         suite = [
             s
             for s in body
@@ -1409,19 +1515,12 @@ class _Adapter:
         if suite and isinstance(suite[0], ast.If):
             stmt = suite[0]
             other = stmt.orelse or suite[1:]
-            return LogicOp(
-                "if",
-                [
-                    self._logic(stmt.test, {}, prop=True),
-                    self._logic_body(stmt.body),
-                    self._logic_body(other),
-                ],
-            )
+            return FIf(self._logic(stmt.test, {}), self._logic_body(stmt.body), self._logic_body(other))
         if len(suite) == 1 and isinstance(suite[0], ast.Return) and suite[0].value is not None:
-            return self._logic(suite[0].value, {}, prop=True)
+            return self._logic(suite[0].value, {})
         if len(suite) == 1 and isinstance(suite[0], ast.Match):
             stmt = suite[0]
-            arms: list[LogicExpr] = []
+            arms: list[PyForm] = []
             saved = self.locals
             subj_ty = self._type_of(stmt.subject)
             matched_none = False
@@ -1432,33 +1531,31 @@ class _Adapter:
                 pat = self._pattern(case.pattern, subj_ty, narrow_option=matched_none)
                 if isinstance(pat, PatNone):
                     matched_none = True
-                arms.append(LogicArm(pat, self._logic_body(case.body)))
+                arms.append(FArm(pat, self._logic_body(case.body)))
             self.locals = saved
-            return LogicMatch(self._logic(stmt.subject, {}), arms)
+            return FMatch(self._logic(stmt.subject, {}), arms)
         raise LowerError("A Prop definition requires a total return, if, or exhaustive match.")
 
-    def _contract_clause(self, expr: ast.expr, names: list[str]) -> LogicExpr:
+    def _contract_clause(self, expr: ast.expr, names: list[str], types: Sequence[PyType | None]) -> PyForm:
         if isinstance(expr, ast.Lambda):
             args = expr.args.args
             if len(args) != len(names):
                 raise LowerError("A contract lambda must bind the function arguments and result.")
-            return self._logic(
-                expr.body, {a.arg: n for a, n in zip(args, names, strict=True)}, prop=True
-            )
+            with self._bound(args, types):
+                return self._logic(expr.body, {a.arg: n for a, n in zip(args, names, strict=True)})
         if isinstance(expr, ast.Name):
-            return self._logic_call(expr.id, [ast.Name(id=n) for n in names], [], {}, prop=True)
-        return self._logic(expr, {}, prop=True)
+            return self._logic_call(expr.id, [ast.Name(id=n) for n in names], [], {})
+        return self._logic(expr, {})
 
-    def _premises(self, expr: LogicExpr) -> list[LogicExpr]:
-        if isinstance(expr, LogicOp) and expr.kind == "and":
-            return [premise for arg in expr.args for premise in self._premises(arg)]
+    def _premises(self, expr: PyForm) -> list[PyForm]:
+        if isinstance(expr, FAnd):
+            return [premise for item in expr.items for premise in self._premises(item)]
         return [expr]
 
-    def _horn(self, expr: LogicExpr) -> tuple[list[LogicExpr], LogicExpr]:
-        if isinstance(expr, LogicOp) and expr.kind == "implies":
-            antecedent, conclusion = expr.args
-            tail, end = self._horn(conclusion)
-            return self._premises(antecedent) + tail, end
+    def _horn(self, expr: PyForm) -> tuple[list[PyForm], PyForm]:
+        if isinstance(expr, FImplies):
+            tail, end = self._horn(expr.right)
+            return self._premises(expr.left) + tail, end
         return [], expr
 
     def _logic_rules(self, fn: ast.FunctionDef) -> list[PyLogicRule]:
@@ -1484,7 +1581,7 @@ class _Adapter:
     ) -> tuple[list[PyLogicDecl], bool]:
         effect = self.effects.get(fn.name)
         doc = ast.get_docstring(fn) or ""
-        yes = LogicBool(True, True)
+        yes = FBool(True)
         if effect is not None and effect.is_inductive:
             rule = PyLogicDecl(
                 fn.name,
@@ -1500,19 +1597,20 @@ class _Adapter:
         abstract = effect is not None and (effect.is_contract_only or effect.calls_contract_only)
         names = [p.name for p in params]
         res_name = "res" if "res" not in names else "__pyspec_result"
-        pre: list[LogicExpr] = []
-        post: list[LogicExpr] = []
+        types = [self.locals.get(name) for name in names]
+        pre: list[PyForm] = []
+        post: list[PyForm] = []
         for dec in fn.decorator_list:
             if not isinstance(dec, ast.Call) or not dec.args:
                 continue
             kind = _decorator_name(dec)
             if kind == "requires":
-                pre.append(self._contract_clause(dec.args[0], names))
+                pre.append(self._contract_clause(dec.args[0], names, types))
             if kind == "ensures":
-                post.append(self._contract_clause(dec.args[0], [*names, res_name]))
+                post.append(self._contract_clause(dec.args[0], [*names, res_name], [*types, self.ret_ty]))
         decls: list[PyLogicDecl] = []
         if pre or abstract:
-            body = LogicOp("and", pre) if pre else yes
+            body = FAnd(pre) if pre else yes
             decls.append(PyLogicDecl(f"{fn.name}_pre", position, "def", params, PTProp(), body, [], ""))
         if post:
             out = [*params, PyParam(res_name, self._resolved(self.ret_ty))]
@@ -1523,7 +1621,7 @@ class _Adapter:
                     "def",
                     out,
                     PTProp(),
-                    LogicOp("and", post),
+                    FAnd(post),
                     [],
                     doc if abstract else "",
                 )

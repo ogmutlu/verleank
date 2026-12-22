@@ -38,7 +38,7 @@ BENCHMARKS_FFI_SPEC = FFIModuleSpec(
             params=(("a", "list[int]"), ("target", "int")),
             ret_type="Optional[nat]",
             c_export_name="verleank_binary_search",
-            doc="Verified O(log n) lower-bound binary search on a sorted list (Sorted enforced in Python FFI wrapper).",
+            doc="Verified O(log n) lower-bound binary search on a sorted list; the caller must pass a sorted list.",
             py_pre_expr="all(a[i] <= a[i + 1] for i in range(len(a) - 1))",
         ),
         FFIFuncSpec(

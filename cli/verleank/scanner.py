@@ -438,12 +438,36 @@ def scan_rust_banned_constructs(
     return violations
 
 
+# `Cargo.toml` tables that only describe the crate itself. Anything else can pull in code to run at
+# build time (`dependencies`, `patch`, `target`, `workspace` members, nightly `cargo-features`, ...).
+_CARGO_ALLOWED_TABLES = frozenset(
+    {"package", "lib", "bin", "example", "test", "bench", "features", "lints", "badges", "profile"}
+)
+_CARGO_EMPTY_ONLY_TABLES = frozenset({"dependencies", "dev-dependencies", "build-dependencies", "workspace"})
+
+# Violations that let a crate run its own code (or tools) while cargo merely builds it.
+RUST_BUILD_POLICY_RULES = frozenset(
+    {
+        "build_script",
+        "proc_macro",
+        "cargo_config",
+        "cargo_table",
+        "cargo_workspace",
+        "rust_toolchain",
+        "invalid_cargo_toml",
+        "lib_path",
+    }
+)
+
+
 def validate_rust_crate_policy(rust_dir: Path, *, allow_todo: bool = False) -> list[SourceViolation]:
     """Validate the whole `rust/` crate against the verified safe-Rust build policy.
 
-    Rejects build scripts, proc-macro crates, relocated library roots, project-local Cargo
-    configuration (`.cargo/config*` in `rust/` or the project root, which can inject `rustflags` /
-    `rustc-wrapper`), and any banned construct in `rust/src/**/*.rs`.
+    Rejects build scripts, proc-macro crates, relocated library roots, dependencies and every other
+    `Cargo.toml` table that can run code at build time, project-local Cargo configuration
+    (`.cargo/config*`, which can inject `rustflags` / `rustc-wrapper`), workspaces and toolchain files
+    (`rust-toolchain*`, which can name a project-supplied `rustc`) in `rust/` or the project root,
+    and any banned construct in `rust/src/**/*.rs`.
     """
     violations: list[SourceViolation] = []
 
@@ -458,6 +482,13 @@ def validate_rust_crate_policy(rust_dir: Path, *, allow_todo: bool = False) -> l
             for cfg_file in sorted(cargo_cfg_dir.glob("config*")):
                 _policy(f"{label}/{cfg_file.name}", "cargo_config", "project-local Cargo config is not allowed")
 
+    for label, tc_dir in (("rust/", rust_dir), ("", rust_dir.parent)):
+        for name in ("rust-toolchain", "rust-toolchain.toml"):
+            if (tc_dir / name).exists():
+                _policy(f"{label}{name}", "rust_toolchain", "project-local Rust toolchain files are not allowed")
+    if (rust_dir.parent / "Cargo.toml").exists():
+        _policy("Cargo.toml", "cargo_workspace", "an enclosing Cargo workspace is not allowed")
+
     cargo_toml = rust_dir / "Cargo.toml"
     if not cargo_toml.exists():
         _policy("rust/Cargo.toml", "missing_cargo_toml", "missing rust/Cargo.toml")
@@ -467,8 +498,14 @@ def validate_rust_crate_policy(rust_dir: Path, *, allow_todo: bool = False) -> l
         except ValueError as exc:
             cfg = {}
             _policy("rust/Cargo.toml", "invalid_cargo_toml", str(exc))
+        for table, value in cfg.items():
+            if table in _CARGO_ALLOWED_TABLES or (table in _CARGO_EMPTY_ONLY_TABLES and value == {}):
+                continue
+            _policy("rust/Cargo.toml", "cargo_table", f"[{table}] is not allowed: the crate must be self-contained")
         package = cfg.get("package", {})
         lib = cfg.get("lib", {})
+        if isinstance(package, dict) and "workspace" in package:
+            _policy("rust/Cargo.toml", "cargo_workspace", f"workspace = {package['workspace']!r}")
         if isinstance(package, dict) and package.get("build", False) not in (False, None):
             _policy("rust/Cargo.toml", "build_script", f"build = {package.get('build')!r}")
         if isinstance(lib, dict):

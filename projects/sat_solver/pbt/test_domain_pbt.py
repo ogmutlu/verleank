@@ -159,7 +159,7 @@ def test_ffi_domain_native_adt_solve_sat_sound_and_complete(cnf: object) -> None
 
 @pytest.mark.skipif(_ffi_disabled(), reason="Native FFI library not built or VERLEANK_TEST_FFI=0")
 def test_ffi_domain_native_adt_standalone_types_and_precondition() -> None:
-    """Standalone wrapper ADTs (`CNF`/`Lit`/`Sat`/`Unsat`) + runtime `valid_cnf` rejection."""
+    """Standalone wrapper ADTs (`CNF`/`Lit`/`Sat`/`Unsat`) + `valid_cnf` rejection when the check is on."""
     native = _load_module(NATIVE_WRAPPER, "_verleank_domain_sat_native_standalone")
     sat_cnf = native.CNF(num_vars=2, clauses=[[native.Lit(0, False), native.Lit(1, True)], [native.Lit(0, True)]])
     res = native.solve_sat(sat_cnf)
@@ -169,6 +169,7 @@ def test_ffi_domain_native_adt_standalone_types_and_precondition() -> None:
     unsat_cnf = native.CNF(num_vars=1, clauses=[[native.Lit(0, False)], [native.Lit(0, True)]])
     assert native.solve_sat(unsat_cnf) == native.Unsat()
 
+    setattr(native, "CHECK_REQUIRES", True)
     with pytest.raises(ValueError):
         native.solve_sat(native.CNF(num_vars=-1, clauses=[]))
     with pytest.raises(ValueError):
@@ -179,8 +180,9 @@ def test_ffi_domain_native_adt_standalone_types_and_precondition() -> None:
 
 @pytest.mark.skipif(_ffi_disabled(), reason="Native FFI library not built or VERLEANK_TEST_FFI=0")
 def test_ffi_domain_rejects_invalid_dimacs_precondition() -> None:
-    """Kernel-verified FFI precondition check must reject invalid DIMACS with `ValueError`."""
+    """With `CHECK_REQUIRES` on, the wrapper must reject invalid DIMACS with `ValueError`."""
     native = _load_module(NATIVE_WRAPPER, "_verleank_domain_sat_native")
+    setattr(native, "CHECK_REQUIRES", True)
     with pytest.raises(ValueError):
         native.solve_dimacs(-1, [])
     with pytest.raises(ValueError):

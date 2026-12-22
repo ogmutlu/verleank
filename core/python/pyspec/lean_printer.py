@@ -90,6 +90,8 @@ from pyspec.transpiler_core import (
     PrimSafeDiv,
     PrimSafeMod,
     PrimSlice,
+    PrimAll,
+    PrimAny,
     PrimSome,
     PrimStrBool,
     PrimStrInt,
@@ -362,10 +364,38 @@ def print_expr(e: LeanExpr) -> str:
             )
         case LECall(fn, args):
             return _application(_qualified(fn), [print_expr(arg) for arg in args])
+        case LEApply(PrimAll() | PrimAny() as op, [LECompElem() | LECompRange() as comp]):
+            return _print_quantified(op, comp)
         case LEApply(op, args):
             return _print_primitive(op, [print_expr(arg) for arg in args])
         case LEAscribe(value, ty):
             return f"({print_expr(value)} : {print_type(ty)})"
+
+
+def _print_quantified(op: PrimAll | PrimAny, comp: LECompElem | LECompRange) -> str:
+    """`all(...)` or `any(...)` over a comprehension, as one loop that stops early."""
+    method, skipped = ("all", "true") if isinstance(op, PrimAll) else ("any", "false")
+    var = _lean_ident(comp.var)
+    test = print_expr(comp.body)
+    if comp.has_cond:
+        test = f"if {print_expr(comp.cond)} then {test} else {skipped}"
+    match comp:
+        case LECompElem(_, items):
+            # `attach` lets a recursive function call itself on the elements.
+            return f"(({print_expr(items)}).attach.toList.{method} (fun ⟨{var}, _⟩ => {test}))"
+        case LECompRange(name, lo, hi):
+            idx = f"_{name}_idx"
+            if isinstance(lo, LEInt) and lo.value == 0:
+                return (
+                    f"((List.finRange (Int.toNat ({print_expr(hi)}))).{method} "
+                    f"(fun {idx} => let {var} : Int := ({idx}.val : Int); {test}))"
+                )
+            lo_var = f"_{name}_lo"
+            return (
+                f"(let {lo_var} : Int := ({print_expr(lo)}); "
+                f"(List.finRange (Int.toNat (({print_expr(hi)}) - {lo_var}))).{method} "
+                f"(fun {idx} => let {var} : Int := {lo_var} + ({idx}.val : Int); {test}))"
+            )
 
 
 def _application(fn: str, args: list[str]) -> str:
@@ -426,6 +456,10 @@ def _print_primitive(op: PurePrimitive, args: list[str]) -> str:
             return f"((if ({args[1]}) < 0 then none else ({args[0]})[Int.toNat ({args[1]})]?).getD ({args[2]}))"
         case PrimSlice():
             return f"(({args[0]}).extract (Int.toNat ({args[1]})) (Int.toNat ({args[2]})))"
+        case PrimAll():
+            return f"(({args[0]}).toList.all id)"
+        case PrimAny():
+            return f"(({args[0]}).toList.any id)"
 
 
 def _pattern_names(pat: PyPattern) -> set[str]:
@@ -680,6 +714,8 @@ def _print_logic(expr: LogicExpr, indent: int = 2) -> str:
             if prop:
                 return "True" if value else "False"
             return "true" if value else "false"
+        case LogicCall("Array.map" | "Array.filter" as name, [fn, items]):
+            return f"(({_print_logic(items, indent)}).{name.removeprefix('Array.')} {_print_logic(fn, indent)})"
         case LogicCall(name, args):
             return _application(_qualified(name), [_print_logic(arg, indent) for arg in args])
         case LogicOp(kind, terms):
@@ -709,10 +745,13 @@ def _print_logic(expr: LogicExpr, indent: int = 2) -> str:
                     return f"(({args[0]}) : Int)"
                 case "option_int":
                     return _print_primitive(PrimOptionToInt(), args)
+                case "tuple_get":
+                    match terms:
+                        case [_, LogicInt(index), LogicInt(arity)]:
+                            return f"({_print_primitive(PrimTupleGet(index, arity), args[:1])})"
+                    raise ValueError("A tuple projection requires a constant index and arity")
                 case "index":
                     return f"(({args[0]})[Int.toNat ({args[1]})]!)"
-                case "index_from_end":
-                    return f"(({args[0]})[({args[0]}).size - Int.toNat ({args[1]})]!)"
                 case "safe_div":
                     return _print_primitive(PrimSafeDiv(), args)
                 case "safe_mod":
@@ -723,6 +762,15 @@ def _print_logic(expr: LogicExpr, indent: int = 2) -> str:
                     return _print_primitive(PrimGetOr(), args)
                 case "slice_list":
                     return _print_primitive(PrimSlice(), args)
+                case "range":
+                    # No Python variable can have this name, so the bounds cannot refer to it.
+                    index = "(«range index».val : Int)"
+                    if terms[0] == LogicInt(0):
+                        return f"(Array.ofFn (n := Int.toNat ({args[1]})) (fun «range index» => {index}))"
+                    return (
+                        f"(Array.ofFn (n := Int.toNat (({args[1]}) - ({args[0]}))) "
+                        f"(fun «range index» => ({args[0]}) + {index}))"
+                    )
                 case "if":
                     return f"(if {args[0]} then {args[1]} else {args[2]})"
             raise ValueError(f"Unknown logical operation {kind!r}")

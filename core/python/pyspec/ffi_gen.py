@@ -940,8 +940,8 @@ def generate_lean_exports(spec: FFIModuleSpec) -> str:
     """Generate a Lean 4.36.0 module exporting functions via `ByteArray -> ByteArray`.
 
     Emits total, zero-`partial` binary ADT codecs for all user ADTs reachable from
-    `spec.funcs`. Preconditions are enforced on the Python FFI boundary rather than
-    at runtime inside Lean: when `sound_proof_thm` and `sound_spec_kind` are set,
+    `spec.funcs`. Preconditions are the caller's responsibility and are not checked
+    inside Lean (the Python wrapper can check them, off by default): when `sound_proof_thm` and `sound_spec_kind` are set,
     a kernel-checked `export_<name>_sound` theorem is emitted proving every `ok`
     response satisfies the spec (assuming `pre_assumption_fn` / `pre_check_fn` as
     an implication hypothesis whenever the function has a precondition).
@@ -1352,6 +1352,83 @@ class _PyCodecEmitter:
         return self._register_dec_helper(wt)
 
 
+# Shared by the Lean and Rust wrappers. The exported theorem assumes the precondition, so it is the caller's
+# responsibility. The optional check turns a caller's mistake into an error instead of a meaningless result.
+PY_CHECK_FLAG = """CHECK_REQUIRES: bool = False
+\"\"\"Set to `True` to raise `ValueError` when a call violates `@requires`, for example while debugging.\"\"\"
+"""
+
+PY_CHECK_REQUIRES = f"""{PY_CHECK_FLAG}
+
+def _check_requires(fn_name: str, args: tuple[Any, ...]) -> None:
+    clauses = _PRE_CACHE.get(fn_name)
+    if clauses is None:
+        meta = getattr(getattr(_load_spec_mod(), fn_name, None), "__pyspec__", None)
+        if meta is None:
+            warnings.warn(
+                f"`@requires` of `{{fn_name}}` is not checked: `{{fn_name}}` not found in {{_SPEC_PATH}}",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        clauses = tuple((c.predicate, c.label or "requires") for c in meta.requires) if meta is not None else ()
+        _PRE_CACHE[fn_name] = clauses
+    for pred, lbl in clauses:
+        verdict = pred(*args)
+        if verdict is True or type(verdict).__name__ == "Prop":
+            continue
+        if not bool(verdict):
+            raise ValueError(f"Precondition `{{lbl}}` violated for `{{fn_name}}`")
+"""
+
+# `_to_spec` prepares the arguments of that check. Lean and the proof read `@requires` over exact integers, lists and
+# the types of `spec.py`. The caller may pass NumPy integers (which overflow), tuples for lists (never equal
+# to a list), or dataclasses from another module (which `match` does not recognise), so an unconverted value
+# could pass a false precondition. `ty` mirrors the declared type: `int`, `[elem]`, `(a, b)`, a class name,
+# or `None` for a value that needs no conversion.
+PY_TO_SPEC = """def _to_spec(value: Any, ty: Any) -> Any:
+    \"\"\"Convert an argument to the exact values that `@requires` is about.\"\"\"
+    if value is None or ty is None:
+        return value
+    if ty is int:
+        return operator.index(value)
+    if isinstance(ty, list):
+        return list(value) if ty[0] is None else [_to_spec(item, ty[0]) for item in value]
+    if isinstance(ty, tuple):
+        if not isinstance(value, tuple) or len(value) != len(ty):
+            raise TypeError(f"expected a tuple of length {len(ty)}")
+        return tuple(_to_spec(item, item_ty) for item, item_ty in zip(value, ty))
+    name = type(value).__name__
+    if name not in _SPEC_FIELDS:
+        raise TypeError(f"expected `{ty}`, got `{name}`")
+    cls = getattr(_load_spec_mod(), name, type(value))
+    return cls(**{f: _to_spec(getattr(value, f), f_ty) for f, f_ty in _SPEC_FIELDS[name].items()})
+"""
+
+
+def render_spec_fields(classes: Mapping[str, Sequence[tuple[str, str]]]) -> list[str]:
+    """The `_SPEC_FIELDS` table that `_to_spec` uses: the field types of every dataclass."""
+    lines = ["_SPEC_FIELDS: dict[str, dict[str, Any]] = {"]
+    for name, class_fields in classes.items():
+        lines.append(f"    {name!r}: {{{', '.join(f'{f!r}: {ty}' for f, ty in class_fields)}}},")
+    return [*lines, "}"]
+
+
+def _py_spec_type(wt: _WireType) -> str:
+    """The `ty` argument of `_to_spec`; encoding has already checked that integers are Python `int`s."""
+    if isinstance(wt, _WGraph):
+        return "[[None]]"
+    if isinstance(wt, _WAdt):
+        return repr(wt.name)
+    if isinstance(wt, _WList):
+        return f"[{_py_spec_type(wt.elem)}]"
+    if isinstance(wt, _WOption):
+        return _py_spec_type(wt.elem)
+    if isinstance(wt, _WTuple):
+        items = [_py_spec_type(it) for it in wt.items]
+        return "None" if all(it == "None" for it in items) else f"({', '.join(items)})"
+    return "None"
+
+
 def generate_python_wrapper(spec: FFIModuleSpec, lib_filename: str) -> str:
     """Generate a self-contained, strictly typed (`ty`-clean) Python facade over `bytes -> bytes`."""
     adt_map, parsed_fields, parsed_funcs = _parse_module_types(spec)
@@ -1373,6 +1450,10 @@ def generate_python_wrapper(spec: FFIModuleSpec, lib_filename: str) -> str:
     uses_u64 = "enc_nat" in needed or "enc_list_nat" in needed
     uses_type_alias = standalone_adts and any(adt_map[n].is_sum for n in em.all_adts)
     uses_spec_pre = bool(spec.py_spec_relpath) and any(fn.py_pre_check for fn in spec.funcs)
+    uses_to_spec = uses_spec_pre and any(
+        fn.py_pre_check and any(_py_spec_type(wt) != "None" for _, wt in p_wts)
+        for fn, (p_wts, _) in zip(spec.funcs, parsed_funcs)
+    )
     uses_any_typing = (standalone_adts and bool(em.dec_adts)) or uses_spec_pre
 
     lines: list[str] = [
@@ -1382,19 +1463,21 @@ def generate_python_wrapper(spec: FFIModuleSpec, lib_filename: str) -> str:
         "",
         "import importlib.machinery",
         "import importlib.util",
+        *(["import operator"] if uses_to_spec else []),
         "import struct",
     ]
     if uses_spec_pre:
-        lines.append("import sys")
+        lines.extend(["import sys", "import warnings"])
     if uses_seq:
         lines.append("from collections.abc import Callable, Sequence")
     else:
         lines.append("from collections.abc import Callable")
-    if standalone_adts:
-        if em.enc_adts:
-            lines.append("from dataclasses import dataclass, is_dataclass")
-        else:
-            lines.append("from dataclasses import dataclass")
+    dataclass_imports = [
+        *(["dataclass"] if standalone_adts else []),
+        *(["is_dataclass"] if standalone_adts and em.enc_adts else []),
+    ]
+    if dataclass_imports:
+        lines.append(f"from dataclasses import {', '.join(dataclass_imports)}")
     lines.append("from pathlib import Path")
     lines.append("from types import ModuleType")
 
@@ -2085,23 +2168,18 @@ def generate_python_wrapper(spec: FFIModuleSpec, lib_filename: str) -> str:
                 "    return _mod",
                 "",
                 "",
-                "def _check_spec_pre(fn_name: str, args: tuple[Any, ...]) -> None:",
-                "    clauses = _PRE_CACHE.get(fn_name)",
-                "    if clauses is None:",
-                "        _mod = _load_spec_mod()",
-                '        _meta = getattr(getattr(_mod, fn_name, None), "__pyspec__", None) if _mod is not None else None',
-                '        clauses = tuple((c.predicate, c.label or "requires") for c in _meta.requires) if _meta is not None else ()',
-                "        _PRE_CACHE[fn_name] = clauses",
-                "    for pred, lbl in clauses:",
-                "        verdict = pred(*args)",
-                "        if verdict is True:",
-                "            continue",
-                '        if type(verdict).__name__ == "Prop":',
-                "            continue",
-                "        if not bool(verdict):",
-                '            raise ValueError(f"Precondition `{lbl}` violated for `{fn_name}`")',
+                *PY_CHECK_REQUIRES.splitlines(),
             ]
         )
+    elif any(fn.py_pre_expr for fn in spec.funcs):
+        lines.extend(["", "", *PY_CHECK_FLAG.splitlines()])
+    if uses_to_spec:
+        spec_fields = {
+            ctor if adt_map[name].is_sum else name: [(f, _py_spec_type(wt)) for f, wt in ctor_fields]
+            for name in em.enc_adts
+            for ctor, ctor_fields in parsed_fields[name]
+        }
+        lines.extend(["", "", *render_spec_fields(spec_fields), "", "", *PY_TO_SPEC.splitlines()])
 
     for fn, (p_wts, r_wt) in zip(spec.funcs, parsed_funcs):
         py_params = ", ".join(
@@ -2121,14 +2199,15 @@ def generate_python_wrapper(spec: FFIModuleSpec, lib_filename: str) -> str:
                 lines.append(f"    {em.enc_fn_name(wt)}(_buf, {pname})")
             lines.append("    _req = bytes(_buf)")
         if fn.py_pre_check and spec.py_spec_relpath:
-            arg_tup = (
-                f"({p_wts[0][0]},)"
-                if len(p_wts) == 1
-                else "(" + ", ".join(pname for pname, _ in p_wts) + ")"
-            )
-            lines.append(f"    _check_spec_pre({fn.py_name!r}, {arg_tup})")
+            pre_args = [
+                pname if _py_spec_type(wt) == "None" else f"_to_spec({pname}, {_py_spec_type(wt)})"
+                for pname, wt in p_wts
+            ]
+            arg_tup = f"({pre_args[0]},)" if len(pre_args) == 1 else f"({', '.join(pre_args)})"
+            lines.append("    if CHECK_REQUIRES:")
+            lines.append(f"        _check_requires({fn.py_name!r}, {arg_tup})")
         elif fn.py_pre_expr:
-            lines.append(f"    if not ({fn.py_pre_expr}):")
+            lines.append(f"    if CHECK_REQUIRES and not ({fn.py_pre_expr}):")
             lines.append(f'        raise ValueError("Precondition violated for `{fn.py_name}`")')
         lines.append(f"    _resp = _native_{fn.py_name}(_req)")
         lines.append("    _check_envelope(_resp)")

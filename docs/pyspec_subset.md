@@ -53,7 +53,7 @@ Any other top-level statement (`if`, `for`, `while`, `class` without `@dataclass
 | `str` | `String` | UTF-8 string (preserves embedded NUL bytes across FFI) |
 | `None` | `Unit` | Unit return type |
 | `list[T]` / `Sequence[T]` | `Array (T)` | Strictly immutable in `pyspec` |
-| `Optional[T]` / `T \| None` / `None \| T` | `Option (T)` | Only `T \| None` unions are allowed in type annotations |
+| `Optional[T]` / `T \| None` / `None \| T` | `Option (T)` | Only `T \| None` unions are allowed in type annotations, and `T` must not be optional itself |
 | `tuple[T1, ..., Tn]` | `T1 × (T2 × ... × Tn)` | Right-nested Lean `Prod`; `tuple[T]` → `T × Unit`; empty `tuple[()]` → `Unit` |
 | Frozen `@dataclass(frozen=True)` `Rec` | `structure Rec` | Standalone record (`deriving Repr, DecidableEq, Inhabited` / `BEq`) |
 | `Sum: TypeAlias = V1 \| V2` | `inductive Sum` | Constructors `Sum.V1`, `Sum.V2` |
@@ -128,7 +128,7 @@ Only the following decorators from `pyspec` are accepted on non-oracle functions
   - **Banned:** comparing `int` and `bool` for equality (`E_BOOL_INT`).
   - `in` / `not in` are supported in logical/contract expressions (`@spec`, `@requires`, `@ensures`).
 - **Conditional expression (`IfExp`):** `then_expr if cond else else_expr` (bounds-aware; `cond` must be `bool`).
-- **Pure list comprehensions (single `for` clause, plain variable target, optional `if` filters):**
+- **Pure list comprehensions (single `for` clause, plain variable target, optional `if` filters), in function bodies and in contracts:**
   - `[elt for x in xs]` / `[elt for x in xs if p1 if p2]`
   - `[elt for i in range(hi)]` / `[elt for i in range(lo, hi) if p]`
   - `[elt for i in range(len(xs))]` automatically establishes bounds proof for `xs[i]`.
@@ -137,6 +137,7 @@ Only the following decorators from `pyspec` are accepted on non-oracle functions
 - `len(xs)` → `(xs.size : Int)` (or `xs.length` for `str`)
 - `min(a, b)`, `max(a, b)` (2-argument `int`)
 - `abs(x)` → `(Int.natAbs x : Int)`
+- `all(p for x in xs if q)`, `any(p for i in range(lo, hi))` → one Lean loop that stops early; also `all([p for x in xs])` and `all(flags)` for a `list[bool]`. The values must be `bool` (`E_BOOL_INT` / `E_TYPE`). A recursive function may call itself on the elements if `match` binds the list: `case Tree(v, kids): return all(ok(k) for k in kids)`.
 - `str(x)` for `x` of type `int`, `bool`, or `str` (inside contracts only `str(<int>)`). Note: CPython refuses `str(n)` for integers above 4300 digits (`sys.set_int_max_str_digits`) — a Python-side runtime error, never a silent divergence.
 - `xs.copy()` → identity no-op (lists are immutable)
 - Calls to top-level non-oracle functions in the module (positional arguments only; no keyword arguments on function calls; no `*args`/`**kwargs`)
@@ -162,7 +163,7 @@ All division, modulo, unchecked indexing, and slicing in executable `pyspec` use
 | `safe_mod(a, b)` | `(int, int) -> int \| None` | `None` if `b == 0`, else floored `a % b` | `if b == 0 then none else some (Int.fmod a b)` |
 | `fdiv(a, b)` | `(int, int) -> int` | `0` if `b == 0`, else floored `a // b` | `Int.fdiv a b` |
 | `fmod(a, b)` | `(int, int) -> int` | `a` if `b == 0`, else floored `a % b` | `Int.fmod a b` |
-| `get_opt(xs, i)` | `(Sequence[T], int) -> T \| None` | `xs[i]` if `0 <= i < len(xs)`, else `None` (no negative wrap) | `if i < 0 then none else xs[i.toNat]?` |
+| `get_opt(xs, i)` | `(Sequence[T], int) -> T \| None` | `xs[i]` if `0 <= i < len(xs)`, else `None` (no negative wrap); `T` must not be optional, use `get_or(xs, i, None)` for a `list[T \| None]` | `if i < 0 then none else xs[i.toNat]?` |
 | `get_or(xs, i, default)` | `(Sequence[T], int, T) -> T` | `xs[i]` if `0 <= i < len(xs)`, else `default` | `if i < 0 then default else xs.getD i.toNat default` |
 | `slice_list(xs, lo, hi)` | `(Sequence[T], int, int) -> list[T]` | `xs[max(lo, 0) : max(hi, 0)]` clamped to `[0, len(xs)]` (no negative wrap) | `xs.extract (Int.toNat lo) (Int.toNat hi)` |
 
@@ -187,8 +188,8 @@ Raw `xs[i]` is banned by default (`E_PARTIAL`), **except** in these statically p
 4. **Bounded `range` loop / comprehension:**
    - `for i in range(len(xs)): ... xs[i] ...`
    - `for i in range(0, len(xs)): ... xs[i] ...`
-   - `[... xs[i] ... for i in range(len(xs))]`
-5. **Constant fixed-arity tuple indexing:** `pair[0]`, `triple[2]` where `0 <= k < arity`.
+   - `[... xs[i] ... for i in range(len(xs))]`, `all(... xs[i] ... for i in range(len(xs)))`
+5. **Constant fixed-arity tuple indexing:** `pair[0]`, `triple[2]` where `0 <= k < arity`, in function bodies and in contract lambdas.
 6. **Constant literal list indexing:** `[a, b, c][1]` where `0 <= k < len(literal)`.
 
 **Scope preservation requirement:** Neither the array variable (`xs`) nor the index variable (`i`) may be rebound inside the guarded block; otherwise the guard is invalidated and `xs[i]` is rejected.
@@ -219,7 +220,8 @@ To use an `Optional[T]` / `T | None` value cleanly without unwrapping panics:
 - `forall(T1, ..., Tk, lambda x1, ..., xk: body)` (1–5 bound variables) → `∀ (x1 : T1) ..., body` *(non-executable `Prop`)*
 - `exists(T1, ..., Tk, lambda x1, ..., xk: body)` (1–5 bound variables) → `∃ (x1 : T1) ..., body` *(non-executable `Prop`)*
 - `&`, `|`, `~` on `Prop` / `PropLike` → `∧`, `∨`, `¬`
-- `all(pred for i in range(lo, hi))`, `any(pred for x in xs)` (single-generator bounded quantification)
+- `all(pred for i in range(lo, hi))`, `any(pred for x in xs)` (single-generator bounded quantification) → `∀` / `∃`; also `all([pred for x in xs])` and `all(flags)`
+- `[elt for x in xs if p]`, `[elt for i in range(lo, hi)]` → `Array.map` / `Array.filter`. `forall`, `exists` and comparisons of union values are not allowed inside; put them in a `@spec` function.
 - `x in xs`, `x not in xs` → array membership
 - Lambdas are allowed **only** inside contracts (`@requires`/`@ensures`) and higher-order predicates (`forall`, `exists`, `count_p`, `exists_in_range`, `forall_in_range`).
 - `~` is allowed only on `Prop` operands (on `bool` it is Python's integer bit-flip).

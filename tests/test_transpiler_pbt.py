@@ -122,6 +122,8 @@ from pyspec.transpiler_core import (
     PrimProvenIndex,
     PrimSafeDiv,
     PrimSafeMod,
+    PrimAll,
+    PrimAny,
     PrimSlice,
     PrimSome,
     PrimStrBool,
@@ -239,6 +241,10 @@ def _primitive(op: PurePrimitive, values: list[Any]) -> Any:
             return get_or(values[0], values[1], values[2])
         case PrimSlice():
             return slice_list(values[0], values[1], values[2])
+        case PrimAll():
+            return all(values[0])
+        case PrimAny():
+            return any(values[0])
 
 
 def _match(pat: PyPattern, v: Any) -> dict[str, Any] | None:
@@ -547,6 +553,10 @@ def _int_expr_strat(int_vars: list[str], arr_vars: list[str], depth: int) -> Sea
     )
 
 
+def _positive(var: str, has_cond: bool) -> PyExpr:
+    return PECmp(CmpGt(), PEVar(var), PEInt(0)) if has_cond else PEBool(True)
+
+
 def _bool_expr_strat(int_vars: list[str], arr_vars: list[str], depth: int) -> SearchStrategy[PyExpr]:
     ie = _int_expr_strat(int_vars, arr_vars, max(0, depth - 1))
     cmps: list[PyCmpOp] = [CmpEq(), CmpNe(), CmpLt(), CmpLe(), CmpGt(), CmpGe()]
@@ -560,6 +570,26 @@ def _bool_expr_strat(int_vars: list[str], arr_vars: list[str], depth: int) -> Se
         base,
         st.builds(lambda o: PEUnOp(UnNot(), o), base),
         st.builds(PEBinOp, st.sampled_from([OpAnd(), OpOr()]), base, base),
+        st.builds(
+            lambda op, a, cmp, has_cond, bound: PEApply(
+                op, [PECompElem("el", PEVar(a), PECmp(cmp, PEVar("el"), bound), has_cond, _positive("el", has_cond))]
+            ),
+            st.sampled_from([PrimAll(), PrimAny()]),
+            st.sampled_from(arr_vars),
+            st.sampled_from(cmps),
+            st.booleans(),
+            ie,
+        ),
+        st.builds(
+            lambda op, hi, cmp, has_cond, bound: PEApply(
+                op, [PECompRange("ix", PEInt(-1), hi, PECmp(cmp, PEVar("ix"), bound), has_cond, _positive("ix", has_cond))]
+            ),
+            st.sampled_from([PrimAll(), PrimAny()]),
+            ie,
+            st.sampled_from(cmps),
+            st.booleans(),
+            ie,
+        ),
     )
 
 
@@ -694,6 +724,10 @@ def _render_py_expr_src(e: PyExpr) -> str:
                     return f"get_or({rendered[0]}, {rendered[1]}, {rendered[2]})"
                 case PrimSlice():
                     return f"slice_list({rendered[0]}, {rendered[1]}, {rendered[2]})"
+                case PrimAll():
+                    return f"all({rendered[0]})"
+                case PrimAny():
+                    return f"any({rendered[0]})"
                 case _:
                     raise AssertionError(f"Unsupported primitive in source renderer: {op}")
         case PEAscribe(v, _):

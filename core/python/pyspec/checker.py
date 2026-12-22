@@ -329,6 +329,10 @@ def _unwrap_optional_ann(ann: ast.expr | None) -> ast.expr | None:
     return ann
 
 
+def _may_be_none(ann: ast.expr) -> bool:
+    return _type_head(ann) == "None" or _unwrap_optional_ann(ann) is not ann
+
+
 def _is_container_type(ann: ast.expr | None) -> bool:
     unwrapped = _unwrap_optional_ann(ann)
     head = _type_head(unwrapped)
@@ -1171,6 +1175,13 @@ class _Stage2Analyzer:
                 self._err("E_TYPE", f"Unsupported type annotation '{ann.id}'.", ann)
         elif isinstance(ann, ast.Constant) and ann.value is None:
             return
+        elif (inner := _unwrap_optional_ann(ann)) is not None and inner is not ann and _may_be_none(inner):
+            self._err(
+                "E_TYPE",
+                "An optional inside an optional is not supported: Python has a single `None`, but Lean "
+                "distinguishes `none` from `some none`.",
+                ann,
+            )
         elif isinstance(ann, ast.Subscript):
             base = _type_head(ann.value)
             if base in BANNED_TYPES:
@@ -2145,6 +2156,14 @@ class _Stage2Analyzer:
                     f"Constructor '{expr.func.id}(...)' is not supported in pyspec.",
                     expr,
                 )
+            if isinstance(expr.func, ast.Name) and cname in {"all", "any"} and len(expr.args) == 1:
+                item_t = self._item_type(expr.args[0], var_types, var_anns)
+                if item_t in {"int", "str", "list", "tuple", "None", "Optional"} or item_t in self.dataclasses:
+                    self._err(
+                        "E_BOOL_INT" if item_t == "int" else "E_TYPE",
+                        f"`{cname}(...)` needs `bool` values, not `{item_t}`; compare explicitly (e.g. `x != 0`).",
+                        expr,
+                    )
             ho_pred = cname in {"forall", "exists", "count_p", "exists_in_range", "forall_in_range"}
             is_quant = isinstance(expr.func, ast.Name) and cname in {"forall", "exists"}
             if is_quant:
@@ -2381,7 +2400,7 @@ class _Stage2Analyzer:
                     env[gen.target.id] = _type_head(elem_ann) or ("int" if is_range else "unknown")
                     anns[gen.target.id] = elem_ann
                 for cond in gen.ifs:
-                    self._check_expr(cond, env, anns, bounds, in_contract=in_contract)
+                    self._check_condition(cond, env, anns, bounds, in_contract=in_contract)
             self._check_expr(expr.elt, env, anns, bounds, in_contract=in_contract)
             return
         if isinstance(expr, (ast.Dict, ast.Set, ast.SetComp, ast.DictComp)):
@@ -2390,6 +2409,22 @@ class _Stage2Analyzer:
         for child in ast.iter_child_nodes(expr):
             if isinstance(child, ast.expr):
                 self._check_expr(child, var_types, var_anns, bounds, in_contract=in_contract)
+
+    def _item_type(
+        self, items: ast.expr, var_types: dict[str, str], var_anns: dict[str, ast.expr | None]
+    ) -> str:
+        """The type of the elements of a list or comprehension, as `_infer_expr_type` names it."""
+        if not isinstance(items, (ast.ListComp, ast.GeneratorExp)):
+            return _type_head(_subscript_elem_ann(self._infer_expr_ann(items, var_anns))) or "unknown"
+        env = dict(var_types)
+        anns = dict(var_anns)
+        for gen in items.generators:
+            if isinstance(gen.target, ast.Name):
+                is_range = isinstance(gen.iter, ast.Call) and _decorator_name(gen.iter.func) == "range"
+                ann = ast.Name(id="int") if is_range else _subscript_elem_ann(self._infer_expr_ann(gen.iter, anns))
+                anns[gen.target.id] = ann
+                env[gen.target.id] = _type_head(ann) or "unknown"
+        return self._infer_expr_type(items.elt, env)
 
     def _check_comp_target_fresh(self, gen: ast.comprehension) -> None:
         """`[... for i in range(i)]`: CPython evaluates `range(i)` in the outer scope, but generated

@@ -28,6 +28,9 @@ except ModuleNotFoundError as exc:
         ) from exc
     raise
 
+# Off by default: report calls that violate `@requires` instead of running them.
+verified.CHECK_REQUIRES = True
+
 
 def main() -> None:
     print("=== numpy_verified verified FFI playground ===")

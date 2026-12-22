@@ -255,6 +255,16 @@ class PrimSlice:
     """Total clamped 0-based slice matching Lean `Array.extract`."""
 
 
+@dataclass(frozen=True)
+class PrimAll:
+    """`all(flags)`"""
+
+
+@dataclass(frozen=True)
+class PrimAny:
+    """`any(flags)`"""
+
+
 PurePrimitive: TypeAlias = (
     PrimTuple
     | PrimTupleGet
@@ -277,6 +287,8 @@ PurePrimitive: TypeAlias = (
     | PrimGetOpt
     | PrimGetOr
     | PrimSlice
+    | PrimAll
+    | PrimAny
 )
 
 
@@ -612,6 +624,217 @@ LogicExpr: TypeAlias = (
 )
 
 
+# ============================================================================
+# PyForm: contract formulas as written in Python, with names and `+` resolved
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class FName:
+    name: str
+
+
+@dataclass(frozen=True)
+class FInt:
+    value: int
+
+
+@dataclass(frozen=True)
+class FBool:
+    value: bool
+
+
+@dataclass(frozen=True)
+class FStr:
+    value: str
+
+
+@dataclass(frozen=True)
+class FNone:
+    pass
+
+
+@dataclass(frozen=True)
+class FField:
+    base: PyForm
+    attr: str
+
+
+@dataclass(frozen=True)
+class FList:
+    items: list[PyForm]
+
+
+@dataclass(frozen=True)
+class FTuple:
+    items: list[PyForm]
+
+
+@dataclass(frozen=True)
+class FTupleGet:
+    """`base[index]` on a tuple with `arity` elements."""
+
+    base: PyForm
+    index: int
+    arity: int
+
+
+@dataclass(frozen=True)
+class FCompare:
+    """One comparison; `op` is `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `mem` or `not_mem`."""
+
+    op: str
+    left: PyForm
+    right: PyForm
+
+
+@dataclass(frozen=True)
+class FAnd:
+    items: list[PyForm]
+
+
+@dataclass(frozen=True)
+class FOr:
+    items: list[PyForm]
+
+
+@dataclass(frozen=True)
+class FNot:
+    item: PyForm
+
+
+@dataclass(frozen=True)
+class FImplies:
+    left: PyForm
+    right: PyForm
+
+
+@dataclass(frozen=True)
+class FIff:
+    left: PyForm
+    right: PyForm
+
+
+@dataclass(frozen=True)
+class FIf:
+    test: PyForm
+    yes: PyForm
+    no: PyForm
+
+
+@dataclass(frozen=True)
+class FTotal:
+    """A built-in total function: an operator such as `add` or `concat` (both `+`), `len`, `get_opt`, ..."""
+
+    name: str
+    args: list[PyForm]
+
+
+@dataclass(frozen=True)
+class FCall:
+    """A call; `result` is `bool`, `prop` (a `SpecCore` predicate) or `value`."""
+
+    name: str
+    args: list[PyForm]
+    result: str
+
+
+@dataclass(frozen=True)
+class FRange:
+    """`all(body for var in range(lo, hi) if guards)`, or `any(...)`."""
+
+    every: bool
+    var: str
+    lo: PyForm
+    hi: PyForm
+    guards: list[PyForm]
+    body: PyForm
+
+
+@dataclass(frozen=True)
+class FEach:
+    """`all(body for var in items if guards)`, or `any(...)`."""
+
+    every: bool
+    var: str
+    items: PyForm
+    guards: list[PyForm]
+    body: PyForm
+
+
+@dataclass(frozen=True)
+class FComp:
+    """`[body for var in items if guards]`; `typed` tells whether the type of `var` is known."""
+
+    var: PyParam
+    typed: bool
+    items: PyForm
+    guards: list[PyForm]
+    body: PyForm
+
+
+@dataclass(frozen=True)
+class FSpan:
+    """`forall_in_range(items, lo, hi, lambda var: body)`; `name` may also be `exists_in_range` or `count_p`."""
+
+    name: str
+    items: PyForm
+    lo: PyForm
+    hi: PyForm
+    var: str
+    body: PyForm
+
+
+@dataclass(frozen=True)
+class FQuant:
+    """`forall(types, lambda params: body)`, or `exists(...)`."""
+
+    every: bool
+    params: list[PyParam]
+    body: PyForm
+
+
+@dataclass(frozen=True)
+class FMatch:
+    subject: PyForm
+    arms: list[PyForm]
+
+
+@dataclass(frozen=True)
+class FArm:
+    pattern: PyPattern
+    body: PyForm
+
+
+PyForm: TypeAlias = (
+    FName
+    | FInt
+    | FBool
+    | FStr
+    | FNone
+    | FField
+    | FList
+    | FTuple
+    | FTupleGet
+    | FCompare
+    | FAnd
+    | FOr
+    | FNot
+    | FImplies
+    | FIff
+    | FIf
+    | FTotal
+    | FCall
+    | FRange
+    | FEach
+    | FComp
+    | FSpan
+    | FQuant
+    | FMatch
+    | FArm
+)
+
+
 @dataclass(frozen=True)
 class PyFunc:
     """Single pure total function in `PyIR`."""
@@ -644,8 +867,8 @@ class PyDataDecl:
 class PyLogicRule:
     name: str
     params: list[PyParam]
-    premises: list[LogicExpr]
-    conclusion: LogicExpr
+    premises: list[PyForm]
+    conclusion: PyForm
 
 
 @dataclass(frozen=True)
@@ -655,7 +878,7 @@ class PyLogicDecl:
     kind: str
     params: list[PyParam]
     ret_ty: PyType
-    body: LogicExpr
+    body: PyForm
     rules: list[PyLogicRule]
     doc: str
 
@@ -1127,12 +1350,207 @@ def lower_data_decl(data: PyDataDecl) -> LeanDataDecl:
     )
 
 
+def is_prop_type(t: PyType) -> bool:
+    match t:
+        case PTProp():
+            return True
+        case _:
+            return False
+
+
+def is_prop_form(f: PyForm) -> bool:
+    """Whether `f` becomes a Lean `Prop` although Python sees a `bool`."""
+    match f:
+        case (
+            FCompare(_, _, _)
+            | FAnd(_)
+            | FOr(_)
+            | FImplies(_, _)
+            | FIff(_, _)
+            | FRange(_, _, _, _, _, _)
+            | FEach(_, _, _, _, _)
+            | FQuant(_, _, _)
+            | FMatch(_, _)
+            | FArm(_, _)
+        ):
+            return True
+        case FIf(_, yes, no):
+            return is_prop_form(yes) or is_prop_form(no)
+        case _:
+            return False
+
+
+def lower_total(name: str, args: list[LogicExpr]) -> LogicExpr:
+    """Lower a call to a built-in total function."""
+    if name == "abs":
+        return LogicOp("int_cast", [LogicCall("Int.natAbs", args)])
+    if name == "fdiv":
+        return LogicCall("Int.fdiv", args)
+    if name == "fmod":
+        return LogicCall("Int.fmod", args)
+    if name == "to_nat":
+        return LogicCall("Int.toNat", args)
+    if name == "str":
+        return LogicCall("toString", args)
+    if name == "min" or name == "max":
+        return LogicCall(name, args)
+    if name == "add" or name == "sub" or name == "mul" or name == "neg" or name == "concat":
+        return LogicOp(name, args)
+    if name == "len" or name == "index" or name == "get_opt" or name == "get_or" or name == "slice_list":
+        return LogicOp(name, args)
+    if name == "safe_div" or name == "safe_mod" or name == "int_cast" or name == "option_int":
+        return LogicOp(name, args)
+    if name == "range":
+        return LogicOp(name, args)
+    return LogicCall(name, args)
+
+
+def lower_call(name: str, args: list[LogicExpr], result: str, prop: bool) -> LogicExpr:
+    if result == "bool" and prop:
+        return LogicOp("eq", [LogicCall(name, args), LogicBool(True, False)])
+    if result == "prop" and not prop:
+        return LogicCall("decide", [LogicCall(name, args)])
+    return LogicCall(name, args)
+
+
+def lower_span(name: str, items: LogicExpr, lo: LogicExpr, hi: LogicExpr, fn: LogicExpr, prop: bool) -> LogicExpr:
+    start = LogicCall("Int.toNat", [lo])
+    stop = LogicCall("Int.toNat", [hi])
+    if name == "count_p":
+        return LogicOp("int_cast", [LogicCall("SpecCore.CountP", [fn, items, start, stop])])
+    if name == "exists_in_range":
+        return lower_call("SpecCore.ExistsInRange", [items, start, stop, fn], "prop", prop)
+    return lower_call("SpecCore.ForallInRange", [items, start, stop, fn], "prop", prop)
+
+
+def lower_region(every: bool, bounds: list[LogicExpr], guards: list[LogicExpr], body: LogicExpr) -> LogicExpr:
+    """`bounds -> guards -> body` below a universal quantifier, a conjunction below an existential one."""
+    connect = "implies" if every else "and"
+    return LogicOp(connect, bounds + [LogicOp(connect, guards + [body])])
+
+
+def lower_comp(var: PyParam, typed: bool, items: LogicExpr, guards: list[LogicExpr], body: LogicExpr) -> LogicExpr:
+    """`body` for every `var` in `items` that satisfies all `guards`."""
+    element = LogicBind("lambda", [var], typed, body)
+    if len(guards) > 0:
+        keep = LogicBind("lambda", [var], typed, LogicCall("decide", [LogicOp("and", guards)]))
+        return LogicCall("Array.map", [element, LogicCall("Array.filter", [keep, items])])
+    return LogicCall("Array.map", [element, items])
+
+
+def lower_form(f: PyForm, prop: bool) -> LogicExpr:
+    """Lower a contract formula; `prop` tells whether Lean expects a `Prop` here."""
+    match f:
+        case FName(name):
+            return LogicName(name)
+        case FInt(v):
+            return LogicInt(v)
+        case FBool(b):
+            return LogicBool(b, prop)
+        case FStr(s):
+            return LogicStr(s)
+        case FNone():
+            return LogicOp("none", [])
+        case FField(base, attr):
+            return LogicOp("field", [lower_form(base, False), LogicName(attr)])
+        case FList(items):
+            return LogicOp(
+                "array",
+                [
+                    LogicCall("decide", [lower_form(item, False)])
+                    if is_prop_form(item)
+                    else lower_form(item, False)
+                    for item in items
+                ],
+            )
+        case FTuple(items):
+            return LogicOp(
+                "tuple",
+                [
+                    LogicCall("decide", [lower_form(item, False)])
+                    if is_prop_form(item)
+                    else lower_form(item, False)
+                    for item in items
+                ],
+            )
+        case FTupleGet(base, index, arity):
+            return LogicOp("tuple_get", [lower_form(base, False), LogicInt(index), LogicInt(arity)])
+        case FCompare(op, left, right):
+            return LogicOp(op, [lower_form(left, False), lower_form(right, False)])
+        case FAnd(items):
+            return LogicOp("and", [lower_form(item, True) for item in items])
+        case FOr(items):
+            return LogicOp("or", [lower_form(item, True) for item in items])
+        case FNot(item):
+            return LogicOp("not" if prop else "bool_not", [lower_form(item, prop)])
+        case FImplies(left, right):
+            return LogicOp("implies", [lower_form(left, True), lower_form(right, True)])
+        case FIff(left, right):
+            return LogicOp("iff", [lower_form(left, True), lower_form(right, True)])
+        case FIf(test, yes, no):
+            return LogicOp("if", [lower_form(test, True), lower_form(yes, prop), lower_form(no, prop)])
+        case FTotal(name, args):
+            return lower_total(name, [lower_form(arg, False) for arg in args])
+        case FCall(name, args, result):
+            return lower_call(name, [lower_form(arg, False) for arg in args], result, prop)
+        case FRange(every, var, lo, hi, guards, body):
+            return LogicBind(
+                "forall" if every else "exists",
+                [PyParam(var, PTInt())],
+                True,
+                lower_region(
+                    every,
+                    [
+                        LogicOp("le", [lower_form(lo, False), LogicName(var)]),
+                        LogicOp("lt", [LogicName(var), lower_form(hi, False)]),
+                    ],
+                    [lower_form(guard, True) for guard in guards],
+                    lower_form(body, True),
+                ),
+            )
+        case FEach(every, var, items, guards, body):
+            return LogicBind(
+                "forall" if every else "exists",
+                [PyParam(var, PTInt())],
+                False,
+                lower_region(
+                    every,
+                    [LogicOp("mem", [LogicName(var), lower_form(items, False)])],
+                    [lower_form(guard, True) for guard in guards],
+                    lower_form(body, True),
+                ),
+            )
+        case FComp(var, typed, items, guards, body):
+            return lower_comp(
+                var,
+                typed,
+                lower_form(items, False),
+                [lower_form(guard, True) for guard in guards],
+                LogicCall("decide", [lower_form(body, False)]) if is_prop_form(body) else lower_form(body, False),
+            )
+        case FSpan(name, items, lo, hi, var, body):
+            return lower_span(
+                name,
+                lower_form(items, False),
+                lower_form(lo, False),
+                lower_form(hi, False),
+                LogicBind("lambda", [PyParam(var, PTInt())], False, lower_form(body, name != "count_p")),
+                prop,
+            )
+        case FQuant(every, params, body):
+            return LogicBind("forall" if every else "exists", params, True, lower_form(body, True))
+        case FMatch(subject, arms):
+            return LogicMatch(lower_form(subject, False), [lower_form(arm, prop) for arm in arms])
+        case FArm(pattern, body):
+            return LogicArm(pattern, lower_form(body, prop))
+
+
 def lower_logic_rule(rule: PyLogicRule) -> LeanLogicRule:
     return LeanLogicRule(
         rule.name,
         [LeanParam(p.name, lower_type(p.ty)) for p in rule.params],
-        rule.premises,
-        rule.conclusion,
+        [lower_form(premise, True) for premise in rule.premises],
+        lower_form(rule.conclusion, True),
     )
 
 
@@ -1143,7 +1561,7 @@ def lower_logic_decl(decl: PyLogicDecl) -> LeanLogicDecl:
         decl.kind,
         [LeanParam(p.name, lower_type(p.ty)) for p in decl.params],
         lower_type(decl.ret_ty),
-        decl.body,
+        lower_form(decl.body, is_prop_type(decl.ret_ty)),
         [lower_logic_rule(rule) for rule in decl.rules],
         decl.doc,
     )

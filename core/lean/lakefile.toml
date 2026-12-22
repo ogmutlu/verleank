@@ -1,6 +1,6 @@
 name = "verleank"
 version = "0.1.0"
-defaultTargets = ["SpecCore", "FFI", "TranspilerCore", "TranspilerProof"]
+defaultTargets = ["SpecCore", "FFI", "TranspilerCore", "TranspilerProof", "ContractProof"]
 testDriver = "core_pbt"
 
 [[require]]
@@ -19,6 +19,9 @@ name = "TranspilerCore"
 
 [[lean_lib]]
 name = "TranspilerProof"
+
+[[lean_lib]]
+name = "ContractProof"
 
 [[lean_exe]]
 name = "core_pbt"

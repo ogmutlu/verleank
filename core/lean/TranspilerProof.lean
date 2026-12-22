@@ -7,16 +7,16 @@ import TranspilerCore
 Mechanically proves compiler soundness and big-step semantic preservation directly on
 `TranspilerCore`, which is auto-transpiled from `core/python/pyspec/transpiler_core.py`:
 
-1. **`lower_logic_decl_preserves_formulas`**: Type lowering preserves every contract formula and
-   ordered `@inductive` Horn clause identically.
-2. **`lower_expr_preserves_semantics`**: Full big-step semantic preservation for all 16 pure total
-   `PyExpr` constructors (including `PEIf`, `PECompElem`, `PECompRange`, and all 21 `PurePrimitive`s).
-3. **`lower_stmt_preserves_semantics`**, **`lower_stmts_preserves_semantics`**, and
+1. **`lower_expr_preserves_semantics`**: Full big-step semantic preservation for all 16 pure total
+   `PyExpr` constructors (including `PEIf`, `PECompElem`, `PECompRange`, and all 23 `PurePrimitive`s).
+2. **`lower_stmt_preserves_semantics`**, **`lower_stmts_preserves_semantics`**, and
    **`transpile_func_preserves_semantics`**: Full big-step semantic preservation for all 7 pure total
    `PyStmt` constructors (`PSLet`, `PSIf`, `PSForRange`, `PSForElem`, `PSMatch`, `PSWhile`, `PSReturn`)
    and whole functions in pure total Lean 4. `while` is modelled by `execWhile` (Lean's own
    `Loop.forIn` least fixpoint, independent of the optional variant; see `execWhile_unfold`), so
    loops are covered for partial correctness with or without a `variant(...)` hint.
+
+Contracts (`@requires`, `@ensures`) are covered by `ContractProof.lean`.
 -/
 
 namespace TranspilerProof
@@ -25,13 +25,13 @@ open SpecCore TranspilerCore
 
 /-! ## Structural Helpers -/
 
-private theorem id_pure_eq {α : Type} (a : α) : (pure a : Id α) = a := rfl
+theorem id_pure_eq {α : Type} (a : α) : (pure a : Id α) = a := rfl
 
-private theorem array_attach_map_eq {α β : Type} (xs : Array α) (f : α → β) :
+theorem array_attach_map_eq {α β : Type} (xs : Array α) (f : α → β) :
     (xs.attach.map fun ⟨x, _⟩ => f x) = xs.map f := by
   simp
 
-private theorem sizeOf_mem_array {α : Type} [SizeOf α] {xs : Array α} {x : α} (hx : x ∈ xs.toList) :
+theorem sizeOf_mem_array {α : Type} [SizeOf α] {xs : Array α} {x : α} (hx : x ∈ xs.toList) :
     sizeOf x < sizeOf xs := by
   have h1 : sizeOf x < sizeOf xs.toList := List.sizeOf_lt_of_mem hx
   have h2 : sizeOf xs.toList < sizeOf xs := by cases xs; simp +arith
@@ -45,17 +45,6 @@ private theorem sizeOf_mem_arm {α : Type} [SizeOf α]
   cases arm
   simp +arith at *
   omega
-
-/-! ## Theorem 1: Contract & Inductive Formula Preservation -/
-
-/-- Type lowering keeps the shared formula tree and each ordered Horn clause. -/
-theorem lower_logic_decl_preserves_formulas (decl : PyLogicDecl) :
-    (lower_logic_decl_spec decl).body = decl.body ∧
-    (lower_logic_decl_spec decl).rules.toList.map (fun r => (r.premises, r.conclusion)) =
-      decl.rules.toList.map (fun r => (r.premises, r.conclusion)) := by
-  unfold lower_logic_decl_spec
-  refine ⟨rfl, ?_⟩
-  simp [lower_logic_rule_spec]
 
 /-! ## Dynamic Value Domain & Pure Primitives -/
 
@@ -97,6 +86,8 @@ def evalPrimitive (op : PurePrimitive) (args : Array Val) : Val :=
       if i < 0 then .vNone else match xs[i.toNat]? with | some v => .vSome v | none => .vNone
   | .PrimGetOr, [.vArray xs, .vInt i, d] =>
       if i < 0 then d else (xs[i.toNat]?).getD d
+  | .PrimAll, [.vArray xs] => .vBool (xs.all (· == .vBool true))
+  | .PrimAny, [.vArray xs] => .vBool (xs.any (· == .vBool true))
   | .PrimSlice, [.vArray xs, .vInt lo, .vInt hi] =>
       .vArray (xs.extract lo.toNat hi.toNat)
   | _, _ => .vNone
@@ -271,7 +262,7 @@ private theorem evalLeanList_map (fnEnv : FnEnv) (env : Env) (xs : List PyExpr) 
     rw [hxs a (List.mem_cons_self ..)]
     exact ih (acc.push (evalPyExpr fnEnv env a)) (fun x hx => hxs x (List.mem_cons_of_mem _ hx))
 
-/-! ## Theorem 2: Expression Big-Step Semantic Preservation -/
+/-! ## Theorem 1: Expression Big-Step Semantic Preservation -/
 
 /-- Exact big-step semantic preservation for `lower_expr_spec` on all `PyExpr` constructors. -/
 theorem lower_expr_preserves_semantics (fnEnv : FnEnv) (env : Env) (e : PyExpr) :
@@ -602,7 +593,7 @@ def evalLeanFunc (fnEnv : FnEnv) (f : LeanFunc) (args : List Val) : Val :=
   | .ret v => v
   | .cont _ => .vNone
 
-/-! ## Theorem 3: Statement & Function Big-Step Semantic Preservation -/
+/-! ## Theorem 2: Statement & Function Big-Step Semantic Preservation -/
 
 private theorem evalLeanStmts_map (fnEnv : FnEnv) (ss : List PyStmt)
     (hss : ∀ s ∈ ss, ∀ env, evalLeanStmt fnEnv env (lower_stmt_spec s) = evalPyStmt fnEnv env s)

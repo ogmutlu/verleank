@@ -18,6 +18,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from pyspec.ast_lower import lower_data_decls
+from pyspec.lean_printer import LEAN_RESERVED_KEYWORDS, print_type
+from pyspec.transpiler_core import PyDataDecl, lower_type
+from verleank.rust_types import RustAdt, RustAdts, RustTypeError, named_fields, parse_llbc_adts, rust_type_to_lean
+from verleank.sandbox import AgentSandbox
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 CORE_LEAN_DIR = REPO_ROOT / "core" / "lean"
 CORE_LEAN_TOOLCHAIN = CORE_LEAN_DIR / "lean-toolchain"
@@ -207,6 +213,7 @@ class TranslationReport:
     funs_lean: str
     translation_json: str
     rust_signatures: dict[str, RustSignature] = field(default_factory=dict)
+    rust_adts: dict[str, RustAdt] = field(default_factory=dict)
 
     def short_name(self, item: TranslatedItem) -> str:
         prefix = f"{self.namespace}."
@@ -383,6 +390,19 @@ def parse_llbc_signatures(llbc: dict[str, Any]) -> dict[str, RustSignature]:
         return {}
 
 
+def parse_llbc_types(llbc: dict[str, Any], items: list[TranslatedItem]) -> dict[str, RustAdt]:
+    """The crate's structs and enums with their field names, keyed by `crate::...` path."""
+    translated = llbc["translated"]
+    table: dict[int, Any] = {}
+    _llbc_dedup_table(translated, table)
+    return parse_llbc_adts(
+        translated,
+        crate=str(translated["crate_name"]),
+        lean_names={it.rust_name: it.lean_name for it in items if it.kind == "type" and it.is_local},
+        resolve=lambda node: _llbc_resolve(node, table),
+    )
+
+
 def rust_crate_name(rust_dir: Path) -> str:
     """Return the crate's library name as rustc sees it (`-` normalized to `_`)."""
     cargo_toml = rust_dir / "Cargo.toml"
@@ -414,8 +434,11 @@ def translate_rust_crate(
     toolchain: AeneasToolchain,
     *,
     timeout_s: float = 180.0,
+    sandbox: AgentSandbox | None = None,
 ) -> TranslationReport:
     """Translate `rust_dir` to Lean with Charon + Aeneas.
+
+    `verleank audit` passes its `sandbox`: Charon drives a nightly `cargo` over the agent's crate.
 
     The crate is always translated into a fresh temporary directory, so the result never depends
     on stale output. When `out_lean_dir` (`<project>/lean/<Namespace>`) is given, the validated
@@ -430,22 +453,27 @@ def translate_rust_crate(
     with tempfile.TemporaryDirectory(prefix="verleank_aeneas_") as tmp:
         tmp_dir = Path(tmp)
         llbc_path = tmp_dir / "crate.llbc"
-        charon = subprocess.run(
-            [
-                str(toolchain.charon_bin),
-                "cargo",
-                "--preset=aeneas",
-                f"--dest-file={llbc_path}",
-                "--",
-                "--manifest-path",
-                str(cargo_toml),
-            ],
-            cwd=rust_dir,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
+        charon_args = [
+            "cargo",
+            "--preset=aeneas",
+            f"--dest-file={llbc_path}",
+            "--",
+            "--manifest-path",
+            str(cargo_toml),
+        ]
+        if sandbox is not None and sandbox.sandboxed:
+            charon = sandbox.run_charon(
+                toolchain.charon_bin, charon_args, rust_dir=rust_dir, out_dir=tmp_dir, timeout_s=timeout_s
+            )
+        else:
+            charon = subprocess.run(
+                [str(toolchain.charon_bin), *charon_args],
+                cwd=rust_dir,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
         if charon.returncode != 0 or not llbc_path.exists():
             raise AeneasError(
                 "Charon failed to extract the Rust crate (does `cargo check` pass?):\n"
@@ -523,6 +551,7 @@ def translate_rust_crate(
             funs_lean=funs_path.read_text(encoding="utf-8"),
             translation_json=translation_json,
             rust_signatures=parse_llbc_signatures(llbc) if isinstance(llbc, dict) else {},
+            rust_adts=parse_llbc_types(llbc, items) if isinstance(llbc, dict) else {},
         )
 
     if out_lean_dir is not None:
@@ -1121,8 +1150,124 @@ _SIGNED_SCALARS: frozenset[str] = frozenset({"I8", "I16", "I32", "I64", "I128", 
 _UNSIGNED_SCALARS: frozenset[str] = frozenset({"U8", "U16", "U32", "U64", "U128", "Usize"})
 
 
+def _lean_field(name: str) -> str:
+    return f"«{name}»" if name in LEAN_RESERVED_KEYWORDS else name
+
+
+def _adt_field_bridge(value: str, rust_lean_ty: str, spec_lean_ty: str) -> str:
+    # Emitted inside `namespace RustBridge`, where a recursive call must use the short name.
+    return rust_bridge_expr(rust_lean_ty, spec_lean_ty, value).replace("RustBridge.", "")
+
+
+def render_adt_bridges(spec_types: list[str], decls: list[PyDataDecl], adts: RustAdts) -> list[str]:
+    """Lean functions mapping each user-defined Rust type to its Python counterpart.
+
+    Covers every dataclass / union that occurs in `spec_types` (the Lean types of the targets'
+    parameters and results), directly or inside another one. A type is matched with the Rust type of
+    the same name, and its fields and variants must agree exactly by name.
+    """
+    by_name = {d.name: d for d in decls}
+    done: list[str] = []
+    active: list[str] = []
+    out: list[str] = []
+
+    def names_in(lean_ty: str) -> list[str]:
+        return [w for w in re.findall(r"[^\W\d][\w']*", lean_ty) if w in by_name]
+
+    def mismatch(kind: str, where: str, py: list[str], rs: list[str]) -> AeneasError:
+        return AeneasError(
+            f"{where}: Python {kind} {sorted(py)} do not match Rust {kind} {sorted(rs)} (they must agree by name)."
+        )
+
+    def visit(name: str) -> None:
+        if name in done:
+            return
+        active.append(name)
+        decl = by_name[name]
+        found = [a for a in adts.values() if a.name == name]
+        if len(found) != 1:
+            raise AeneasError(
+                f"Python type `{name}` needs exactly one Rust type named `{name}` "
+                f"(found {[a.path for a in found] or 'none'}). Define it in `rust/src/types.rs`."
+            )
+        adt = found[0]
+        if adt.is_generic:
+            raise AeneasError(f"Rust type `{adt.path}` is generic; specification types must be monomorphic.")
+        if adt.is_enum != decl.is_sum:
+            want = "an enum" if decl.is_sum else "a struct"
+            raise AeneasError(f"Rust type `{adt.path}` must be {want} to match Python type `{name}`.")
+        rust_ctors = {c.name: c for c in adt.ctors}
+        if decl.is_sum and set(rust_ctors) != {c.name for c in decl.constructors}:
+            raise mismatch("variants", f"`{name}`", [c.name for c in decl.constructors], list(rust_ctors))
+        lines: list[str] = []
+        for py_ctor in decl.constructors:
+            rust_ctor = rust_ctors[py_ctor.name if decl.is_sum else "mk"]
+            where = f"`{name}.{py_ctor.name}`" if decl.is_sum else f"`{name}`"
+            rust_fields, wrapped = named_fields(adt, rust_ctor, adts)
+            rust_types = dict(rust_fields)
+            if set(rust_types) != {f.name for f in py_ctor.fields}:
+                raise mismatch("fields", where, [f.name for f in py_ctor.fields], list(rust_types))
+            binders = [f"a{i}" if py_ctor.fields else "_" for i in range(len(rust_ctor.fields))]
+            position = {field: i for i, (field, _) in enumerate(rust_fields)}
+            values: list[str] = []
+            for f in py_ctor.fields:
+                spec_ty = print_type(lower_type(f.ty))
+                for dep in names_in(spec_ty):
+                    if dep in active and (dep != name or spec_ty.strip("() ") != name):
+                        raise AeneasError(f"{where}: recursion through field `{f.name}` is not supported.")
+                    if dep != name:
+                        visit(dep)
+                if not decl.is_sum:
+                    source = f"r.{_lean_field(f.name)}"
+                elif wrapped is not None:
+                    source = f"a0.{_lean_field(f.name)}"
+                else:
+                    source = f"a{position[f.name]}"
+                try:
+                    values.append(_adt_field_bridge(source, rust_type_to_lean(rust_types[f.name], adts), spec_ty))
+                except (RustTypeError, AeneasError) as exc:
+                    raise AeneasError(f"{where}, field `{f.name}`: {exc}") from exc
+            if decl.is_sum:
+                lhs = " ".join([f".{_lean_field(rust_ctor.name)}", *binders])
+                lines.append(f"  | {lhs} => {' '.join([f'.{_lean_field(py_ctor.name)}', *values])}")
+            else:
+                lines = [f"  {_lean_field(f.name)} := {v}" for f, v in zip(py_ctor.fields, values, strict=True)]
+        head = f"@[simp] def toSpec_{name}"
+        if decl.is_sum:
+            out.append("\n".join([f"{head} : {adt.lean_name} → GeneratedTypes.{name}", *lines]))
+        elif lines:
+            out.append("\n".join([f"{head} (r : {adt.lean_name}) : GeneratedTypes.{name} where", *lines]))
+        else:
+            out.append(f"{head} (_ : {adt.lean_name}) : GeneratedTypes.{name} := ⟨⟩")
+        active.pop()
+        done.append(name)
+
+    try:
+        used = {name for ty in spec_types for name in names_in(ty)}
+        for d in decls:
+            if d.name in used:
+                visit(d.name)
+    except RustTypeError as exc:
+        raise AeneasError(str(exc)) from exc
+    return out
+
+
+def project_rust_bridge_lean(
+    spec_source: str, spec_types: list[str], adts: RustAdts, namespace: str
+) -> str:
+    """`lean/RustBridge.lean` for one project: the fixed scalar / container bridge plus its own types."""
+    bridges = render_adt_bridges(spec_types, lower_data_decls(spec_source), adts)
+    base = render_rust_bridge_lean()
+    if not bridges:
+        return base
+    base = base.replace("import Aeneas\n", f"import Aeneas\nimport {namespace}.Types\nimport GeneratedTypes\n", 1)
+    end = "end RustBridge\n"
+    note = "/-! Types declared in both `spec/spec.py` and `rust/src/types.rs`, matched field by field by name. -/"
+    return base.removesuffix(end) + "\n\n".join([note, *bridges, end])
+
+
 def render_rust_bridge_lean() -> str:
-    """Deterministic locked `lean/RustBridge.lean` coercing `Aeneas.Std` types to `pyspec` Lean types."""
+    """The project-independent part of `lean/RustBridge.lean`: `Aeneas.Std` types to `pyspec` Lean types."""
     return """import Aeneas
 
 /-!
@@ -1213,6 +1358,7 @@ def _strip_outer_parens(text: str) -> str:
 
 
 def _split_top_prod(text: str) -> list[str]:
+    """Components of a product type; `A × (B × C)` and `A × B × C` are the same Lean type."""
     s = _strip_outer_parens(text)
     parts: list[str] = []
     depth = 0
@@ -1225,8 +1371,8 @@ def _split_top_prod(text: str) -> list[str]:
         elif ch == "×" and depth == 0:
             parts.append(s[start:i].strip())
             start = i + 1
-    parts.append(s[start:].strip())
-    return parts
+    last = s[start:].strip()
+    return [*parts, *_split_top_prod(last)] if parts and _strip_outer_parens(last) != last else [*parts, last]
 
 
 def _strip_std_prefix(name: str) -> str:
@@ -1267,6 +1413,10 @@ def rust_bridge_fn(rust_lean_ty: str, spec_lean_ty: str) -> str:
 
     r_clean = _strip_std_prefix(_strip_outer_parens(rust_lean_ty))
     s_clean = _strip_outer_parens(spec_lean_ty)
+
+    # User-defined types: `render_adt_bridges` generates this function and checks the fields.
+    if "." in r_clean and re.fullmatch(r"[^\W\d][\w']*", s_clean) and r_clean.rsplit(".", 1)[-1] == s_clean:
+        return f"RustBridge.toSpec_{s_clean}"
 
     if s_clean == "Int":
         if r_clean in _SIGNED_SCALARS or r_clean in _UNSIGNED_SCALARS:

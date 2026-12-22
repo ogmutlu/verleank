@@ -170,6 +170,13 @@ def _py_base_type_to_lean(t: str) -> str:
     if t.startswith("Optional[") and t.endswith("]"):
         inner = _py_base_type_to_lean(t[9:-1].strip())
         return f"Option ({inner})"
+    if t.startswith("tuple[") and t.endswith("]"):
+        node = ast.parse(t, mode="eval").body
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Tuple) and len(node.slice.elts) >= 2:
+            *init, acc = [_py_base_type_to_lean(ast.unparse(elt)) for elt in node.slice.elts]
+            for elem in reversed(init):
+                acc = f"({elem} × {acc})"
+            return acc
     if "|" in t:
         parts = [p.strip() for p in t.split("|")]
         if len(parts) == 2 and "None" in parts:

@@ -18,6 +18,7 @@ Verifies:
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import math
 import shutil
@@ -43,6 +44,7 @@ from benchmarks import (
     sort as py_sort,
 )
 from benchmarks.ffi_spec import BENCHMARKS_FFI_SPEC, EXAMPLES_LEAN_DIR
+from pyspec.ast_lower import lower_data_decls
 from pyspec.ffi_gen import (
     LEAN_DIR,
     BuiltFFILibrary,
@@ -51,6 +53,7 @@ from pyspec.ffi_gen import (
     FFIFuncSpec,
     FFIModuleSpec,
     build_shared_library,
+    ffi_adts_from_py_data,
     generate_c_shim,
     generate_lean_exports,
     FFIBuildError,
@@ -226,9 +229,12 @@ def test_binary_pbt_benchmark_2_binary_search_and_speedup(
     )
     assert diff.passed, diff.failure_message
 
-    # Precondition enforcement: unsorted input MUST raise ValueError
+    # Preconditions are the caller's responsibility; the wrapper checks them only on demand
+    mod.binary_search([3, 1, 2], 1)
+    setattr(mod, "CHECK_REQUIRES", True)
     with pytest.raises(ValueError):
         mod.binary_search([3, 1, 2], 1)
+    setattr(mod, "CHECK_REQUIRES", False)
 
     # Speedup check: native O(log n) binary_search in Lean vs naive O(n) Python linear_search
     big = [i * 2 for i in range(25_000)]
@@ -525,8 +531,9 @@ end DemoImpl
     with pytest.raises(TypeError):
         mod.inc_opt(True)
 
-    # Runtime-enforced decidable precondition + kernel-verified export_positive_inc_sound
+    # Precondition checked on demand + kernel-verified export_positive_inc_sound
     assert mod.positive_inc(41) == 42
+    setattr(mod, "CHECK_REQUIRES", True)
     with pytest.raises(ValueError):
         mod.positive_inc(0)
     with pytest.raises(ValueError):
@@ -855,7 +862,8 @@ end AdtImpl
     with pytest.raises(TypeError):
         mod.swap_pair((1, True))  # wrong arity
 
-    # 3. Runtime-enforced ADT precondition (`Call "" ...` -> ValueError) & bad type rejection
+    # 3. ADT precondition checked on demand (`Call "" ...` -> ValueError) & bad type rejection
+    setattr(mod, "CHECK_REQUIRES", True)
     with pytest.raises(ValueError):
         mod.eval_expr(mod.Call("", [], None))
     with pytest.raises(TypeError):
@@ -886,6 +894,76 @@ end AdtImpl
     bound_res = mod.eval_expr(Lit(42))
     assert type(bound_res) is Ok
     assert bound_res == Ok(42, ["lit"])
+
+
+@pytest.mark.parametrize("last_case", ["Empty()", "_"])
+def test_wrapper_checks_requires_with_the_specs_own_classes(tmp_path: Path, last_case: str) -> None:
+    """`match` in `@requires` must accept valid and reject invalid values built from any copy of the classes."""
+    source = f"""
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import TypeAlias
+from pyspec import requires, spec, target
+
+@dataclass(frozen=True)
+class Circle:
+    radius: int
+
+@dataclass(frozen=True)
+class Empty:
+    pass
+
+Shape: TypeAlias = Circle | Empty
+
+@spec
+def fits(shape: Shape) -> bool:
+    match shape:
+        case Circle(radius=r):
+            return r >= 0
+        case {last_case}:
+            return True
+
+@target
+@requires(lambda shapes: all(fits(s) for s in shapes))
+def count(shapes: list[Shape]) -> int:
+    return len(shapes)
+"""
+    (tmp_path / "spec.py").write_text(source, encoding="utf-8")
+    module = FFIModuleSpec(
+        module_name="shapes",
+        lean_module="Exports",
+        lean_imports=(),
+        adts=ffi_adts_from_py_data(lower_data_decls(source), lean_namespace="GeneratedTypes"),
+        funcs=(FFIFuncSpec("count", "Impl.count", (("shapes", "list[Shape]"),), "int", py_pre_check=True),),
+        py_spec_relpath="spec.py",
+    )
+    wrapper = generate_python_wrapper(module, "unused.so")
+    load = "_ext: ModuleType = _load_native()"
+    assert load in wrapper
+    # Only the Python side is under test: replace the compiled library with one that answers `0`.
+    path = tmp_path / "shapes_ffi.py"
+    path.write_text(wrapper, encoding="utf-8")
+    _assert_ty_clean(path)
+    stub = "class _ext:\n    count = staticmethod(lambda _req: bytes(10))"
+    path.write_text(wrapper.replace(load, stub), encoding="utf-8")
+
+    def load_module(name: str, file: Path) -> ModuleType:
+        spec = importlib.util.spec_from_file_location(name, file)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    ffi = load_module(f"_shapes_ffi_{tmp_path.name}", path)
+    callers_copy = load_module(f"_shapes_spec_{tmp_path.name}", tmp_path / "spec.py")
+    assert ffi.count([ffi.Circle(-3)]) == 0  # not checked by default
+    setattr(ffi, "CHECK_REQUIRES", True)
+    for classes in (ffi, callers_copy):
+        for container in (list, tuple, deque):
+            assert ffi.count(container([classes.Circle(3), classes.Empty()])) == 0
+            with pytest.raises(ValueError, match="Precondition"):
+                ffi.count(container([classes.Empty(), classes.Circle(-3)]))
 
 
 @pytest.mark.parametrize("raw", ["Option (Option Int)", "Optional[Optional[int]]", "Option Unit"])

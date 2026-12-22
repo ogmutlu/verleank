@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from benchmarks.ffi_spec import BENCHMARKS_FFI_SPEC, EXAMPLES_LEAN_DIR
+from contract_fuzz import lean_term
 from pyspec.ast_lower import lower_source_to_pyir
 from pyspec.checker import check_file, check_source
 from pyspec.ffi_gen import build_shared_library
@@ -152,6 +153,8 @@ from pyspec.transpiler_core import (
     PrimProvenIndex,
     PrimSafeDiv,
     PrimSafeMod,
+    PrimAll,
+    PrimAny,
     PrimSlice,
     PrimSome,
     PrimStrBool,
@@ -741,6 +744,8 @@ def _ser_primitive(op: PurePrimitive) -> str:
             | PrimGetOpt()
             | PrimGetOr()
             | PrimSlice()
+            | PrimAll()
+            | PrimAny()
         ):
             return name
 
@@ -882,8 +887,7 @@ def _ser_logic(expr: LogicExpr) -> str:
 
 def _ser_py_rule(r: PyLogicRule) -> str:
     params = ", ".join(_ser_py_param(p) for p in r.params)
-    premises = ", ".join(_ser_logic(p) for p in r.premises)
-    return f"(PyLogicRule.mk {_lean_str(r.name)} #[{params}] #[{premises}] {_ser_logic(r.conclusion)})"
+    return f"(PyLogicRule.mk {_lean_str(r.name)} #[{params}] {lean_term(r.premises)} {lean_term(r.conclusion)})"
 
 
 def _ser_py_logic(d: PyLogicDecl) -> str:
@@ -891,7 +895,7 @@ def _ser_py_logic(d: PyLogicDecl) -> str:
     rules = ", ".join(_ser_py_rule(r) for r in d.rules)
     return (
         f"(PyLogicDecl.mk {_lean_str(d.name)} {_lean_int(d.before_func)} {_lean_str(d.kind)} "
-        f"#[{params}] {_ser_py_type(d.ret_ty)} {_ser_logic(d.body)} #[{rules}] {_lean_str(d.doc)})"
+        f"#[{params}] {_ser_py_type(d.ret_ty)} {lean_term(d.body)} #[{rules}] {_lean_str(d.doc)})"
     )
 
 
@@ -1080,6 +1084,9 @@ def nested_ops(xs: list[int], d: int) -> list[int] | None:
     if q_opt is None or r_opt is None:
         return None
     return [fdiv(x, d) + fmod(x, d) + q_opt + r_opt for x in xs if x != get_or(xs, 0, 0)]
+
+def quantified(xs: list[int], flags: list[bool]) -> bool:
+    return all(x > 0 for x in xs if x != 3) or any([xs[i] > i for i in range(len(xs))]) or all(flags)
 """,
         module_name="TotalOpsMod",
     )
@@ -1131,7 +1138,16 @@ def nested_ops(xs: list[int], d: int) -> list[int] | None:
 
     compiler_module = lower_source_to_pyir(TRANSPILER_CORE_PY.read_text(encoding="utf-8"), "Compiler")
     sat_mod = lower_source_to_pyir(_SAT_FIXTURE_SRC, "SatContracts")
-    return [pure_mod, slice_mod, total_ops_mod, rich_ir_mod, compiler_module, sat_mod]
+    comp_mod = lower_source_to_pyir(
+        """
+from pyspec import ensures
+
+@ensures(lambda xs, n, res: res == [x + n for x in xs if x > 0 if x < n] + [i for i in range(n)])
+def shifted(xs: list[int], n: int) -> list[int]: ...
+""",
+        "Comprehensions",
+    )
+    return [pure_mod, slice_mod, total_ops_mod, rich_ir_mod, compiler_module, sat_mod, comp_mod]
 
 
 def test_bootstrap_differential_cpython_vs_lean_transpiler_core() -> None:
@@ -1161,6 +1177,7 @@ def test_bootstrap_differential_cpython_vs_lean_transpiler_core() -> None:
         "RichIR:true",
         "Compiler:true",
         "SatContracts:true",
+        "Comprehensions:true",
     ]
 
 

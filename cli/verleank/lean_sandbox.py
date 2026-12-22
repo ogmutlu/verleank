@@ -3,15 +3,10 @@
 Elaborating `Proof.lean` / `Impl.lean` executes code the agent wrote (macros, `#eval`, `run_cmd`,
 initializers of imported modules), and `lake test` executes the compiled implementation. The
 source-escape scanner bans the obvious commands, but it is a text scan. `verleank audit` therefore
-runs every such step in a sandbox that:
-
-* has no network and fresh IPC / PID / UTS / cgroup namespaces (`--unshare-all`);
-* sees the host filesystem read-only, with `$HOME` and `/tmp` replaced by empty tmpfs mounts, so
-  credentials and other projects are invisible and nothing outside the workspace can be modified;
-* re-exposes, read-only, only the Lean toolchain, the workspace sources and its `path` dependencies;
-* can write **only** `<workspace>/.lake`, with `<workspace>/.lake/packages` re-mounted read-only so
-  shared (possibly hard-linked) dependency builds cannot be modified;
-* starts from an empty environment (`--clearenv`), so tokens in environment variables never leak in.
+runs every such step under the shared policy of `sandbox.py`, with the Lean toolchain, the workspace
+and its `path` dependencies re-exposed read-only. Only `<workspace>/.lake` is writable, and
+`<workspace>/.lake/packages` is re-mounted read-only so shared (possibly hard-linked) dependency
+builds cannot be modified.
 
 `lake comparator` sandboxes its own build and export steps and is not wrapped again.
 """
@@ -26,9 +21,26 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from verleank.sandbox import SandboxError, isolation_args
 
-class LeanSandboxError(RuntimeError):
+CORE_LEAN_TOOLCHAIN = Path(__file__).resolve().parents[2] / "core" / "lean" / "lean-toolchain"
+
+
+class LeanSandboxError(SandboxError):
     """The sandbox cannot be set up on this machine (no `bwrap`, no user namespaces, no toolchain)."""
+
+
+def _check_toolchain_pin(lean_dir: Path) -> None:
+    """Require the workspace to name verleank's own Lean toolchain.
+
+    `lean` / `lake` on PATH are usually elan shims, which download and run whatever release (of any
+    GitHub repository) the workspace's `lean-toolchain` names, before any sandbox exists.
+    """
+    expected = CORE_LEAN_TOOLCHAIN.read_text(encoding="utf-8").strip()
+    pin = lean_dir / "lean-toolchain"
+    actual = pin.read_text(encoding="utf-8").strip() if pin.is_file() else "(missing)"
+    if actual != expected:
+        raise LeanSandboxError(f"{pin} names `{actual}`, but verleank only runs `{expected}`.")
 
 
 def _toolchain_prefix(lean_dir: Path, *, timeout_s: float) -> Path:
@@ -51,8 +63,15 @@ def _toolchain_prefix(lean_dir: Path, *, timeout_s: float) -> Path:
     return prefix.resolve()
 
 
+def is_lake_package(path: Path) -> bool:
+    return any((path / name).is_file() for name in ("lakefile.toml", "lakefile.lean"))
+
+
 def _path_dependencies(workspace: Path) -> list[Path]:
-    """Directories of `path` dependencies named by the workspace's lakefile and Lake manifest."""
+    """Directories of `path` dependencies named by the workspace's lakefile and Lake manifest.
+
+    Both files are agent-writable, so only directories that really are Lake packages count.
+    """
     found: list[Path] = []
     lakefile = workspace / "lakefile.toml"
     if lakefile.exists():
@@ -69,13 +88,9 @@ def _path_dependencies(workspace: Path) -> list[Path]:
     out: list[Path] = []
     for p in found:
         rp = p.resolve()
-        if rp.is_dir() and rp not in out:
+        if is_lake_package(rp) and rp not in out:
             out.append(rp)
     return out
-
-
-def _is_within(path: Path, root: Path) -> bool:
-    return path == root or root in path.parents
 
 
 @dataclass(frozen=True)
@@ -110,37 +125,18 @@ class LeanRunner:
         if self.bwrap is None:
             return [exe, *rest]
         ws = cwd.resolve()
-        home = Path.home().resolve()
-        argv = [
+        argv = isolation_args(
             self.bwrap,
-            "--die-with-parent",
-            "--new-session",
-            "--unshare-all",
-            "--clearenv",
-            "--setenv", "PATH", f"{self.prefix / 'bin'}:/usr/bin:/bin",
-            "--setenv", "HOME", "/tmp/home",
-            "--setenv", "LANG", "C.UTF-8",
-            "--ro-bind", "/", "/",
-            "--dev", "/dev",
-            "--proc", "/proc",
-        ]
-        # Hide the user's home and the shared /tmp; everything needed is re-exposed below.
-        if home != Path("/") and home.is_dir():
-            argv += ["--tmpfs", str(home)]
-        argv += ["--tmpfs", "/tmp", "--dir", "/tmp/home"]
-        read_only: list[Path] = [self.prefix, ws, *_path_dependencies(ws), *self.extra_read_only]
-        seen: list[Path] = []
-        for p in sorted({p.resolve() for p in read_only}, key=lambda q: len(q.parts)):
-            if not p.exists() or any(_is_within(p, s) for s in seen):
-                continue
-            seen.append(p)
-            argv += ["--ro-bind", str(p), str(p)]
+            env={"PATH": f"{self.prefix / 'bin'}:/usr/bin:/bin"},
+            read_only=[self.prefix, ws, *_path_dependencies(ws), *self.extra_read_only],
+        )
         lake_dir = ws / ".lake"
         lake_dir.mkdir(parents=True, exist_ok=True)
         writable = ws if writable_root else lake_dir
         argv += ["--bind", str(writable), str(writable)]
         packages = lake_dir / "packages"
-        if packages.is_dir() and not writable_packages:
+        # A symlink here was planted by an earlier step: mounting it would expose its host target.
+        if packages.is_dir() and not packages.is_symlink() and not writable_packages:
             argv += ["--ro-bind", str(packages), str(packages)]
         argv += ["--chdir", str(ws), "--", exe, *rest]
         return argv
@@ -219,6 +215,7 @@ def make_lean_runner(
     Raises `LeanSandboxError` when the sandbox is unavailable, unless `allow_unsandboxed`, in which
     case an unsandboxed runner is returned (callers must report the result as tainted).
     """
+    _check_toolchain_pin(lean_dir)
     prefix = _toolchain_prefix(lean_dir, timeout_s=timeout_s)
     extra = tuple(p.resolve() for p in extra_read_only)
     bwrap = shutil.which("bwrap")

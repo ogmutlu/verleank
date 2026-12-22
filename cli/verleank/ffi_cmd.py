@@ -26,6 +26,7 @@ from pyspec.ffi_gen import (
     ffi_adts_from_py_data,
     is_supported_ffi_type,
 )
+from verleank.lean_sandbox import LeanRunner
 from verleank.manifest import (
     LockState,
     ProjectManifest,
@@ -37,8 +38,9 @@ from verleank.manifest import (
     save_locks,
     sha256_file,
 )
+from verleank.aeneas import AeneasError, TranslationReport, resolve_aeneas_toolchain, translate_rust_crate
 from verleank.pbt_runner import PBTSuiteOutcome, _python_env, python_runner_cmd, run_python_pbt
-from verleank.rust_ffi import build_rust_pyo3_library
+from verleank.rust_ffi import build_rust_pyo3_library, needs_type_bridge
 from verleank.scaffold import (
     AUTOGEN_LEAN_HEADER,
     AUTOGEN_PY_HEADER,
@@ -135,7 +137,9 @@ class FFIBuildReport:
     benchmarks: list[BenchEntry] = field(default_factory=list)
 
 
-def _discover_lean_adts(lean_dir: Path, *, timeout_s: float = 120.0) -> tuple[FFIAdtSpec, ...]:
+def _discover_lean_adts(
+    lean_dir: Path, *, timeout_s: float = 120.0, runner: LeanRunner | None = None
+) -> tuple[FFIAdtSpec, ...]:
     """Inspect non-`Prop` monomorphic structures/inductives declared in `lean/Spec.lean`."""
     lake_bin = shutil.which("lake")
     if lake_bin is None or not (lean_dir / "Spec.lean").exists():
@@ -143,14 +147,17 @@ def _discover_lean_adts(lean_dir: Path, *, timeout_s: float = 120.0) -> tuple[FF
     inspector_path = lean_dir / "_verleankInspectAdts.lean"
     inspector_path.write_text(_LEAN_ADT_INSPECTOR_SOURCE, encoding="utf-8")
     try:
-        proc = subprocess.run(
-            [lake_bin, "env", "lean", str(inspector_path)],
-            cwd=lean_dir,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
+        if runner is not None:
+            proc = runner.run(["lake", "env", "lean", str(inspector_path)], cwd=lean_dir, timeout_s=timeout_s)
+        else:
+            proc = subprocess.run(
+                [lake_bin, "env", "lean", str(inspector_path)],
+                cwd=lean_dir,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
     finally:
         inspector_path.unlink(missing_ok=True)
     if proc.returncode != 0:
@@ -192,6 +199,8 @@ def _discover_project_adts(
     proj_dir: Path,
     manifest: ProjectManifest,
     ffi_targets: Sequence[TargetSpec],
+    *,
+    runner: LeanRunner | None = None,
 ) -> tuple[FFIAdtSpec, ...]:
     """Collect user ADT schemas from `spec/spec.py` (when Python is used) or `lean/Spec.lean`."""
     if manifest.uses_python_files:
@@ -215,7 +224,7 @@ def _discover_project_adts(
             needs_lean_adts = True
     if not needs_lean_adts:
         return ()
-    return _discover_lean_adts(proj_dir / "lean")
+    return _discover_lean_adts(proj_dir / "lean", runner=runner)
 
 
 def _to_ffi_type(py_ty: str, lean_ty: str, adts: Sequence[FFIAdtSpec]) -> FFIType:
@@ -358,16 +367,17 @@ def _run_ffi_benchmarks(
 
 
 def project_ffi_module_spec(
-    proj_dir: Path, manifest: ProjectManifest, *, verified: bool
+    proj_dir: Path, manifest: ProjectManifest, *, verified: bool, runner: LeanRunner | None = None
 ) -> FFIModuleSpec:
     """Deterministically derive the FFI module spec from `verleank.toml` + the project's Lean sources.
 
-    Shared by `verleank ffi` (build) and `verleank audit` (byte-for-byte re-derivation of `dist/`).
+    Shared by `verleank ffi` (build) and `verleank audit` (byte-for-byte re-derivation of `dist/`),
+    which passes its sandboxed `runner`: inspecting `Spec.lean` loads compiled project modules.
     """
     ffi_targets = [t for t in manifest.targets if t.ffi]
     uses_lean_impl_ffi = any(t.impl == "lean" for t in ffi_targets)
     uses_py_impl_ffi = any(t.impl == "python" for t in ffi_targets)
-    adts = _discover_project_adts(proj_dir, manifest, ffi_targets)
+    adts = _discover_project_adts(proj_dir, manifest, ffi_targets, runner=runner)
     ffi_funcs = tuple(_target_to_ffi_func(t, manifest, adts, verified=verified) for t in ffi_targets)
 
     lean_imports: list[str] = []
@@ -570,10 +580,20 @@ def _build_rust_project_ffi(
                 f"`lake build Proof` failed before Rust PyO3 FFI build:\n{proc.stdout}\n{proc.stderr}"
             )
 
+    translation: TranslationReport | None = None
+    if any(needs_type_bridge(t) for t in ffi_targets):
+        # Charon knows the fields of the crate's structs and enums; `verleank.toml` only has type names.
+        try:
+            toolchain = resolve_aeneas_toolchain(None, manifest_aeneas_dir=manifest.aeneas_dir)
+            translation = translate_rust_crate(rust_dir, None, manifest.rust_namespace, toolchain)
+        except AeneasError as exc:
+            raise FFIBuildError(f"Reading the Rust types for the Python FFI failed: {exc}") from exc
+
     built = build_rust_pyo3_library(
         proj_dir,
         manifest,
         ffi_targets,
+        translation=translation,
         offline=False,
         python_bin=manifest.hunt_python or None,
         native_cpu=native_cpu,

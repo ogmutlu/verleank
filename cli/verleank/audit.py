@@ -38,8 +38,9 @@ from verleank.manifest import (
     verify_ffi_artifact_locks,
     verify_locks,
 )
-from verleank.lean_sandbox import LeanRunner, LeanSandboxError, make_lean_runner
+from verleank.lean_sandbox import LeanRunner, LeanSandboxError, is_lake_package, make_lean_runner
 from verleank.pbt_runner import run_lean_pbt, run_python_pbt
+from verleank.sandbox import AgentSandbox, SandboxError, escaping_symlinks
 from verleank.scaffold import (
     PLACEHOLDER_MARKER,
     REPO_ROOT,
@@ -227,7 +228,7 @@ def _count_lines(path: Path) -> int:
 
 
 def _external_path_requires(lean_dir: Path) -> list[tuple[str, Path]]:
-    """Return `(name, resolved_dir)` for `[[require]] path = ...` outside `lean_dir`."""
+    """Return `(name, resolved_dir)` for `[[require]] path = ...` Lake packages outside `lean_dir`."""
     lakefile = lean_dir / "lakefile.toml"
     if not lakefile.exists():
         return []
@@ -247,7 +248,8 @@ def _external_path_requires(lean_dir: Path) -> list[tuple[str, Path]]:
             try:
                 dep_abs.relative_to(lean_abs)
             except ValueError:
-                external.append((req["name"], dep_abs))
+                if is_lake_package(dep_abs):
+                    external.append((req["name"], dep_abs))
     return external
 
 
@@ -307,14 +309,14 @@ def _stage_verleank_dep(src_lean_dir: Path, dst_pkg_dir: Path, *, include_plausi
 
 
 def lean_sandbox_check(runner: LeanRunner) -> AuditCheck:
-    """Report whether agent Lean code was elaborated and executed inside the `bwrap` sandbox."""
+    """Report whether agent code (Lean, Rust, Python) ran only inside the `bwrap` sandbox."""
     if runner.sandboxed:
         return AuditCheck(
             name="lean_sandbox",
             passed=True,
             summary=(
-                "Agent Lean code is elaborated and run only inside `bwrap`: no network, `$HOME` and "
-                "`/tmp` hidden, empty environment, writes limited to the workspace's `.lake/`."
+                "Agent Lean, Rust and Python code runs only inside `bwrap`: no network, `$HOME`, `/tmp` "
+                "and `/run` hidden, empty environment, project read-only except Lean's `.lake/`."
             ),
         )
     return AuditCheck(
@@ -322,18 +324,18 @@ def lean_sandbox_check(runner: LeanRunner) -> AuditCheck:
         passed=True,
         skipped=True,
         summary=(
-            "TAINTED: `--allow-unsandboxed` ran agent Lean code (elaboration, `lake test`) without a "
-            "sandbox, with this user's privileges. Do not rely on this audit."
+            "TAINTED: `--allow-unsandboxed` ran agent code (Lean elaboration, `lake test`, `cargo`, Python "
+            "tests) without a sandbox, with this user's privileges. Do not rely on this audit."
         ),
     )
 
 
-def lean_sandbox_failure(exc: LeanSandboxError) -> AuditCheck:
+def lean_sandbox_failure(exc: SandboxError) -> AuditCheck:
     return AuditCheck(
         name="lean_sandbox",
         passed=False,
         summary=(
-            "Cannot sandbox Lean elaboration; refusing to run agent Lean code. Install `bwrap` / enable "
+            "Cannot sandbox agent code; refusing to run it. If `bwrap` is missing, install it / enable "
             "unprivileged user namespaces, or pass `--allow-unsandboxed` (result marked TAINTED)."
         ),
         details=str(exc),
@@ -588,6 +590,17 @@ def audit_project(
     """Run all seven zero-trust audit checks on a verleank project."""
     proj_dir = project_dir.resolve()
     manifest = load_manifest(proj_dir)
+    if links := escaping_symlinks(proj_dir):
+        report = AuditReport(project_name=manifest.name, origin=f"{manifest.spec_lang}->{manifest.impl_lang}")
+        report.checks.append(
+            AuditCheck(
+                name="project_symlinks",
+                passed=False,
+                summary=f"{len(links)} symlink(s) lead outside the project; refusing to follow them.",
+                details="\n".join(links),
+            )
+        )
+        return report
     if manifest.is_rust_project:
         # Optional Rust + Aeneas frontend (lazy import keeps Python/Lean audits independent).
         from verleank.rust_audit import audit_rust_project
@@ -674,9 +687,9 @@ def audit_project(
             "none (unconditional)"
             if not t.has_pre
             else (
-                "enforced in Python FFI wrapper (assumed in export_sound)"
+                "caller's responsibility (assumed by the proof; the Python wrapper can check it, off by default)"
                 if (manifest.spec_lang == "python" and t.source_has_pre and t.pre_decidable)
-                else "caller-assumed (not enforced in Lean)"
+                else "caller's responsibility (assumed by the proof; not checked)"
             ),
         )
         for t in manifest.targets
@@ -741,7 +754,7 @@ def audit_project(
         gen_lean = lean_dir / "GeneratedSpec.lean"
         types_lean = lean_dir / "GeneratedTypes.lean"
         try:
-            backend = resolve_transpiler_backend(transpiler_mode, proj_dir)
+            backend = resolve_transpiler_backend(transpiler_mode)
             split = transpile_file_split(
                 spec_py,
                 types_namespace="GeneratedTypes",
@@ -884,6 +897,7 @@ def audit_project(
         report.checks.append(lean_sandbox_failure(exc))
         return report
     report.checks.append(lean_sandbox_check(runner))
+    sandbox = AgentSandbox(runner.bwrap)
 
     # 4a: lake build (defaultTargets)
     has_ffi_exports = (lean_dir / "FFIExports.lean").exists()
@@ -1095,7 +1109,7 @@ def audit_project(
             )
         )
         if manifest.uses_python_files:
-            py_pbt = run_python_pbt(proj_dir, ffi_only=False, timeout_s=timeout_s)
+            py_pbt = run_python_pbt(proj_dir, ffi_only=False, timeout_s=timeout_s, sandbox=sandbox)
             report.checks.append(
                 AuditCheck(
                     name="python_hypothesis_pbt",
@@ -1168,7 +1182,13 @@ def audit_project(
                 ty_details = (ty_proc.stdout + "\n" + ty_proc.stderr).strip()
 
             ffi_pbt = (
-                run_python_pbt(proj_dir, ffi_only=True, timeout_s=timeout_s)
+                run_python_pbt(
+                    proj_dir,
+                    ffi_only=True,
+                    timeout_s=timeout_s,
+                    sandbox=sandbox,
+                    sandbox_read_only=(runner.prefix,),  # the `.so` links to `libleanshared`
+                )
                 if not skip_pbt
                 else None
             )
@@ -1218,7 +1238,7 @@ def _rederive_ffi_artifacts(
 
     errs: list[str] = []
     try:
-        spec = project_ffi_module_spec(proj_dir, manifest, verified=True)
+        spec = project_ffi_module_spec(proj_dir, manifest, verified=True, runner=runner)
     except Exception as exc:  # noqa: BLE001 - any derivation failure must fail the audit closed
         return [f"could not re-derive the FFI module spec: {exc}"]
 
