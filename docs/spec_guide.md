@@ -11,7 +11,7 @@ Every public function in `spec/spec.py` declares its role with one decorator (ze
 
 | Decorator | Meaning | Verified in `Challenge.lean`? | Used in PBT? |
 |---|---|---|---|
-| **`@target`** | Main entrypoint(s) to implement in Lean (`impl="lean"`, default) or verify directly from Python (`impl="python"`), and optionally export via `verleank ffi`. | **Yes** (ground truth) | Yes (body acts as oracle if recursively executable) |
+| **`@target`** | Main entrypoint(s) to implement in Lean (`impl="lean"`, default) or verify directly from Python (`impl="python"`), and optionally export via `verleank ffi`. | **Yes** (ground truth) | Yes (see `@oracle`) |
 | **`@spec`** | Pure mathematical helper/predicate used inside `@requires`/`@ensures` (e.g., `valid_cnf`, `eval_cnf`). | No (part of spec definitions) | Executed if `-> bool` |
 | **`@oracle(for_="...")`** | Optional **Python-only** executable PBT/benchmark oracle for a `@target` (e.g., `brute_force_sat`). Arbitrary Python (`set`, `dict`, `.append`, `//`, `%`, stdlib) is allowed; never transpiled to Lean and cannot be called by `@target`/`@spec`/contracts. | **No** (Python-only; outside Lean TCB) | Yes (Step 0 Hypothesis PBT + FFI differential PBT + `--bench`) |
 
@@ -23,12 +23,17 @@ Optional `@target` arguments: `@target(impl="python")`, `@target(ffi=False)`, `@
 
 | Problem Shape | Recommended Pattern | Example |
 |---|---|---|
-| **Simple deterministic naive algorithm** | `--spec python --impl lean` with an executable `@target` body (recursively no `...` stubs). Its own body automatically serves as the Step 0, `Plausible`, and FFI oracle. | `prefix_sums`, `max_window_sum` |
+| **The simple algorithm is the specification** | `@target` with `...` stub, the simple algorithm as a `@spec` function, and `@ensures(lambda xs, res: res == slow(xs))`: the fast version must return the same value. Good if the slow version is easier to read than conditions. Short form: put the algorithm into the `@target` body and leave out `@ensures`. | `kadane`, `max_window_sum` (short form) |
 | **Easy-to-check output property** | `--spec python --impl lean` (or `--impl rust`) with `...` stub + executable `bool` `@ensures`. Add `@oracle` if you want Step 0 spec sanity-checking and FFI speedup baselines. | `isqrt`, `sort`, `numpy_verified` |
 | **Verify a Python implementation directly** | `--spec python --impl python` (executable `@target` + `@requires`/`@ensures`) or `--spec lean --impl python` (executable `@target` in `spec/spec.py` + locked `lean/Spec.lean`). Skips `Impl.lean` and can still export to a native `.so` via `verleank ffi`. | Verified Python algorithm |
 | **Extend a Python or Rust spec in Lean** | **`--spec-mode extend`**: user owns & locks **both** `spec/spec.py` (or `rust/src/spec.rs`) AND `lean/Spec.lean`. `Challenge.lean` directly imports `Spec`, `SpecEquiv.lean` proves only one-way implication (`Gen.pre → Spec.pre`, `Spec.post → Gen.post`), and `Spec.lean` may add extra Lean-only `Spec.<extra>_post` targets and standalone `Spec.<name>_prop : Prop` obligations. | Rich Lean `Prop` + Python/Rust PBT |
 | **Pure Lean ground-truth spec** | `--spec lean --impl lean` or `--spec lean --impl rust` (locked `lean/Spec.lean`, optional `Spec.<name>_prop : Prop`, optional `--lock-impl`). | `rust_isqrt` |
 | **Search / non-deterministic / unbounded property** | `@target` with `...` stub + `Prop` `@ensures` (`forall`/`exists`/`@inductive`) + Python-only `@oracle(for_=...)` for small-domain PBT & benchmarks. | `sat_solver`, `graph_reachability` |
+
+**Don't combine a body with `@ensures`** (except with `--impl python`, where the body is the implementation). The theorem
+would only be about `@ensures`, although the body looks like part of what is proved. Write `...` and give the slow version
+its own name: `@spec` if `@ensures` compares the result with it, or `@oracle` if it should only be used for testing.
+`verleank sync` prints a warning if you forget this.
 
 ---
 

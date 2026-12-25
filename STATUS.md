@@ -506,6 +506,32 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 - **Note:** contracts with a `count_p` lambda get a different Lean text. No spec in this repository has one.
 - **Verification (2026-12-25):** `pytest` over all of `tests` in parallel groups: 428 passed, 3 skipped (need NumPy; they pass with `--with numpy`), 1 xfailed. The first full run had 3 failures in `tests/test_contract_fuzz.py`, two from the changed generator and one from the known issue above; after the fix to the tests, that file was run again. `ty check --error-on-warning`: passed. `./scripts/verify_lean.sh`: exit 0. `verleank audit`: PASS for all six projects. Generated Lean is byte-identical for every existing spec.
 
+## Shorter README & `projects/kadane` (COMPLETE)
+
+- [x] **`README.md`** is now a short introduction with one example. The old details moved to **`docs/REFERENCE.md`** (all options, project files, audit checks, Lean tutorial, repository structure).
+- [x] **`projects/kadane`** (`--spec python --impl rust`, idiomatic): largest slice sum with Kadane's algorithm, proved free of overflow, with the time bound `len(xs)`.
+- **Verification (2026-12-25):** `verleank audit`: PASS for `kadane` (`6d58799b…`) and `sat_solver`. A copy of `kadane` with `dist/` also passed, including the FFI checks.
+- [x] **`LICENSE`:** MIT.
+
+## Four Fixes Found While Writing `projects/kadane` (ADR-051 — COMPLETE)
+
+- [x] `verleank ffi` refuses Rust code that changed since the last `verleank translate`, and changed locked files (Lean and Rust). It uses the same comparison as `verleank audit` (`translation_drift`).
+- [x] A Rust target can have the same name as its crate.
+- [x] `numpy` is a dependency in `pyproject.toml`, so `verleank ffi` works for Rust projects after a plain install.
+- [x] The audit lists the `SpecCore` predicates of Rust projects.
+- **Verification (2026-12-25):** `pytest` over all of `tests` in parallel groups: 433 passed, 1 xfailed, none skipped (NumPy is now installed); `test_e2e_lean_spec_full_lifecycle` failed next to other audits, as described above, and passed when run alone. `ty check --error-on-warning`: passed. `./scripts/verify_lean.sh`: exit 0. `verleank audit`: PASS for all seven projects. A project whose Rust code changed after the proof is refused by `verleank ffi`, and one named like its function builds and passes the audit.
+- **Known issue:** `verleank ffi` is slow for long lists with a Lean implementation. For 100,000 small numbers, about 20 of 31 ms go into decoding them (`FFI.Codec.decRepeatAux`) and 9 ms into encoding them in Python.
+
+## `@oracle` Instead of a Body Next to `@ensures` (ADR-052 — COMPLETE)
+
+- [x] `verleank sync` warns if a Lean or Rust target has both a body and `@ensures`, and suggests `@oracle`.
+- [x] The `tri_sum` tutorial in `docs/REFERENCE.md` and `docs/spec_guide.md` use `...` with a separate `@oracle`.
+- [x] `projects/kadane` and `README.md` use a slow version as the specification, because it is easier to read than conditions: `@spec def try_every_slice` and `@ensures(lambda xs, res: res == try_every_slice(xs))`. `SpecEquiv.lean` proves that it returns the largest sum of a slice; `Spec.lean` and `Proof.lean` did not change.
+- [x] `kadane` adds in `i128`, so the limits on the length and on the numbers are gone: `@requires` only asks for a non-empty list. The proof shows that no list of `i64` numbers can overflow.
+- [x] `verleank sync` prints `contract: the body (the implementation must return the same result)` for a Python target with a body and no `@ensures`. Before, it printed `contract: none`.
+- [x] `README.md` shows the main part of the `sat_solver` specification as a second example. The starter templates name the result `res`, like the projects.
+- **Verification (2026-12-25):** `tests/test_cli.py`: 12 passed (the other tests were not run again; only the output of `sync` and the starter templates changed). `ty check --error-on-warning`: passed. `verleank audit projects/kadane`: PASS (`9e6391c8…`). A copy with `dist/` also passed, including the FFI checks. Both starter templates and the new `tri_sum` specification sync and pass `verleank pbt --python`.
+
 ## Concrete Starting Task for Next Session
 
 1. Optional: `verleank eval` (batch runner over Verina / AlgoVeri), a verified `np.unpackbits`, and printing the spec fingerprint during `verleank sync`.

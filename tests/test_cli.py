@@ -214,6 +214,8 @@ def tri_sum(n: int) -> int:
     sync_out = capsys.readouterr().out
     assert "body:     executable" in sync_out
     assert "contract: bool" in sync_out
+    # Nothing is proved about a body next to `@ensures`, so `sync` points to `@oracle`.
+    assert "warning:  `tri_sum` has a body and `@ensures`" in sync_out
     assert "ground-truth spec compiled cleanly" in sync_out
     py_generated = (proj / "lean" / "GeneratedSpec.lean").read_text(encoding="utf-8")
 
@@ -335,6 +337,16 @@ theorem tri_sum_correct (n : Int) (_h_pre : Spec.tri_sum_pre n) :
     assert "[PASS] FFI binary PBT:" in ffi_out
     assert "[BENCH] tri_sum:" in ffi_out
     assert (proj / "dist" / "tri_sum_ffi.py").exists()
+
+    # A specification that changed after `sync` is not the one that was proved.
+    spec_py = proj / "spec" / "spec.py"
+    spec_mode, spec_text = spec_py.stat().st_mode, spec_py.read_text(encoding="utf-8")
+    spec_py.chmod(0o644)
+    spec_py.write_text(spec_text + "\n# changed\n", encoding="utf-8")
+    assert cli_main(["ffi", str(proj)]) == 1
+    assert "Locked file modified: spec/spec.py" in capsys.readouterr().err
+    spec_py.write_text(spec_text, encoding="utf-8")
+    spec_py.chmod(spec_mode)
 
     # 5a. Generated FFIExports.lean does NOT check preconditions in Lean; it proves the
     # weakened conditional `export_tri_sum_sound`; Python `tri_sum_ffi.py` checks `@requires` on demand.
@@ -629,6 +641,31 @@ end Spec
         assert real_by_name["double"].lean_ret_type == "Nat"
 
 
+def test_cli_sync_says_that_a_body_without_ensures_is_the_specification(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    proj = tmp_path / "double"
+    assert cli_main(["init", str(proj), "--spec", "python", "--impl", "lean"]) == 0
+    (proj / "spec" / "spec.py").write_text(
+        """from __future__ import annotations
+
+from pyspec import target
+
+
+@target
+def double(n: int) -> int:
+    return n + n
+""",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert cli_main(["sync", str(proj), "--no-compile"]) == 0
+    sync_out = capsys.readouterr().out
+    assert "contract: the body (the implementation must return the same result)" in sync_out
+    assert "oracle:   the body" in sync_out
+    assert "warning:" not in sync_out
+
+
 def test_cli_target_impl_python_and_oracle_validation(tmp_path: Path) -> None:
     """Analyzer rejects invalid `@target(impl=...)` and `@oracle(...)` specs early."""
     # 1. `@target(impl="python")` on a `...` stub is rejected
@@ -733,6 +770,7 @@ def double_plus_one(n: int) -> int:
     sync_out = capsys.readouterr().out
     assert "spec=python, impl=python (spec_mode=idiomatic)" in sync_out
     assert "impl:     python" in sync_out
+    assert "warning:" not in sync_out  # here the body is what is proved
     assert not (proj / "lean" / "Impl.lean").exists()
 
     manifest = load_manifest(proj)

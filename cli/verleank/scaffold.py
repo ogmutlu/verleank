@@ -70,9 +70,9 @@ from pyspec import ensures, requires, target
 
 @target
 @requires(lambda n: n >= 0, label="nonneg")
-@ensures(lambda n, r: r >= 0 and r * r <= n and n < (r + 1) * (r + 1), label="isqrt_bounds")
+@ensures(lambda n, res: res >= 0 and res * res <= n and n < (res + 1) * (res + 1), label="isqrt_bounds")
 def isqrt(n: int) -> int:
-    """Integer square root: largest non-negative integer `r` with `r^2 <= n < (r + 1)^2`."""
+    """Integer square root: largest non-negative integer `res` with `res^2 <= n < (res + 1)^2`."""
     ...
 '''
 
@@ -90,7 +90,7 @@ from pyspec import ensures, requires, target
 
 @target
 @requires(lambda n: n >= 0, label="nonneg")
-@ensures(lambda n, r: 2 * r == n * (n + 1), label="tri_sum_formula")
+@ensures(lambda n, res: 2 * res == n * (n + 1), label="tri_sum_formula")
 def tri_sum(n: int) -> int:
     """Sum of integers `0 + 1 + ... + n`."""
     total: int = 0

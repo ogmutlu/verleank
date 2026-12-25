@@ -193,8 +193,14 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             else (f" (safe Rust `{m.rust_crate_name}::{t.name}` via Charon + Aeneas)" if t.impl == "rust" else "")
         )
         print(f"    impl:     {t.impl}{impl_note}")
+        body_is_spec = (
+            m.spec_lang == "python" and t.impl != "python" and t.body == "executable" and t.contract == "none"
+        )
         reason_suffix = f" ({t.contract_reason})" if t.contract_reason else ""
-        print(f"    contract: {t.contract}{reason_suffix}")
+        if body_is_spec:
+            print("    contract: the body (the implementation must return the same result)")
+        else:
+            print(f"    contract: {t.contract}{reason_suffix}")
         if t.lean_only:
             print("    spec:     Lean-only target in locked lean/Spec.lean")
         elif m.is_extend:
@@ -203,11 +209,18 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             print(f"    hint:     {t.prop_tip}")
         if t.oracle is not None:
             ora_display = f"{t.oracle} (Python-only)"
+        elif body_is_spec:
+            ora_display = "the body"
         elif t.impl == "rust":
             ora_display = f"spec::{t.name}_spec" if t.body == "executable" else "none"
         else:
             ora_display = "self" if (t.body == "executable" and not t.lean_only) else "none"
         print(f"    oracle:   {ora_display}")
+        if m.spec_lang == "python" and t.impl != "python" and t.body == "executable" and t.source_has_post:
+            print(
+                f"    warning:  `{t.name}` has a body and `@ensures`. Nothing is proved about the body; it only helps "
+                f'with testing. Write `...` instead and move it to a function with `@oracle(for_="{t.name}")`.'
+            )
         print(f"    PBT plan: {_pbt_plan_line(t, m)}")
     for p in m.props:
         sig = " ".join(f"({n} : {ty})" for n, ty in p.lean_params)

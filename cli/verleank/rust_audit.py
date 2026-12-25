@@ -29,13 +29,11 @@ from verleank.aeneas import (
     AeneasError,
     AeneasToolchain,
     TranslationReport,
-    compare_translation,
     extract_decl_sources,
     lake_dep_path,
     make_stage_dir,
     render_aeneas_lake_manifest,
     render_aeneas_lakefile,
-    project_rust_bridge_lean,
     resolve_aeneas_toolchain,
     rust_crate_name,
     stage_aeneas_packages,
@@ -47,6 +45,7 @@ from verleank.audit import (
     AuditCheck,
     AuditReport,
     _count_lines,
+    find_speccore_symbols,
     lean_sandbox_check,
     lean_sandbox_failure,
 )
@@ -70,10 +69,10 @@ from verleank.rust_ffi import (
     rust_pyo3_module_name,
 )
 from verleank.rust_scaffold import (
-    check_translation_against_locks,
     rust_locked_relpaths,
     rust_namespace_for,
     rust_spec_equiv_obligations,
+    translation_drift,
 )
 from verleank.sandbox import SandboxError, is_within, make_agent_sandbox
 from verleank.scaffold import (
@@ -92,7 +91,6 @@ from verleank.scanner import (
 from verleank.time_spec import (
     check_timed_targets_complexity_policy,
     generate_timed_funs_lean,
-    render_time_m_lean,
 )
 
 _AUDIT_CHECK_FILE = "_verleankAuditCheck.lean"
@@ -122,6 +120,17 @@ def _populate_tcb(report: AuditReport, proj_dir: Path, manifest: ProjectManifest
         tcb_rels.append("rust/src/types.rs")
     tcb_rels.extend(["rust/Cargo.toml", "lean/Challenge.lean"])
     tcb.tcb_files = [(rel, _count_lines(proj_dir / rel)) for rel in tcb_rels]
+
+    def predicates(rel: str) -> list[str]:
+        path = proj_dir / rel
+        return find_speccore_symbols(path.read_text(encoding="utf-8")) if path.exists() else []
+
+    if spec_src == "python":
+        tcb.speccore_symbols_in_tcb = predicates("lean/GeneratedSpec.lean")
+    elif spec_src == "lean":
+        tcb.speccore_symbols_in_tcb = predicates("lean/Spec.lean")
+    if manifest.is_idiomatic or manifest.is_extend:
+        tcb.speccore_symbols_in_idiomatic = predicates("lean/Spec.lean")
     primary_label = "GeneratedSpec" if spec_src == "python" else f"{manifest.rust_namespace}.spec"
     if manifest.is_idiomatic:
         tcb.auditable_spec_file = ("lean/Spec.lean", _count_lines(proj_dir / "lean" / "Spec.lean"))
@@ -492,34 +501,7 @@ def audit_rust_project(
         translation = translate_rust_crate(
             rust_dir, None, ns, toolchain, timeout_s=timeout_s, sandbox=sandbox
         )
-        drift = compare_translation(translation, lean_dir / ns)
-        drift.extend(check_translation_against_locks(manifest, translation, locks))
-        if with_py:
-            spec_types = [
-                ty for t in manifest.targets for ty in (*(p for _, p in t.spec_lean_params), t.spec_lean_ret_type)
-            ]
-            expected_bridge = project_rust_bridge_lean(
-                (proj_dir / "spec" / "spec.py").read_text(encoding="utf-8"), spec_types, translation.rust_adts, ns
-            )
-            bridge_path = lean_dir / "RustBridge.lean"
-            if not bridge_path.exists() or bridge_path.read_text(encoding="utf-8") != expected_bridge:
-                drift.append(
-                    "`lean/RustBridge.lean` differs from the bridge derived from `spec/spec.py` and the Rust types "
-                    "(manual edit or stale output; run `verleank sync`)."
-                )
-        if manifest.has_time_bounds:
-            timed_targets = [t.name for t in manifest.targets if t.has_time_bound]
-            expected_tm = render_time_m_lean()
-            tm_path = lean_dir / "TimeM.lean"
-            if not tm_path.exists() or tm_path.read_text(encoding="utf-8") != expected_tm:
-                drift.append("`lean/TimeM.lean` differs from canonical generated `TimeM` module.")
-            expected_tf = generate_timed_funs_lean(translation, timed_targets)
-            tf_path = lean_dir / "TimedFuns.lean"
-            if not tf_path.exists() or tf_path.read_text(encoding="utf-8") != expected_tf:
-                drift.append(
-                    "`lean/TimedFuns.lean` differs from a fresh derivation of `Funs.lean` "
-                    "(manual edit or stale output; run `verleank translate`)."
-                )
+        drift = translation_drift(proj_dir, manifest, translation, locks)
         if drift:
             report.checks.append(
                 AuditCheck(

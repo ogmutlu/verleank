@@ -9,6 +9,7 @@ description = "Strict pure total immutable Python specification DSL, two-stage c
 requires-python = ">=3.11"
 dependencies = [
     "hypothesis>=6.100",
+    "numpy>=1.26",
     "pytest>=8.0",
     "ty>=1.0.0",
 ]

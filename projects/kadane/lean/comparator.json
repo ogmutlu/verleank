@@ -1,0 +1,21 @@
+{
+  "challenge_module": "Challenge",
+  "solution_module": "Proof",
+  "theorem_names": [
+    "SpecEquiv.max_subarray_pre_equiv",
+    "SpecEquiv.max_subarray_post_equiv",
+    "SpecEquiv.max_subarray_time_bound_equiv",
+    "max_subarray_correct",
+    "max_subarray_time_bound"
+  ],
+  "definition_names": [
+    "Spec.max_subarray_pre",
+    "Spec.max_subarray_post",
+    "Spec.max_subarray_time_bound"
+  ],
+  "permitted_axioms": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ]
+}

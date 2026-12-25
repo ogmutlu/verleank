@@ -608,9 +608,7 @@ def _other_sequence(rng: random.Random, value: list[Any]) -> Any:
 
 @pytest.mark.parametrize("lane", ["lean", "rust"])
 def test_wrappers_enforce_random_preconditions(tmp_path: Path, lane: str) -> None:
-    # The Rust wrapper passes a `list[int]` parameter as a NumPy array.
-    numpy = importlib.util.find_spec("numpy") is not None
-    types = [ty for ty in TYPES if lane == "lean" or (ty in _RUST_TYPES and (numpy or ty != "list[int]"))]
+    types = [ty for ty in TYPES if lane == "lean" or ty in _RUST_TYPES]
     rng = random.Random(7)
     contracts = _accepted(rng, types, "requires", 2, 400)
     source = PRELUDE + "".join(target for target, _ in contracts)
@@ -666,8 +664,6 @@ def test_wrappers_enforce_random_preconditions(tmp_path: Path, lane: str) -> Non
 )
 def test_wrapper_rejects_inexact_values(tmp_path: Path, lane: str, ty: str, requires: str, value: Any) -> None:
     """Overflowing integers and other sequence types must not make a false precondition pass."""
-    if lane == "rust" and ty == "list[int]":
-        pytest.importorskip("numpy")  # `uv run --with numpy pytest tests/test_contract_fuzz.py`
     params = [ty, "Pt"]
     source = PRELUDE + _target("f", params, "int", [f"@requires(lambda a0, a1: {requires})"])
     ffi, _ = _load_wrapper(tmp_path, lane, source, [("f", params)])

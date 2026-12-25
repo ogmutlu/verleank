@@ -213,7 +213,8 @@ Shape: TypeAlias = Circle | Mark | Empty     #     Circle { center: Point, radiu
   path so `rust/` stays dependency-free and `-F unsafe-code`. 1D C-contiguous NumPy arrays are borrowed
   zero-copy as `&[T]` and `Vec<T>` returns zero-copy via `into_pyarray`, while `dist/<pkg>_ffi.py`
   can check decidable `@requires` preconditions (`CHECK_REQUIRES = True`, off by default) and powers
-  `playground.py`.
+  `playground.py`. Before it builds, `ffi` translates `rust/` again and compares the result with `lean/<Crate>/`,
+  so Rust code that changed after the proof is refused (`--allow-unverified` skips this).
 - **Verified-optimization benchmarking (`verleank bench` & `verleank prompt --optimize`):** Benchmarks
   `dist/<pkg>_ffi.py` (showing wrapper vs. raw `_NATIVE` timings) against `pbt/bench.py` / `pbt/sut.py` /
   `@oracle`, checks output equivalence, saves verified baselines (`--save-baseline` / `--compare`),

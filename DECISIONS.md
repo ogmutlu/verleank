@@ -621,6 +621,28 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or design
   - Alternatives are multiplied out: `C(1 | 2, 3 | 4)` becomes four patterns.
   - **Known gaps (Lean does not compile, so nothing wrong can be proved):** those of ADR-049 about optionals whose type nothing determines; an `int` as the condition of an `if` when it comes from a loop over a literal list, `x if v else y for v in [1, 2]`, which the checker should reject with `E_BOOL_INT`; and, found by the new random bodies but older than this change, an index loop inside a loop over a literal list with a condition that is always true, `all(all(xs[i] <= a for i in range(len(xs))) for v in [b for b in [1, 2] if a >= a])` in a function body, where `grind` runs out of time (strict `xfail` test).
 
+## ADR-051: `verleank ffi` Refuses Files That Changed After the Proof
+* **Context:** `verleank ffi` built `lean/Proof.lean`, which is about the translation in `lean/<Crate>/`, but compiled the module from `rust/`. If the Rust code had changed since the last `verleank translate`, it built the new code and recorded it as verified. Only `verleank audit` noticed. Writing `projects/kadane` also showed that a Rust function named like its crate did not compile in the bridge, that NumPy was missing from the dependencies, and that the audit never listed `SpecCore` predicates for Rust projects.
+* **Decision:**
+  - `translation_drift` in `rust_scaffold.py` compares a fresh translation with the Lean files of the project. `ffi` and `audit` both use it, so they cannot disagree.
+  - `ffi` also checks the hashes of the locked files, for Lean and Rust. `--allow-unverified` skips both checks.
+  - If a target is named like its crate, the bridge uses `::crate_name::f` and `wrap_pyfunction!(crate::f, m)`. Every other bridge keeps its text, so recorded `dist/` hashes stay valid.
+  - `numpy` is a normal dependency: the wrapper of every Rust module with arrays imports it.
+  - The audit of a Rust project lists the `SpecCore` predicates in `GeneratedSpec.lean` and `Spec.lean`, as for Lean.
+* **Consequence:**
+  - `verleank ffi` on a Rust project needs Charon and Aeneas even if no type needs the bridge, and one more translation (a few seconds). `--allow-unverified` works without them.
+  - After a change in `rust/`: `verleank translate`, repair the proof, then `verleank ffi`.
+
+## ADR-052: A Body Next to `@ensures` Gets a Warning That Points to `@oracle`
+* **Context:** A `@target` with a body and `@ensures` looks as if the body were proved. For a Lean or Rust implementation the theorem is only about `@ensures`; the body was a test helper, and it was translated into `GeneratedSpec.lean`, which has to be trusted. `projects/kadane`, the README and the `tri_sum` tutorial were written like this, and `docs/spec_guide.md` recommended it. `@oracle` already does the same: `verleank pbt --python` checks its results against `@ensures`, and the compiled module is compared with it.
+* **Decision:**
+  - `verleank sync` prints a warning for a Python specification if a target with `impl` other than `python` has both an executable body and `@ensures`. It is not an error, so existing specifications keep working and their locks stay valid.
+  - No warning if the body has a meaning in the proof: with `impl="python"` it is the implementation, and without `@ensures` it is the specification.
+  - The guides use `...` with a separate `@oracle`. `projects/kadane` has no oracle: there, the slow version is easier to read than conditions, so it is a `@spec` function and `@ensures` requires the same result. A `@target` body without `@ensures` means the same and stays as a short form. A new decorator such as `@ensures(body)` was rejected, because this needs no new feature.
+* **Consequence:**
+  - The specifications in `examples/python/benchmarks` stay as they are. They have no `@target`, and the theorems in `examples/lean` say that the implementation equals the body.
+  - `verleank pbt --lean` compares `Impl` with the body of a target. For a target with `...`, it checks `@ensures` instead.
+
 <!-- Template for new entries:
 ## ADR-NNN: Short Title
 * **Context:** What problem, quirk, or trade-off came up?

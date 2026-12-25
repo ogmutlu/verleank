@@ -25,6 +25,7 @@ from verleank.aeneas import (
     AeneasToolchain,
     RustSignature,
     TranslationReport,
+    compare_translation,
     diff_locked_decls,
     extract_decl_sources,
     extract_locked_decl_hashes,
@@ -1718,6 +1719,45 @@ def check_translation_against_locks(
                 f"(expected `{manifest.rust_namespace}.{t.name}`)."
             )
     return errors
+
+
+def translation_drift(
+    proj_dir: Path, manifest: ProjectManifest, report: TranslationReport, locks: LockState | None
+) -> list[str]:
+    """Differences between a fresh translation of `rust/` and the Lean files that the proof is about.
+
+    Empty means that `lean/Proof.lean` talks about the Rust code as it is now. `verleank ffi` and
+    `verleank audit` both rely on this.
+    """
+    lean_dir = proj_dir / "lean"
+    ns = manifest.rust_namespace
+    drift = compare_translation(report, lean_dir / ns)
+    drift.extend(check_translation_against_locks(manifest, report, locks))
+    if manifest.spec_lang == "python":
+        spec_types = [
+            ty for t in manifest.targets for ty in (*(p for _, p in t.spec_lean_params), t.spec_lean_ret_type)
+        ]
+        expected_bridge = project_rust_bridge_lean(
+            (proj_dir / "spec" / "spec.py").read_text(encoding="utf-8"), spec_types, report.rust_adts, ns
+        )
+        bridge_path = lean_dir / "RustBridge.lean"
+        if not bridge_path.exists() or bridge_path.read_text(encoding="utf-8") != expected_bridge:
+            drift.append(
+                "`lean/RustBridge.lean` differs from the bridge derived from `spec/spec.py` and the Rust types "
+                "(manual edit or stale output; run `verleank sync`)."
+            )
+    if manifest.has_time_bounds:
+        tm_path = lean_dir / "TimeM.lean"
+        if not tm_path.exists() or tm_path.read_text(encoding="utf-8") != render_time_m_lean():
+            drift.append("`lean/TimeM.lean` differs from canonical generated `TimeM` module.")
+        expected_tf = generate_timed_funs_lean(report, [t.name for t in manifest.targets if t.has_time_bound])
+        tf_path = lean_dir / "TimedFuns.lean"
+        if not tf_path.exists() or tf_path.read_text(encoding="utf-8") != expected_tf:
+            drift.append(
+                "`lean/TimedFuns.lean` differs from a fresh derivation of `Funs.lean` "
+                "(manual edit or stale output; run `verleank translate`)."
+            )
+    return drift
 
 
 def translate_project(

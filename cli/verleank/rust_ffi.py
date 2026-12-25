@@ -426,7 +426,7 @@ def _render_adt_impl(adt: RustAdt, adts: RustAdts, crate: str) -> list[str]:
     return lines
 
 
-def _render_bridged_fn(t: TargetSpec, crate: str, translation: TranslationReport) -> list[str]:
+def _render_bridged_fn(t: TargetSpec, crate: str, root: str, translation: TranslationReport) -> list[str]:
     """A `#[pyfunction]` with at least one parameter or result that needs `Bridge`."""
     sig = translation.rust_signatures.get(f"{crate}::{t.name}")
     if sig is None or len(sig.modes) != len(t.params):
@@ -443,7 +443,7 @@ def _render_bridged_fn(t: TargetSpec, crate: str, translation: TranslationReport
         amp = "&" if mode == "ref" else ""
         if direct is None:
             params.append(f"{pname}: &Bound<'py, PyAny>")
-            body.append(f"    let _{pname}: {_rs_type(parse_rust_type(pty), crate)} = Bridge::from_py({pname}, _types)?;")
+            body.append(f"    let _{pname}: {_rs_type(parse_rust_type(pty), root)} = Bridge::from_py({pname}, _types)?;")
             args.append(f"{amp}_{pname}")
         elif direct.kind in ("slice", "vec"):
             params.append(f"{pname}: PyReadonlyArray1<'py, {direct.elem}>")
@@ -470,7 +470,7 @@ def _render_bridged_fn(t: TargetSpec, crate: str, translation: TranslationReport
         "#[pyfunction]",
         f"fn {t.name}<'py>({', '.join(params)}) -> PyResult<{ret_ty}> {{",
         *body,
-        f"    let _res = {crate}::{t.name}({', '.join(args)});",
+        f"    let _res = {root}::{t.name}({', '.join(args)});",
         f"    {result}",
         "}",
         "",
@@ -606,6 +606,11 @@ def generate_pyo3_lib_rs(
     mod_name = rust_pyo3_module_name(manifest)
     crate = manifest.rust_crate_name
     need_np = _uses_numpy(targets)
+    # `#[pyfunction]` also creates a module with the function's name. If the crate has the same name, only
+    # absolute paths tell them apart. Other crates keep the short paths, so their locked bridge stays the same.
+    same_name = any(t.name == crate for t in targets)
+    root = f"::{crate}" if same_name else crate
+    own = "crate::" if same_name else ""
 
     lines: list[str] = [
         "//! Auto-generated PyO3 + rust-numpy bridge for verified safe Rust (`verleank ffi`).",
@@ -625,11 +630,11 @@ def generate_pyo3_lib_rs(
         lines.extend(_BRIDGE_PRELUDE_RS.splitlines())
         lines.append("")
         for adt in bridge.adts:
-            lines.extend(_render_adt_impl(adt, translation.rust_adts, crate))
+            lines.extend(_render_adt_impl(adt, translation.rust_adts, root))
 
     for t in targets:
         if translation is not None and needs_type_bridge(t):
-            lines.extend(_render_bridged_fn(t, crate, translation))
+            lines.extend(_render_bridged_fn(t, crate, root, translation))
             continue
         parsed_params = [(pname, _parse_rust_ffi_type(pty)) for pname, pty in t.params]
         parsed_ret = _parse_rust_ffi_type(t.ret_type)
@@ -682,7 +687,7 @@ def generate_pyo3_lib_rs(
                 call_args.append(f"_{pname}_vec")
             else:
                 call_args.append(pname)
-        lines.append(f"    let _res = {crate}::{t.name}({', '.join(call_args)});")
+        lines.append(f"    let _res = {root}::{t.name}({', '.join(call_args)});")
         if parsed_ret.kind == "vec":
             lines.append("    Ok(_res.into_pyarray(py))")
         elif parsed_ret.kind == "opt_vec":
@@ -695,7 +700,7 @@ def generate_pyo3_lib_rs(
     lines.append("#[pymodule]")
     lines.append(f"fn {mod_name}(m: &Bound<'_, PyModule>) -> PyResult<()> {{")
     for t in targets:
-        lines.append(f"    m.add_function(wrap_pyfunction!({t.name}, m)?)?;")
+        lines.append(f"    m.add_function(wrap_pyfunction!({own}{t.name}, m)?)?;")
     lines.append("    Ok(())")
     lines.append("}")
     lines.append("")

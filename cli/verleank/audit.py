@@ -213,7 +213,7 @@ class AuditReport:
         return "\n".join(lines)
 
 
-def _find_speccore_symbols(text: str) -> list[str]:
+def find_speccore_symbols(text: str) -> list[str]:
     found: list[str] = []
     for sym in _SPECCORE_PREDICATES:
         if re.search(rf"\b{re.escape(sym)}\b", text):
@@ -636,11 +636,11 @@ def audit_project(
             tcb_files.append(("lean/GeneratedTypes.lean", _count_lines(types_path)))
         tcb_files.append(("lean/GeneratedSpec.lean", _count_lines(gen_path)))
         if gen_path.exists():
-            tcb.speccore_symbols_in_tcb = _find_speccore_symbols(gen_path.read_text(encoding="utf-8"))
+            tcb.speccore_symbols_in_tcb = find_speccore_symbols(gen_path.read_text(encoding="utf-8"))
     if manifest.uses_spec_lean:
         tcb_files.append(("lean/Spec.lean", _count_lines(sp_path)))
         if not manifest.uses_python_files and sp_path.exists():
-            tcb.speccore_symbols_in_tcb = _find_speccore_symbols(sp_path.read_text(encoding="utf-8"))
+            tcb.speccore_symbols_in_tcb = find_speccore_symbols(sp_path.read_text(encoding="utf-8"))
     if manifest.lock_impl and manifest.needs_lean_impl:
         tcb_files.append(("lean/Impl.lean", _count_lines(lean_dir / "Impl.lean")))
     tcb_files.append(("lean/Challenge.lean", _count_lines(lean_dir / "Challenge.lean")))
@@ -650,7 +650,7 @@ def audit_project(
     if manifest.is_idiomatic:
         tcb.auditable_spec_file = ("lean/Spec.lean", _count_lines(sp_path))
         if sp_path.exists():
-            tcb.speccore_symbols_in_idiomatic = _find_speccore_symbols(sp_path.read_text(encoding="utf-8"))
+            tcb.speccore_symbols_in_idiomatic = find_speccore_symbols(sp_path.read_text(encoding="utf-8"))
         tcb.spec_relations = [
             (t.name, "biconditional: Spec ↔ GeneratedSpec") for t in manifest.targets
         ]
@@ -659,7 +659,7 @@ def audit_project(
     elif manifest.is_extend:
         tcb.auditable_spec_file = ("lean/Spec.lean", _count_lines(sp_path))
         if sp_path.exists():
-            tcb.speccore_symbols_in_idiomatic = _find_speccore_symbols(sp_path.read_text(encoding="utf-8"))
+            tcb.speccore_symbols_in_idiomatic = find_speccore_symbols(sp_path.read_text(encoding="utf-8"))
         tcb.spec_relations = [
             (
                 t.name,

@@ -37,10 +37,12 @@ from verleank.manifest import (
     rust_ffi_source_hash,
     save_locks,
     sha256_file,
+    verify_locks,
 )
 from verleank.aeneas import AeneasError, TranslationReport, resolve_aeneas_toolchain, translate_rust_crate
 from verleank.pbt_runner import PBTSuiteOutcome, _python_env, python_runner_cmd, run_python_pbt
 from verleank.rust_ffi import build_rust_pyo3_library, needs_type_bridge
+from verleank.rust_scaffold import translation_drift
 from verleank.scaffold import (
     AUTOGEN_LEAN_HEADER,
     AUTOGEN_PY_HEADER,
@@ -517,6 +519,23 @@ def _run_rust_ffi_benchmarks(
     ]
 
 
+def _refuse_stale_proof(changes: Sequence[str]) -> None:
+    """Raise if files changed since the proof was written, so that it says nothing about the module."""
+    if changes:
+        raise FFIBuildError(
+            "Refusing to build a verified module, because the proof is not about the current files:\n"
+            + "\n".join(f"  - {c}" for c in changes)
+            + "\nUpdate the proof first, or pass `--allow-unverified` for early testing."
+        )
+
+
+def _load_locks_or_none(proj_dir: Path) -> LockState | None:
+    try:
+        return load_locks(proj_dir)
+    except FileNotFoundError:
+        return None
+
+
 def _build_rust_project_ffi(
     proj_dir: Path,
     manifest: ProjectManifest,
@@ -564,6 +583,25 @@ def _build_rust_project_ffi(
                 raise FFIBuildError(
                     f"Refusing to build Rust PyO3 FFI from unverified `{rel}` ({details})."
                 )
+
+    # The proof is about the Lean translation, but the module is compiled from `rust/`. A fresh translation
+    # shows that both are still the same code. It also knows the fields of the crate's structs and enums.
+    translation: TranslationReport | None = None
+    if not allow_unverified or any(needs_type_bridge(t) for t in ffi_targets):
+        try:
+            toolchain = resolve_aeneas_toolchain(None, manifest_aeneas_dir=manifest.aeneas_dir)
+            translation = translate_rust_crate(rust_dir, None, manifest.rust_namespace, toolchain)
+        except AeneasError as exc:
+            raise FFIBuildError(f"Translating the Rust crate for the Python FFI failed: {exc}") from exc
+
+    if not allow_unverified and translation is not None:
+        synced = _load_locks_or_none(proj_dir)
+        _refuse_stale_proof(
+            [
+                *(verify_locks(proj_dir, synced) if synced is not None else []),
+                *translation_drift(proj_dir, manifest, translation, synced),
+            ]
+        )
         lake_bin = shutil.which("lake")
         if lake_bin is None:
             raise FFIBuildError("`lake` executable not found on PATH.")
@@ -580,15 +618,6 @@ def _build_rust_project_ffi(
                 f"`lake build Proof` failed before Rust PyO3 FFI build:\n{proc.stdout}\n{proc.stderr}"
             )
 
-    translation: TranslationReport | None = None
-    if any(needs_type_bridge(t) for t in ffi_targets):
-        # Charon knows the fields of the crate's structs and enums; `verleank.toml` only has type names.
-        try:
-            toolchain = resolve_aeneas_toolchain(None, manifest_aeneas_dir=manifest.aeneas_dir)
-            translation = translate_rust_crate(rust_dir, None, manifest.rust_namespace, toolchain)
-        except AeneasError as exc:
-            raise FFIBuildError(f"Reading the Rust types for the Python FFI failed: {exc}") from exc
-
     built = build_rust_pyo3_library(
         proj_dir,
         manifest,
@@ -599,10 +628,7 @@ def _build_rust_project_ffi(
         native_cpu=native_cpu,
     )
 
-    try:
-        locks = load_locks(proj_dir)
-    except FileNotFoundError:
-        locks = LockState()
+    locks = _load_locks_or_none(proj_dir) or LockState()
     if allow_unverified:
         # Never mark an unverified exploratory build as verified in `locks.json`.
         locks.ffi_impl_sha256 = None
@@ -675,6 +701,8 @@ def build_project_ffi(
         impl_src = ""
 
     if not allow_unverified:
+        synced = _load_locks_or_none(proj_dir)
+        _refuse_stale_proof(verify_locks(proj_dir, synced) if synced is not None else [])
         if need_impl_file:
             violations = scan_banned_constructs(impl_src, "lean/Impl.lean")
             if violations:
@@ -727,10 +755,7 @@ def build_project_ffi(
 
     # Record verified implementation source hash and built FFI artifact hashes in locks.json
     # so `verleank audit` detects both stale and tampered FFI binaries/wrappers/exports.
-    try:
-        locks = load_locks(proj_dir)
-    except FileNotFoundError:
-        locks = LockState()
+    locks = _load_locks_or_none(proj_dir) or LockState()
     if allow_unverified:
         locks.ffi_impl_sha256 = None
         locks.ffi_artifacts = {}

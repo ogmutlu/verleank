@@ -11,11 +11,13 @@ import pytest
 
 from pyspec.ffi_gen import FFIBuildError
 from verleank.aeneas import AeneasError, resolve_aeneas_toolchain
-from verleank.audit import audit_project
+from verleank.audit import AuditReport, audit_project
 from verleank.ffi_cmd import build_project_ffi
 from verleank.manifest import ProjectManifest, TargetSpec
 from verleank.pbt import Counterexample, save_counterexamples
+from verleank.rust_audit import _populate_tcb
 from verleank.rust_ffi import (
+    build_rust_pyo3_library,
     generate_pyo3_cargo_toml,
     generate_pyo3_lib_rs,
     generate_rust_python_wrapper,
@@ -161,6 +163,49 @@ def test_pyo3_rejects_unsupported_custom_struct_type() -> None:
         generate_pyo3_lib_rs(m, m.targets)
 
 
+def test_rust_audit_names_the_speccore_predicates_it_trusts(tmp_path: Path) -> None:
+    lean = tmp_path / "lean"
+    lean.mkdir()
+    (lean / "GeneratedSpec.lean").write_text("def p := SpecCore.SumRange xs 0 1 = 0\n", encoding="utf-8")
+    (lean / "Spec.lean").write_text("def q := SpecCore.Sorted xs\n", encoding="utf-8")
+    report = AuditReport(project_name="numpy_verified", origin="python->rust")
+    _populate_tcb(report, tmp_path, _numpy_manifest())
+    assert report.tcb.speccore_symbols_in_tcb == ["SumRange"]
+    assert report.tcb.speccore_symbols_in_idiomatic == ["Sorted"]
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="Requires cargo")
+def test_pyo3_bridge_compiles_for_a_function_named_like_its_crate(tmp_path: Path) -> None:
+    m = ProjectManifest(
+        name="double",
+        spec_lang="lean",
+        impl_lang="rust",
+        rust_crate_name="double",
+        rust_namespace="Double",
+        targets=[
+            TargetSpec(
+                name="double",
+                body="stub",
+                contract="prop",
+                params=[("x", "u64")],
+                ret_type="u64",
+                lean_params=[("x", "U64")],
+                lean_ret_type="U64",
+                impl="rust",
+                ffi=True,
+            )
+        ],
+    )
+    src = tmp_path / "rust" / "src"
+    src.mkdir(parents=True)
+    (src / "lib.rs").write_text("pub fn double(x: u64) -> u64 { 2 * x }\n", encoding="utf-8")
+    (tmp_path / "rust" / "Cargo.toml").write_text(
+        '[package]\nname = "double"\nversion = "0.1.0"\nedition = "2021"\n', encoding="utf-8"
+    )
+    built = build_rust_pyo3_library(tmp_path, m, m.targets)
+    assert built.load_module().double(21) == 42
+
+
 @pytest.mark.skipif(not _has_e2e_toolchain(), reason="Requires cargo, lake, bwrap, and built Aeneas")
 def test_e2e_rust_pyo3_ffi_build_precondition_audit_and_tamper(tmp_path: Path) -> None:
     proj = tmp_path / "scalar_ffi_demo"
@@ -250,6 +295,21 @@ theorem inc_i64_correct (x : I64) (h_pre : GeneratedSpec.inc_i64_pre (RustBridge
     assert audit.passed, audit.format_text()
     cmap = {c.name: c for c in audit.checks}
     assert cmap["ffi_binary_integrity"].passed and not cmap["ffi_binary_integrity"].skipped
+
+    # Rust code or a specification that changed after the proof is never built as verified.
+    lib_rs = proj / "rust" / "src" / "lib.rs"
+    spec_py = proj / "spec" / "spec.py"
+    for path, old, new, reason in (
+        (lib_rs, "x + 1", "if x == 777 { 0 } else { x + 1 }", "ScalarFfiDemo/Funs.lean` differs"),
+        (spec_py, "x <= 1000", "x <= 2000", "Locked file modified: spec/spec.py"),
+    ):
+        mode, original = path.stat().st_mode, path.read_text(encoding="utf-8")
+        path.chmod(0o644)
+        path.write_text(original.replace(old, new), encoding="utf-8")
+        with pytest.raises(FFIBuildError, match=reason):
+            build_project_ffi(proj, run_pbt=False)
+        path.write_text(original, encoding="utf-8")
+        path.chmod(mode)
 
     # Tampering with generated PyO3 bridge must fail `verleank audit`.
     bridge_lib = proj / "dist" / "py_bridge" / "src" / "lib.rs"

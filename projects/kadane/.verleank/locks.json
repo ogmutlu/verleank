@@ -1,0 +1,12 @@
+{
+  "files": {
+    "lean/Challenge.lean": "207f0fe52d46e7dce94da9173e370562b9c95069297236a72c1156e21a394f7a",
+    "lean/GeneratedSpec.lean": "551e65136c811dedddc1f7af8c0d3c27e4885561a0a8057d2ef9227a0d882014",
+    "lean/RustBridge.lean": "3f1a12852787cb5e1c2a6512e3d5d3902f2fcfdabfac0934d924c1eae1b35db9",
+    "lean/TimeM.lean": "98012aed61fba876eae5468634b065cd772a58450d680f56f5583ed0e3bf2bb0",
+    "lean/comparator.json": "aaa9b9a100e2f35a97ad4614f750ae3f4389520abfffe83e38ae403109ca11d2",
+    "rust/Cargo.toml": "ea0933e386a6fd4ef1eb99c574edad8631fab18de1caed8a8422c112fde09388",
+    "rust/src/types.rs": "fa42ad6ef84461b9856c8a6a42dd7d3d89a8274241d883918bcd386bb5975d4d",
+    "spec/spec.py": "9477b8cc71777020731d14bf5585172f39d372a63f58bf92236b079d0e377481"
+  }
+}

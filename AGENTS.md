@@ -26,7 +26,7 @@ Read `STATUS.md` and `DECISIONS.md` before modifying any file. Every agent worki
   * Sync environment: `uv sync`
   * Static type check (`ty`, Stage 1 & repo-wide): `uv run ty check --error-on-warning core/python/pyspec cli/verleank scripts tests`
   * Unit, checker, PBT, round-trip, differential, FFI & CLI suite: `uv run pytest -v tests`
-  * After changing contract lowering or an FFI wrapper: `uv run --with numpy pytest tests/test_contract_fuzz.py` (random contracts: Python vs. Lean, and Python vs. the definition in `ContractProof.lean`; ADR-041, ADR-045)
+  * After changing contract lowering or an FFI wrapper: `uv run pytest tests/test_contract_fuzz.py` (random contracts: Python vs. Lean, and Python vs. the definition in `ContractProof.lean`; ADR-041, ADR-045)
   * Regenerate Lean specs & binary `FFI/Transpiler.lean` from `transpiler_core.py` & Python benchmarks: `uv run python scripts/generate_specs.py`
 * **Unified CLI & optional Rust + Aeneas frontend (`verleank init --spec {python,lean,rust} --impl {lean,rust,python} [--spec-mode {idiomatic,extend,direct}] [--lock-impl]`; Rust modules in `cli/verleank/{aeneas,rust_types,rust_scaffold,rust_audit,time_spec,rust_ffi,hunt,bench}.py`, never `core/`):**
   * Toolchain: a built Aeneas checkout on Lean `v4.36.0` (verified locally: sibling `../aeneas` @ `f23089f4`, Charon `0.1.336` at `<aeneas>/charon/bin/charon`), resolved via `--aeneas-dir` → `[rust].aeneas_dir` → `VERLEANK_AENEAS_DIR` / `AENEAS_HOME` → `aeneas` on `PATH` → sibling `../aeneas`. Never rebuild or modify the Aeneas checkout from `verleank`.
