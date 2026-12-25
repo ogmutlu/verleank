@@ -338,56 +338,59 @@ def dec_PyForm_go : Nat → FFI.Codec.Cursor → Option (TranspilerCore.PyForm �
       pure (TranspilerCore.PyForm.FNone, c)
     else if tag == 5 then
       let (f0, c) ← (dec_PyForm_go fuel) c
+      pure (TranspilerCore.PyForm.FSome f0, c)
+    else if tag == 6 then
+      let (f0, c) ← (dec_PyForm_go fuel) c
       let (f1, c) ← FFI.Codec.decString c
       pure (TranspilerCore.PyForm.FField f0 f1, c)
-    else if tag == 6 then
-      let (f0, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
-      pure (TranspilerCore.PyForm.FList f0, c)
     else if tag == 7 then
       let (f0, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
-      pure (TranspilerCore.PyForm.FTuple f0, c)
+      pure (TranspilerCore.PyForm.FList f0, c)
     else if tag == 8 then
+      let (f0, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
+      pure (TranspilerCore.PyForm.FTuple f0, c)
+    else if tag == 9 then
       let (f0, c) ← (dec_PyForm_go fuel) c
       let (f1, c) ← FFI.Codec.decInt c
       let (f2, c) ← FFI.Codec.decInt c
       pure (TranspilerCore.PyForm.FTupleGet f0 f1 f2, c)
-    else if tag == 9 then
+    else if tag == 10 then
       let (f0, c) ← FFI.Codec.decString c
       let (f1, c) ← (dec_PyForm_go fuel) c
       let (f2, c) ← (dec_PyForm_go fuel) c
       pure (TranspilerCore.PyForm.FCompare f0 f1 f2, c)
-    else if tag == 10 then
-      let (f0, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
-      pure (TranspilerCore.PyForm.FAnd f0, c)
     else if tag == 11 then
       let (f0, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
-      pure (TranspilerCore.PyForm.FOr f0, c)
+      pure (TranspilerCore.PyForm.FAnd f0, c)
     else if tag == 12 then
-      let (f0, c) ← (dec_PyForm_go fuel) c
-      pure (TranspilerCore.PyForm.FNot f0, c)
+      let (f0, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
+      pure (TranspilerCore.PyForm.FOr f0, c)
     else if tag == 13 then
       let (f0, c) ← (dec_PyForm_go fuel) c
-      let (f1, c) ← (dec_PyForm_go fuel) c
-      pure (TranspilerCore.PyForm.FImplies f0 f1, c)
+      pure (TranspilerCore.PyForm.FNot f0, c)
     else if tag == 14 then
       let (f0, c) ← (dec_PyForm_go fuel) c
       let (f1, c) ← (dec_PyForm_go fuel) c
-      pure (TranspilerCore.PyForm.FIff f0 f1, c)
+      pure (TranspilerCore.PyForm.FImplies f0 f1, c)
     else if tag == 15 then
+      let (f0, c) ← (dec_PyForm_go fuel) c
+      let (f1, c) ← (dec_PyForm_go fuel) c
+      pure (TranspilerCore.PyForm.FIff f0 f1, c)
+    else if tag == 16 then
       let (f0, c) ← (dec_PyForm_go fuel) c
       let (f1, c) ← (dec_PyForm_go fuel) c
       let (f2, c) ← (dec_PyForm_go fuel) c
       pure (TranspilerCore.PyForm.FIf f0 f1 f2, c)
-    else if tag == 16 then
+    else if tag == 17 then
       let (f0, c) ← FFI.Codec.decString c
       let (f1, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
       pure (TranspilerCore.PyForm.FTotal f0 f1, c)
-    else if tag == 17 then
+    else if tag == 18 then
       let (f0, c) ← FFI.Codec.decString c
       let (f1, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
       let (f2, c) ← FFI.Codec.decString c
       pure (TranspilerCore.PyForm.FCall f0 f1 f2, c)
-    else if tag == 18 then
+    else if tag == 19 then
       let (f0, c) ← FFI.Codec.decBool c
       let (f1, c) ← FFI.Codec.decString c
       let (f2, c) ← (dec_PyForm_go fuel) c
@@ -395,21 +398,21 @@ def dec_PyForm_go : Nat → FFI.Codec.Cursor → Option (TranspilerCore.PyForm �
       let (f4, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
       let (f5, c) ← (dec_PyForm_go fuel) c
       pure (TranspilerCore.PyForm.FRange f0 f1 f2 f3 f4 f5, c)
-    else if tag == 19 then
+    else if tag == 20 then
       let (f0, c) ← FFI.Codec.decBool c
       let (f1, c) ← FFI.Codec.decString c
       let (f2, c) ← (dec_PyForm_go fuel) c
       let (f3, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
       let (f4, c) ← (dec_PyForm_go fuel) c
       pure (TranspilerCore.PyForm.FEach f0 f1 f2 f3 f4, c)
-    else if tag == 20 then
+    else if tag == 21 then
       let (f0, c) ← dec_PyParam c
       let (f1, c) ← FFI.Codec.decBool c
       let (f2, c) ← (dec_PyForm_go fuel) c
       let (f3, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
       let (f4, c) ← (dec_PyForm_go fuel) c
       pure (TranspilerCore.PyForm.FComp f0 f1 f2 f3 f4, c)
-    else if tag == 21 then
+    else if tag == 22 then
       let (f0, c) ← FFI.Codec.decString c
       let (f1, c) ← (dec_PyForm_go fuel) c
       let (f2, c) ← (dec_PyForm_go fuel) c
@@ -417,16 +420,16 @@ def dec_PyForm_go : Nat → FFI.Codec.Cursor → Option (TranspilerCore.PyForm �
       let (f4, c) ← FFI.Codec.decString c
       let (f5, c) ← (dec_PyForm_go fuel) c
       pure (TranspilerCore.PyForm.FSpan f0 f1 f2 f3 f4 f5, c)
-    else if tag == 22 then
+    else if tag == 23 then
       let (f0, c) ← FFI.Codec.decBool c
       let (f1, c) ← (FFI.Codec.decArray dec_PyParam) c
       let (f2, c) ← (dec_PyForm_go fuel) c
       pure (TranspilerCore.PyForm.FQuant f0 f1 f2, c)
-    else if tag == 23 then
+    else if tag == 24 then
       let (f0, c) ← (dec_PyForm_go fuel) c
       let (f1, c) ← (FFI.Codec.decArray (dec_PyForm_go fuel)) c
       pure (TranspilerCore.PyForm.FMatch f0 f1, c)
-    else if tag == 24 then
+    else if tag == 25 then
       let (f0, c) ← dec_PyPattern c
       let (f1, c) ← (dec_PyForm_go fuel) c
       pure (TranspilerCore.PyForm.FArm f0 f1, c)

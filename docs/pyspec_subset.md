@@ -53,7 +53,7 @@ Any other top-level statement (`if`, `for`, `while`, `class` without `@dataclass
 | `str` | `String` | UTF-8 string (preserves embedded NUL bytes across FFI) |
 | `None` | `Unit` | Unit return type |
 | `list[T]` / `Sequence[T]` | `Array (T)` | Strictly immutable in `pyspec` |
-| `Optional[T]` / `T \| None` / `None \| T` | `Option (T)` | Only `T \| None` unions are allowed in type annotations, and `T` must not be optional itself |
+| `Optional[T]` / `T \| None` / `None \| T` | `Option (T)` | Only `T \| None` unions are allowed in type annotations, and `T` must not be optional itself. A plain value may be used where an optional is expected; it becomes `some` |
 | `tuple[T1, ..., Tn]` | `T1 × (T2 × ... × Tn)` | Right-nested Lean `Prod`; `tuple[T]` → `T × Unit`; empty `tuple[()]` → `Unit` |
 | Frozen `@dataclass(frozen=True)` `Rec` | `structure Rec` | Standalone record (`deriving Repr, DecidableEq, Inhabited` / `BEq`) |
 | `Sum: TypeAlias = V1 \| V2` | `inductive Sum` | Constructors `Sum.V1`, `Sum.V2` |
@@ -134,7 +134,7 @@ Only the following decorators from `pyspec` are accepted on non-oracle functions
   - `[elt for i in range(len(xs))]` automatically establishes bounds proof for `xs[i]`.
 
 ### 6.3 Allowed Builtins & Methods (Executable Code)
-- `len(xs)` → `(xs.size : Int)` (or `xs.length` for `str`)
+- `len(xs)` → `(xs.size : Int)`; for a `str`, `(String.length s : Int)`, which counts Unicode characters like Python
 - `min(a, b)`, `max(a, b)` (2-argument `int`). The one-argument forms are rejected (`E_PARTIAL`), because `max([])` raises: use `max_range(xs, 0, len(xs))` or `min_range(...)`, which return `None` for an empty list.
 - `abs(x)` → `(Int.natAbs x : Int)`
 - `all(p for x in xs if q)`, `any(p for i in range(lo, hi))` → one Lean loop that stops early; also `all([p for x in xs])` and `all(flags)` for a `list[bool]`. The values must be `bool` (`E_BOOL_INT` / `E_TYPE`). A recursive function may call itself on the elements if `match` binds the list: `case Tree(v, kids): return all(ok(k) for k in kids)`.

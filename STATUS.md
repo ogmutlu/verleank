@@ -487,6 +487,15 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 - **Do not run tests of `tests/test_rust_aeneas.py` in parallel, and do not kill them:** `test_e2e_lean_spec_full_lifecycle` fails while another audit has a `_bwrap_stage_verleank_*` folder in `aeneas/backends/lean/.lake`, and a killed audit leaves its folder behind.
 - **Verification (2026-12-25):** `uv run pytest tests` (run in parallel groups): 418 passed, 3 skipped (need NumPy; they pass with `--with numpy`), 13 xfailed; `test_e2e_lean_spec_full_lifecycle` failed in the parallel run for the reason above and passed when run alone. `ty check --error-on-warning`: passed. `./scripts/verify_lean.sh`: exit 0. `verleank audit`: PASS for `sat_solver`, `yaml_verified_lean` and `yaml_dump_verified`.
 
+## Optionals and String Lengths in Contracts (ADR-049 — COMPLETE)
+
+- [x] **`len(s)` for a `str`** compiles in contracts and in function bodies.
+- [x] **Plain values where an optional is expected** compile in contracts: `res == -a`, `a if c else None`, `[a, None]`, `a in xs`, `xs + [a]`, `Box(-a, 1)`, `res == (a > 0)` for `bool | None`.
+- [x] `ContractProof.lean` covers both (`FSome`, `str_len`). `#print axioms` on `lower_form_sound`, `contract_sound` and `lower_logic_decl_sound`: `[propext, Classical.choice, Quot.sound]`.
+- [x] The random contracts contain these forms. Six of the thirteen `xfail` tests are gone.
+- **Known issue:** seven contract forms still pass the checker but produce Lean that does not compile.
+- **Verification (2026-12-25):** `pytest` over all of `tests` in parallel groups: 418 passed, 3 skipped (need NumPy; they pass with `--with numpy`), 7 xfailed. `ty check --error-on-warning`: passed. `./scripts/verify_lean.sh`: exit 0. `verleank audit`: PASS for all six projects. Generated Lean is byte-identical for every existing spec.
+
 ## Concrete Starting Task for Next Session
 
 1. Optional: `verleank eval` (batch runner over Verina / AlgoVeri), a verified `np.unpackbits`, and printing the spec fingerprint during `verleank sync`.

@@ -655,6 +655,13 @@ class FNone:
 
 
 @dataclass(frozen=True)
+class FSome:
+    """A value that is not `None`, where Lean expects an `Option`."""
+
+    item: PyForm
+
+
+@dataclass(frozen=True)
 class FField:
     base: PyForm
     attr: str
@@ -812,6 +819,7 @@ PyForm: TypeAlias = (
     | FBool
     | FStr
     | FNone
+    | FSome
     | FField
     | FList
     | FTuple
@@ -1390,6 +1398,8 @@ def lower_total(name: str, args: list[LogicExpr]) -> LogicExpr:
         return LogicCall("Int.fmod", args)
     if name == "to_nat":
         return LogicCall("Int.toNat", args)
+    if name == "str_len":
+        return LogicOp("int_cast", [LogicCall("String.length", args)])
     if name == "str":
         return LogicCall("toString", args)
     if name == "min" or name == "max":
@@ -1451,6 +1461,11 @@ def lower_form(f: PyForm, prop: bool) -> LogicExpr:
             return LogicStr(s)
         case FNone():
             return LogicOp("none", [])
+        case FSome(item):
+            return LogicOp(
+                "some",
+                [LogicCall("decide", [lower_form(item, False)]) if is_prop_form(item) else lower_form(item, False)],
+            )
         case FField(base, attr):
             return LogicOp("field", [lower_form(base, False), LogicName(attr)])
         case FList(items):

@@ -52,6 +52,7 @@ from pyspec.transpiler_core import (
     FOr,
     FQuant,
     FRange,
+    FSome,
     FSpan,
     FStr,
     FTotal,
@@ -251,6 +252,45 @@ def _tuple_field(ty: PyType | None, index: int, arity: int) -> PyType | None:
     if index == arity - 1 and arity > 1:
         return ty
     return ty.left if isinstance(ty, PTPair) else None
+
+
+def _common_type(a: PyType | None, b: PyType | None) -> PyType | None:
+    """The type that two compared values have in common: a value and `None` make an optional."""
+    match a, b:
+        case None, _:
+            return b
+        case _, None:
+            return a
+        case PTUnit(), PTUnit():
+            return a
+        case (PTUnit(), PTOption() as opt) | (PTOption() as opt, PTUnit()):
+            return opt
+        case (PTUnit(), other) | (other, PTUnit()):
+            return PTOption(other)
+        case (PTOption(x), PTOption(y)) | (PTOption(x), y) | (x, PTOption(y)):
+            return PTOption(_common_type(x, y) or x)
+        case PTList(x), PTList(y):
+            return PTList(_common_type(x, y) or x)
+        case PTPair(x1, x2), PTPair(y1, y2):
+            return PTPair(_common_type(x1, y1) or x1, _common_type(x2, y2) or x2)
+    return a
+
+
+def _operand(term: PyForm) -> PyForm:
+    """Leave out `some` where Lean adds it by itself, so that the translation of older specs stays the same.
+
+    `term` is an operand of `=` or an argument. Lean cannot add `some` to a negation or a `Prop`. It converts the
+    later elements of a list, and the second branch of an `if`, to the type of the first."""
+    match term:
+        case FSome(FTotal("neg", _)):
+            return term
+        case FSome(item) if not is_prop_form(item):
+            return item
+        case FIf(test, yes, no) if not isinstance(yes, FSome):
+            return FIf(test, _operand(yes), _operand(no))
+        case FList([first, *rest]) if not isinstance(first, FSome):
+            return FList([first, *map(_operand, rest)])
+    return term
 
 
 def _int_literal(expr: ast.expr) -> int | None:
@@ -536,9 +576,10 @@ class _Adapter:
             case ast.Name(id=name):
                 return self.locals.get(name, self.globals.get(name))
             case ast.List(elts=items):
-                if items:
-                    elem = self._type_of(items[0])
-                    return PTList(elem) if elem is not None else None
+                elem = None
+                for item in items:
+                    elem = _common_type(elem, self._type_of(item))
+                return PTList(elem) if elem is not None else None
             case ast.ListComp(elt=elt, generators=[gen]) if isinstance(gen.target, ast.Name):
                 is_range = (
                     isinstance(gen.iter, ast.Call)
@@ -577,24 +618,15 @@ class _Adapter:
                         return _tuple_field(ty, const, arity)
             case ast.BinOp(left=left, op=op, right=right):
                 if isinstance(op, ast.Add):
-                    return self._type_of(left) or self._type_of(right)
+                    left_ty, right_ty = self._type_of(left), self._type_of(right)
+                    return _common_type(left_ty, right_ty) if isinstance(left_ty, PTList) else left_ty or right_ty
                 return PTInt()
             case ast.UnaryOp(op=op):
                 return PTBool() if isinstance(op, ast.Not) else PTInt()
             case ast.BoolOp() | ast.Compare():
                 return PTBool()
             case ast.IfExp(body=yes, orelse=no):
-                ty_yes = self._type_of(yes)
-                ty_no = self._type_of(no)
-                if isinstance(ty_yes, PTOption):
-                    return ty_yes
-                if isinstance(ty_no, PTOption):
-                    return ty_no
-                if isinstance(yes, ast.Constant) and yes.value is None and ty_no is not None:
-                    return PTOption(ty_no)
-                if isinstance(no, ast.Constant) and no.value is None and ty_yes is not None:
-                    return PTOption(ty_yes)
-                return ty_yes or ty_no
+                return _common_type(self._type_of(yes), self._type_of(no))
             case ast.Call(func=ast.Attribute(value=base, attr="copy")):
                 return self._type_of(base)
             case ast.Call(func=ast.Name(id=name), args=args):
@@ -882,6 +914,8 @@ class _Adapter:
                 if keywords:
                     raise LowerError(f"Keyword arguments to {name!r} are outside the verified backend.")
                 if name == "len" and len(args) == 1:
+                    if isinstance(self._type_of(args[0]), PTStr):
+                        return PEAscribe(PECall("String.length", [self.expr(args[0])]), PTInt())
                     return PELen(self.expr(args[0]))
                 if name == "safe_div" and len(args) == 2:
                     return PEApply(PrimSafeDiv(), [self.expr(args[0]), self.expr(args[1])])
@@ -1305,9 +1339,9 @@ class _Adapter:
         finally:
             self.locals = saved
 
-    def _logic_value(self, expr: ast.expr, rename: dict[str, str]) -> PyForm:
+    def _logic_value(self, expr: ast.expr, rename: dict[str, str], expected: PyType | None = None) -> PyForm:
         """Lower a tuple or list element, or a comprehension's condition; `lower_form` wraps a `Prop` in `decide`."""
-        term = self._logic(expr, rename)
+        term = self._logic(expr, rename, expected)
         if not is_prop_form(term):
             return term
         for node in ast.walk(expr):
@@ -1372,19 +1406,24 @@ class _Adapter:
         return FEach(every, var.name, self._logic(items, rename), guards, body)
 
     def _logic_call(
-        self, name: str, args: list[ast.expr], keywords: list[ast.keyword], rename: dict[str, str]
+        self,
+        name: str,
+        args: list[ast.expr],
+        keywords: list[ast.keyword],
+        rename: dict[str, str],
+        expected: PyType | None = None,
     ) -> PyForm:
         if name in self.classes:
             fields = self._fields(name)
             by_name = {kw.arg: kw.value for kw in keywords}
             if len(args) > len(fields) or set(by_name) - {n for n, _, _ in fields[len(args) :]}:
                 raise LowerError(f"Invalid record construction in a formula for {name!r}.")
-            values = [self._logic(arg, rename) for arg in args]
-            for field, _, default in fields[len(args) :]:
+            values = [_operand(self._logic(arg, rename, ty)) for arg, (_, ty, _) in zip(args, fields, strict=False)]
+            for field, ty, default in fields[len(args) :]:
                 arg = by_name.get(field, default)
                 if arg is None:
                     raise LowerError(f"Missing field {field!r} in a formula.")
-                values.append(self._logic(arg, rename))
+                values.append(_operand(self._logic(arg, rename, ty)))
             return FCall(self._ctor_name(name), values, "value")
         if keywords:
             raise LowerError(f"Keyword arguments to {name!r} are unsupported inside a formula.")
@@ -1402,7 +1441,16 @@ class _Adapter:
         if _TOTAL_CALLS.get(name) == len(args):
             if name == "get_opt":
                 self._check_get_opt(args[0])
-            return FTotal(name, [self._logic(arg, rename) for arg in args])
+            items_ty = self._type_of(args[0])
+            if name == "len" and isinstance(items_ty, PTStr):
+                return FTotal("str_len", [self._logic(args[0], rename)])
+            types: list[PyType | None] = [None] * len(args)
+            if name == "slice_list":
+                types[0] = expected
+            if name == "get_or" and isinstance(items_ty, PTList):
+                types[2] = items_ty.elem
+            values = [self._logic(arg, rename, ty) for arg, ty in zip(args, types, strict=True)]
+            return FTotal(name, [*values[:2], *map(_operand, values[2:])])
         if name == "str" and len(args) == 1:
             term = self._logic(args[0], rename)
             if isinstance(self._type_of(args[0]), PTBool):
@@ -1439,9 +1487,26 @@ class _Adapter:
             # so `max(xs) == max(ys)` compared two functions instead of the largest elements.
             raise LowerError(f"Unknown function {name!r} with {len(args)} argument(s) inside a formula.")
         target = self._target_name(name) if name in self.functions else rename.get(name, name)
-        return FCall(target, [self._logic(arg, rename) for arg in args], "bool" if returns_bool else "value")
+        params: list[PyType | None] = [None] * len(args)
+        if name in self.functions:
+            fn = self.functions[name]
+            declared = [lower_type_ast(p.annotation) for p in fn.args.posonlyargs + fn.args.args]
+            if len(declared) == len(args):
+                params = [*declared]
+        values = [_operand(self._logic(arg, rename, ty)) for arg, ty in zip(args, params, strict=True)]
+        return FCall(target, values, "bool" if returns_bool else "value")
 
-    def _logic(self, expr: ast.expr, rename: dict[str, str]) -> PyForm:
+    def _logic(self, expr: ast.expr, rename: dict[str, str], expected: PyType | None = None) -> PyForm:
+        """Lower an expression of a contract. `expected` is the type that its context asks for, if known: Lean
+        does not always turn a value into an optional by itself, so such a value becomes `some`."""
+        if (
+            isinstance(expected, PTOption)
+            and not isinstance(expr, ast.IfExp)
+            and not isinstance(self._type_of(expr), (PTOption, PTUnit, type(None)))
+        ):
+            return FSome(self._logic_value(expr, rename, expected.elem))
+        if isinstance(expr, (ast.List, ast.ListComp, ast.IfExp)):
+            expected = _common_type(self._type_of(expr), expected)
         match expr:
             case ast.Constant(value=value):
                 if isinstance(value, bool):
@@ -1457,20 +1522,26 @@ class _Adapter:
             case ast.Attribute(value=base, attr=attr):
                 return FField(self._logic(base, rename), attr)
             case ast.List(elts=items):
-                return FList([self._logic_value(item, rename) for item in items])
-            case ast.ListComp():
-                var, typed, guards, body = self._logic_loop(expr, rename, self._logic_value)
+                elem = expected.elem if isinstance(expected, PTList) else None
+                return FList([self._logic_value(item, rename, elem) for item in items])
+            case ast.ListComp(elt=elt):
+                elem = expected.elem if isinstance(expected, PTList) else None
+                var, typed, guards, body = self._logic_loop(
+                    expr, rename, lambda e, names: self._logic_value(e, names, elem if e is elt else None)
+                )
                 bounds = self._logic_range(expr.generators[0].iter, rename)
                 items = FTotal("range", bounds) if bounds else self._logic(expr.generators[0].iter, rename)
                 return FComp(var, typed, items, guards, body)
             case ast.Tuple(elts=items):
-                return FTuple([self._logic_value(item, rename) for item in items])
+                types = [_tuple_field(expected, i, len(items)) for i in range(len(items))]
+                return FTuple([self._logic_value(item, rename, ty) for item, ty in zip(items, types, strict=True)])
             case ast.Compare(left=left, ops=ops, comparators=rights):
+                if len(ops) == 1:
+                    return self._logic_comparison(ops[0], left, rights[0], rename)
                 terms = [self._logic(term, rename) for term in (left, *rights)]
-                links: list[PyForm] = [
-                    FCompare(_LOGIC_COMPARE[type(op)], a, b) for op, (a, b) in zip(ops, pairwise(terms), strict=True)
-                ]
-                return links[0] if len(links) == 1 else FAnd(links)
+                return FAnd(
+                    [FCompare(_LOGIC_COMPARE[type(op)], a, b) for op, (a, b) in zip(ops, pairwise(terms), strict=True)]
+                )
             case ast.BoolOp(op=op, values=values):
                 items = [self._logic(v, rename) for v in values]
                 return FAnd(items) if isinstance(op, ast.And) else FOr(items)
@@ -1479,10 +1550,13 @@ class _Adapter:
                 return FAnd(items) if isinstance(expr.op, ast.BitAnd) else FOr(items)
             case ast.BinOp(op=ast.Add() | ast.Sub() | ast.Mult() as op, left=left, right=right):
                 name = "sub" if isinstance(op, ast.Sub) else "mul"
+                whole: PyType | None = None
                 if isinstance(op, ast.Add):
-                    cat = any(isinstance(self._type_of(a), (PTStr, PTList)) for a in (left, right))
+                    types = [self._type_of(left), self._type_of(right)]
+                    cat = any(isinstance(ty, (PTStr, PTList)) for ty in types)
                     name = "concat" if cat else "add"
-                return FTotal(name, [self._logic(left, rename), self._logic(right, rename)])
+                    whole = _common_type(_common_type(*types), expected) if cat else None
+                return FTotal(name, [self._logic(left, rename, whole), self._logic(right, rename, whole)])
             case ast.UnaryOp(op=ast.Not() | ast.Invert(), operand=value):
                 return FNot(self._logic(value, rename))
             case ast.UnaryOp(op=ast.USub(), operand=value):
@@ -1490,7 +1564,9 @@ class _Adapter:
             case ast.UnaryOp(op=ast.UAdd(), operand=value):
                 return self._logic(value, rename)
             case ast.IfExp(test=test, body=yes, orelse=no):
-                return FIf(self._logic(test, rename), self._logic(yes, rename), self._logic(no, rename))
+                return FIf(
+                    self._logic(test, rename), self._logic(yes, rename, expected), self._logic(no, rename, expected)
+                )
             case ast.Subscript(value=items, slice=index):
                 if isinstance(index, ast.Slice):
                     raise LowerError("Raw slicing is banned inside a formula; use slice_list(xs, lo, hi).")
@@ -1511,10 +1587,23 @@ class _Adapter:
                     "forall_in_range or exists_in_range."
                 )
             case ast.Call(func=ast.Attribute(value=base, attr="copy"), args=[], keywords=[]):
-                return self._logic(base, rename)
+                return self._logic(base, rename, expected)
             case ast.Call(func=ast.Name(id=name), args=args, keywords=keywords):
-                return self._logic_call(name, args, keywords, rename)
+                return self._logic_call(name, args, keywords, rename, expected)
         raise LowerError(f"Unsupported syntax inside a formula{_where(expr)}")
+
+    def _logic_comparison(self, op: ast.cmpop, left: ast.expr, right: ast.expr, rename: dict[str, str]) -> PyForm:
+        """`left op right`. If only one side is optional, or contains optionals, the other side is adapted to it."""
+        kind = _LOGIC_COMPARE[type(op)]
+        left_ty, right_ty = self._type_of(left), self._type_of(right)
+        if kind in {"mem", "not_mem"}:
+            items_ty = _common_type(PTList(left_ty) if left_ty is not None else None, right_ty)
+            elem = items_ty.elem if isinstance(items_ty, PTList) else None
+            return FCompare(kind, self._logic(left, rename, elem), self._logic(right, rename, items_ty))
+        both = _common_type(left_ty, right_ty) if kind in {"eq", "ne"} else None
+        a, b = self._logic(left, rename, both), self._logic(right, rename, both)
+        # One side has to tell Lean the type, as in `[None, x] == [None, y]`.
+        return FCompare(kind, _operand(a), b if _operand(a) != a else _operand(b))
 
     def _logic_body(self, body: list[ast.stmt]) -> PyForm:
         suite = [

@@ -192,7 +192,9 @@ def test_random_function_bodies_mean_the_same_in_lean(tmp_path: Path, seed: int)
     path = tmp_path / "bodies.py"
     path.write_text(source, encoding="utf-8")
     spec = _load(f"_bodies_{seed}", path)
-    lean = [transpile_source(source, namespace="Fuzz").rsplit("\nend Fuzz", 1)[0], _DECIDABLE]
+    # `ty` infers too narrow a type for a few random bodies, such as `([Dot(1)] if c else [Nil()]) + [Dot(2)]`.
+    generated = transpile_source(source, namespace="Fuzz", run_stage1=False)
+    lean = [generated.rsplit("\nend Fuzz", 1)[0], _DECIDABLE]
     for i, (_, contract) in enumerate(bodies):
         *types, ret = contract.params.values()
         checks: list[str] = []
@@ -219,17 +221,11 @@ def test_random_function_bodies_mean_the_same_in_lean(tmp_path: Path, seed: int)
 @pytest.mark.parametrize(
     ("params", "ret", "ensures"),
     [
-        pytest.param(["str"], "int", "res == len(a0)", id="string-length"),
-        pytest.param(["int"], "int | None", "res == -a0", id="optional-equals-negation"),
         pytest.param(["int", "list[bool]"], "bool", "res == ((a0 > 0) in a1)", id="comparison-in-bool-list"),
         pytest.param(["int", "Shape"], "Pt", "res == Pt(a0, a1 == Nil())", id="union-equality-as-argument"),
         pytest.param(["int", "Shape"], "int", "res == (a0 if a1 == Nil() else 0)", id="union-equality-as-condition"),
-        pytest.param(["int"], "Pt", "res == Pt(a0, any(v is None for v in [None, a0]))", id="loop-over-optionals-as-argument"),
-        pytest.param(["int"], "int | None", "res == (a0 if a0 > 0 else None)", id="conditional-none-last"),
         pytest.param(["bool", "Shape"], "bool", "iff(res, a0 if a0 else holds(a1, 0))", id="conditional-prop-last"),
         pytest.param(["int", "list[bool]"], "int", "res == count_p(lambda v: v and a0 > 0, a1, 0, 3)", id="count-bools"),
-        pytest.param(["int"], "list[int | None]", "res == [a0, None]", id="int-in-optional-list-literal"),
-        pytest.param(["int", "list[int | None]"], "bool", "iff(res, a0 in a1)", id="int-in-optional-list"),
         pytest.param(["Pt"], "bool", "res == one_or_two(a0)", id="nested-pattern-alternatives"),
         pytest.param(
             ["list[int]", "list[Pt]"],
@@ -415,6 +411,15 @@ def test_contract_proof_describes_every_total_function(tmp_path: Path) -> None:
         (["list[int]", "int", "int"], "int", "get_or(a0, a1, a2)", ranges),
         (["list[int]", "int"], "int | None", "get_opt(a0, a1)", [([5, -6, 7], i) for i in range(-4, 5)]),
         (["list[int]"], "int", "len(a0)", [([0] * n,) for n in range(4)]),
+        (["str"], "int", "len(a0)", [("",), ("né",), ("a\nb",), ("𝒜",)]),
+        (["int"], "int | None", "(-a0)", [(i,) for i in ints]),
+        (["int"], "int | None", "(a0 if a0 > 0 else None)", [(i,) for i in ints]),
+        (["int"], "bool | None", "(a0 > 0)", [(i,) for i in ints]),
+        (["int"], "tuple[int, int | None]", "(a0, a0)", [(i,) for i in ints]),
+        (["int"], "list[int | None]", "[a0, None]", [(i,) for i in ints]),
+        (["int"], "list[int | None]", "[None if i > 1 else -i for i in range(a0)]", [(i,) for i in ints]),
+        (["int", "list[int | None]"], "bool", "a0 in a1", [(i, [None, 2]) for i in ints]),
+        (["int", "list[int | None]"], "list[int | None]", "a1 + [a0]", [(i, [None, 2]) for i in ints]),
         (["int", "int"], "list[int]", "[i for i in range(a0, a1)]", pairs),
         (["int", "int"], "list[bool]", "[i != a0 for i in range(a1) if i > 0 if i < 3]", pairs),
         (["list[int]", "list[int]"], "list[int]", "a0 + a1", [([1, 2], [3]), ([], [1]), ([1], [])]),

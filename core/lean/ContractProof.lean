@@ -14,12 +14,12 @@ meaning and proves that they agree:
 * `lower_form_sound`: if Python evaluates a contract to `v`, the Lean formula also means `v`.
 * `contract_sound`: hence a Lean `_pre` / `_post` holds exactly when the Python contract is `True`.
 
-An optional value is written the way Python sees it: the value itself, or `vNone`. Lean's `some`, and the
-coercion that inserts it, do not appear. That is only faithful without optionals inside optionals, which the
-checker and `ast_lower.py` reject.
+An optional value is written the way Python sees it: the value itself, or `vNone`. Lean's `some` therefore
+returns its argument, and the coercion that inserts it does not appear. That is only faithful without optionals
+inside optionals, which the checker and `ast_lower.py` reject; `some none` means nothing here.
 
 Not covered (`evalForm` is `none`): a named function as the predicate of `count_p`, `forall_in_range` and
-`exists_in_range`; `len` of a string.
+`exists_in_range`.
 
 Assumed, and covered by tests only: parsing, name and `+` resolution (`ast_lower.py`), printing
 (`lean_printer.py`), Lean's elaboration of the printed text, and that a `SpecCore` predicate without a
@@ -191,6 +191,7 @@ def pyTotal (name : String) (args : List Val) : Option Val :=
     else none
   | [.vArray xs] => if name = "len" then some (.vInt xs.size) else none
   | [.vNone] => if name = "option_int" then some .vNone else none
+  | [.vStr s] => if name = "str_len" then some (.vInt s.length) else none
   | [.vInt a, .vInt b] =>
     if name = "add" then some (.vInt (a + b))
     else if name = "sub" then some (.vInt (a - b))
@@ -226,7 +227,7 @@ def higherOrder : List String :=
 
 /-- Lean names with a fixed meaning. The checker does not let a function or variable reuse them. -/
 def leanBuiltins : List String :=
-  ["decide", "Int.fdiv", "Int.fmod", "Int.toNat", "Int.natAbs", "toString", "min", "max"] ++ higherOrder
+  ["decide", "Int.fdiv", "Int.fmod", "Int.toNat", "Int.natAbs", "toString", "String.length", "min", "max"] ++ higherOrder
 
 def isBool : Val → Bool
   | .vBool _ => true
@@ -309,7 +310,7 @@ def mentions (x : String) (f : PyForm) : Bool :=
   | .FField b _ => mentions x b
   | .FList items | .FTuple items | .FAnd items | .FOr items | .FTotal _ items | .FCall _ items _ =>
     (items.attach.map fun ⟨i, _⟩ => mentions x i).toList.any id
-  | .FTupleGet b _ _ | .FNot b => mentions x b
+  | .FTupleGet b _ _ | .FNot b | .FSome b => mentions x b
   | .FCompare _ l r | .FImplies l r | .FIff l r => mentions x l || mentions x r
   | .FIf t y n => mentions x t || mentions x y || mentions x n
   | .FRange _ v lo hi guards body =>
@@ -346,6 +347,10 @@ def evalWith (quant : Bool → Array PyParam → (List Val → Option Val) → O
   | .FBool b => some (.vBool b)
   | .FStr s => some (.vStr s)
   | .FNone => some .vNone
+  | .FSome item =>
+    match evalWith quant M env item with
+    | some .vNone => none
+    | r => r
   | .FField base attr => (evalWith quant M env base).map (M.field attr)
   | .FList items =>
     (strict (items.attach.map fun ⟨i, _⟩ => evalWith quant M env i).toList).map fun vs => .vArray vs.toArray
@@ -494,6 +499,7 @@ noncomputable def leanIf (M : Model) : List Val → Val
 noncomputable def leanOp (M : Model) (kind : String) (args : List Val) : Val :=
   match kind with
   | "none" => .vNone
+  | "some" => flatten M (evalPrimitive .PrimSome args.toArray)
   | "array" => .vArray args.toArray
   | "tuple" => .vTuple args.toArray
   | "tuple_get" => tupleGet M args
@@ -556,6 +562,7 @@ noncomputable def leanCall (M : Model) (name : String) (args : List Val) (fns : 
   | "Int.toNat" => single M (onInt M fun a => .vInt a.toNat) args
   | "Int.natAbs" => single M (onInt M fun a => .vInt a.natAbs) args
   | "toString" => single M (onInt M fun a => .vStr (toString a)) args
+  | "String.length" => single M (fun | .vStr s => .vInt s.length | _ => M.junk) args
   | "min" => onInts M (fun a b => .vInt (min a b)) args
   | "max" => onInts M (fun a b => .vInt (max a b)) args
   | "SpecCore.CountP" => leanCount M args fns
@@ -596,8 +603,8 @@ noncomputable def meaning (M : Model) (env : Env) (e : LogicExpr) : Val :=
       match args.toList, (args.attach.map fun ⟨a, _⟩ => meaning M env a).toList with
       | [_, .LogicName attr], [v, _] => M.field attr v
       | _, _ => M.junk
-    -- Lean does not turn a `Prop` into a `Bool` inside a tuple or an array.
-    else if (kind = "tuple" ∨ kind = "array") ∧ args.toList.any isProp then M.junk
+    -- Lean does not turn a `Prop` into a `Bool` inside a tuple, an array or `some`.
+    else if kind ∈ ["tuple", "array", "some"] ∧ args.toList.any isProp then M.junk
     else leanOp M kind (args.attach.map fun ⟨a, _⟩ => meaning M env a).toList
   | .LogicBind kind params typed body =>
     if kind = "forall" then truth (∀ vs, Assigns M typed params vs → IsTrue (meaning M (bind params vs env) body))
@@ -659,7 +666,7 @@ theorem evalWith_congr (q : Bool → Array PyParam → (List Val → Option Val)
     have : items.toList.map (evalWith q M e) = items.toList.map (evalWith q M e') :=
       List.map_congr_left fun i hi => evalWith_congr q M h i (any_map_false hf hi)
     simp only [evalWith, attach_map_toList, this]
-  | .FTupleGet b _ _ | .FNot b =>
+  | .FTupleGet b _ _ | .FNot b | .FSome b =>
     simp only [mentions] at hf
     simp only [evalWith, evalWith_congr q M h b hf]
   | .FCompare _ l r | .FImplies l r | .FIff l r =>
@@ -706,9 +713,10 @@ decreasing_by
 /-! ## Built-in operations agree -/
 
 private theorem meaning_op {M : Model} {env : Env} {kind : String} {args : Array LogicExpr}
-    (hf : kind ≠ "field") (ht : kind ≠ "tuple") (ha : kind ≠ "array") :
+    (h : kind ∉ ["field", "tuple", "array", "some"]) :
     meaning M env (.LogicOp kind args) = leanOp M kind (args.toList.map (meaning M env)) := by
-  simp only [meaning, attach_map_toList, hf, ht, ha, ite_false, false_or, false_and]
+  rw [List.mem_cons, not_or] at h
+  simp only [meaning, attach_map_toList, h.1, h.2, ite_false, false_and]
 
 /-- A lambda as the function that it stands for. -/
 private noncomputable def asFun (M : Model) (env : Env) (e : LogicExpr) (v : Val) : Val :=
@@ -734,7 +742,7 @@ private theorem meaning_call {M : Model} {env : Env} {name : String} {args : Arr
   split <;> simp_all
 
 private theorem compare_sound {M : Model} {op : String} {a b v : Val} (h : pyCompare op a b = some v) :
-    (op ≠ "field" ∧ op ≠ "tuple" ∧ op ≠ "array") ∧ leanOp M op [a, b] = v := by
+    op ∉ ["field", "tuple", "array", "some"] ∧ leanOp M op [a, b] = v := by
   unfold pyCompare at h
   simp only [vBool_decide] at h
   split at h
@@ -789,10 +797,10 @@ private theorem range_eq {lo hi : Int} : Array.ofFn (n := (hi - lo).toNat) (fun 
 private theorem range_sound {M : Model} {env : Env} {args : Array LogicExpr} {vs : List Val} {v : Val}
     (ha : args.toList.map (meaning M env) = vs) (h : pyTotal "range" vs = some v) :
     meaning M env (.LogicOp "range" args) = v := by
-  rw [meaning_op (by simp) (by simp) (by simp), ha]
+  rw [meaning_op (by simp), ha]
   unfold pyTotal at h
   split at h
-  case h_4 a b =>
+  case h_5 a b =>
     simp only [String.reduceEq, ite_false, ite_true, Option.some.injEq] at h
     simp only [leanOp, onInts, ← h, range_eq]
   all_goals simp at h
@@ -844,7 +852,7 @@ private theorem call_sound {M : Model} {env : Env} {name result : String} {prop 
   split
   · rename_i hr
     simp only [Bool.and_eq_true, beq_iff_eq] at hr
-    rw [meaning_op (by simp) (by simp) (by simp)]
+    rw [meaning_op (by simp)]
     simp only [List.map_cons, List.map_nil, hc, leanOp]
     cases v <;> simp_all [isBool, meaning, truth, onProps]
   · split
@@ -1044,7 +1052,7 @@ private theorem span_sound {M : Model} {env : Env} {name x : String} {items lo h
     simp only [Option.map_eq_some_iff] at hv
     obtain ⟨n, hn, rfl⟩ := hv
     simp only [beq_self_eq_true, ite_true]
-    rw [meaning_op (by simp) (by simp) (by simp)]
+    rw [meaning_op (by simp)]
     simp only [List.map_cons, List.map_nil, leanOp, single, id]
     rw [call, nat _ _ hl, nat _ _ hh, hx, fn]
     simp only [leanCall, leanCount, Int.toNat_natCast]
@@ -1118,16 +1126,16 @@ private theorem region_meaning {M : Model} {env : Env} {every : Bool} {bounds gu
   unfold lower_region_spec
   cases every
   · simp only [Id.run, id_pure_eq, Bool.false_eq_true, ite_false]
-    rw [meaning_op (by simp) (by simp) (by simp)]
+    rw [meaning_op (by simp)]
     simp only [leanOp, isTrue_truth, Array.toList_append, List.map_append, List.mem_append, List.map_cons,
       List.map_nil, List.mem_singleton, List.mem_map]
-    rw [meaning_op (by simp) (by simp) (by simp)]
+    rw [meaning_op (by simp)]
     simp only [leanOp]
     simp [or_imp, forall_and, truth]
   · simp only [Id.run, id_pure_eq, ite_true]
-    rw [meaning_op (by simp) (by simp) (by simp)]
+    rw [meaning_op (by simp)]
     simp only [leanOp, isTrue_truth, Array.toList_append, List.map_append, List.map_cons, List.map_nil]
-    rw [arrows_append, meaning_op (by simp) (by simp) (by simp)]
+    rw [arrows_append, meaning_op (by simp)]
     simp only [leanOp, isTrue_truth, Array.toList_append, List.map_append, List.map_cons, List.map_nil]
     rw [arrows_append]
     simp
@@ -1161,7 +1169,7 @@ private theorem list_comp_sound {M : Model} {env : Env} {x : String} {ty : PyTyp
     intro w
     rw [meaning_call (by simp [higherOrder])]
     simp only [List.map_cons, List.map_nil, leanCall, single, id]
-    rw [meaning_op (by simp) (by simp) (by simp)]
+    rw [meaning_op (by simp)]
     simp only [leanOp]
     apply truth_congr
     simp
@@ -1200,7 +1208,7 @@ private theorem isProp_lower (f : PyForm) (h : is_prop_form_spec f = false) : is
     unfold lower_form_spec
     simp [Id.run, id_pure_eq, isProp, hy h.1, hn h.2]
   | .FName _ | .FInt _ | .FBool _ | .FStr _ | .FNone | .FField _ _ | .FList _ | .FTuple _ | .FTupleGet _ _ _
-  | .FNot _ =>
+  | .FNot _ | .FSome _ =>
     unfold lower_form_spec
     simp [Id.run, id_pure_eq, isProp]
   | .FSpan _ _ _ _ _ _ =>
@@ -1212,13 +1220,19 @@ private theorem isProp_lower (f : PyForm) (h : is_prop_form_spec f = false) : is
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq, lower_comp_spec]
     split <;> simp [isProp]
-  | .FTotal _ _ =>
+  | .FTotal _ args =>
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq, lower_total_spec]
+    -- Without a short name for the arguments, `split` exceeds its step limit.
+    generalize args.attach.map (fun x => lower_form_spec x.val false) = lowered
     repeat' split
     all_goals
       first
       | (simp [isProp]; done)
+      | (rename_i hn
+         simp only [beq_iff_eq] at hn
+         simp [isProp, hn]
+         done)
       | (rename_i hn
          simp only [Bool.or_eq_true, beq_iff_eq] at hn
          rcases hn with (((h | h) | h) | h) | h <;> simp [isProp, h])
@@ -1254,12 +1268,12 @@ private theorem meaning_lowerItem {M : Model} {env : Env} {f : PyForm} :
   · simp [meaning_call, higherOrder, leanCall, single]
   · rfl
 
-private theorem meaning_items {M : Model} {env : Env} {kind : String} (hk : kind = "tuple" ∨ kind = "array")
+private theorem meaning_items {M : Model} {env : Env} {kind : String} (hk : kind ∈ ["tuple", "array", "some"])
     {items : Array PyForm} :
     meaning M env (.LogicOp kind (items.map lowerItem)) =
       leanOp M kind (items.toList.map fun f => meaning M env (lower_form_spec f false)) := by
   have h : (items.toList.map lowerItem).any isProp = false := by simp [isProp_lowerItem]
-  have hf : kind ≠ "field" := by rcases hk with rfl | rfl <;> simp
+  have hf : kind ≠ "field" := by rintro rfl; simp at hk
   simp only [meaning, array_attach_map_eq, Array.toList_map, hf, h, ite_false, Bool.false_eq_true, and_false,
     List.map_map]
   congr 1
@@ -1319,8 +1333,21 @@ theorem lower_form_sound (M : Model) (env : Env) (f : PyForm) (prop : Bool) {v :
   | .FNone =>
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq]
-    rw [meaning_op (by simp) (by simp) (by simp)]
+    rw [meaning_op (by simp)]
     simpa [evalForm, evalWith, leanOp, onProps, order, member, tupleGet, single, leanIf] using h
+  | .FSome item =>
+    simp only [evalForm, evalWith] at h
+    split at h
+    · simp at h
+    rename_i hn
+    have ih := lower_form_sound M env item false h
+    unfold lower_form_spec
+    simp only [Id.run, id_pure_eq]
+    change meaning M env (.LogicOp "some" #[lowerItem item]) = v
+    rw [show #[lowerItem item] = #[item].map lowerItem by simp, meaning_items (by simp)]
+    simp only [List.map_cons, List.map_nil, ih, leanOp, evalPrimitive]
+    unfold flatten
+    split <;> simp_all
   | .FField base attr =>
     simp only [evalForm, evalWith, Option.map_eq_some_iff] at h
     obtain ⟨w, hw, rfl⟩ := h
@@ -1335,7 +1362,7 @@ theorem lower_form_sound (M : Model) (env : Env) (f : PyForm) (prop : Bool) {v :
     simp only [Id.run, id_pure_eq]
     change meaning M env (.LogicOp "array" (items.attach.map fun i => lowerItem i.val)) = _
     rw [show (items.attach.map fun i => lowerItem i.val) = items.map lowerItem by simp]
-    rw [meaning_items (Or.inr rfl), ih]
+    rw [meaning_items (by simp), ih]
     simp only [leanOp]
   | .FTuple items =>
     simp only [evalForm, evalWith, attach_map_toList, Option.map_eq_some_iff] at h
@@ -1345,7 +1372,7 @@ theorem lower_form_sound (M : Model) (env : Env) (f : PyForm) (prop : Bool) {v :
     simp only [Id.run, id_pure_eq]
     change meaning M env (.LogicOp "tuple" (items.attach.map fun i => lowerItem i.val)) = _
     rw [show (items.attach.map fun i => lowerItem i.val) = items.map lowerItem by simp]
-    rw [meaning_items (Or.inl rfl), ih]
+    rw [meaning_items (by simp), ih]
     simp only [leanOp]
   | .FTupleGet base i arity =>
     simp only [evalForm, evalWith] at h
@@ -1354,24 +1381,24 @@ theorem lower_form_sound (M : Model) (env : Env) (f : PyForm) (prop : Bool) {v :
     have ih := lower_form_sound M env base false hb
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq]
-    rw [meaning_op (by simp) (by simp) (by simp)]
+    rw [meaning_op (by simp)]
     simp only [List.map_cons, List.map_nil, ih, leanOp, tupleGet, meaning]
     simp [h.2]
   | .FCompare op l r =>
     simp only [evalForm, evalWith] at h
     split at h <;> try simp at h
     rename_i a b ha hb
-    obtain ⟨⟨h1, h2, h3⟩, hv⟩ := compare_sound (M := M) h
+    obtain ⟨hop, hv⟩ := compare_sound (M := M) h
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq]
-    rw [meaning_op h1 h2 h3]
+    rw [meaning_op hop]
     simp only [List.map_cons, List.map_nil, lower_form_sound M env l false ha, lower_form_sound M env r false hb, hv]
   | .FAnd items =>
     simp only [evalForm, evalWith, attach_map_toList] at h
     have hv := and_sound (fun i hi v hv => lower_form_sound M env i true hv) h
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq]
-    rw [meaning_op (by simp) (by simp) (by simp), hv]
+    rw [meaning_op (by simp), hv]
     simp only [leanOp]
     apply truth_congr
     simp
@@ -1380,7 +1407,7 @@ theorem lower_form_sound (M : Model) (env : Env) (f : PyForm) (prop : Bool) {v :
     have hv := or_sound (fun i hi v hv => lower_form_sound M env i true hv) h
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq]
-    rw [meaning_op (by simp) (by simp) (by simp), hv]
+    rw [meaning_op (by simp), hv]
     simp only [leanOp]
     apply truth_congr
     simp
@@ -1393,13 +1420,13 @@ theorem lower_form_sound (M : Model) (env : Env) (f : PyForm) (prop : Bool) {v :
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq]
     cases prop <;> simp only [ite_true, ite_false, Bool.false_eq_true] <;>
-      rw [meaning_op (by simp) (by simp) (by simp)] <;>
+      rw [meaning_op (by simp)] <;>
       simp only [List.map_cons, List.map_nil, ih, leanOp, single]
     cases b <;> simp [truth]
   | .FImplies l r =>
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq]
-    rw [meaning_op (by simp) (by simp) (by simp)]
+    rw [meaning_op (by simp)]
     simp only [List.map_cons, List.map_nil, leanOp, arrows]
     simp only [evalForm, evalWith] at h
     split at h <;> try simp at h
@@ -1417,14 +1444,14 @@ theorem lower_form_sound (M : Model) (env : Env) (f : PyForm) (prop : Bool) {v :
     rename_i a b ha hb
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq]
-    rw [meaning_op (by simp) (by simp) (by simp)]
+    rw [meaning_op (by simp)]
     simp only [List.map_cons, List.map_nil, leanOp, onProps, lower_form_sound M env l true ha,
       lower_form_sound M env r true hb, ← h]
     cases a <;> cases b <;> simp [truth]
   | .FIf t y n =>
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq]
-    rw [meaning_op (by simp) (by simp) (by simp)]
+    rw [meaning_op (by simp)]
     simp only [evalForm, evalWith] at h
     split at h <;> try simp at h
     · rename_i ht
@@ -1468,7 +1495,7 @@ theorem lower_form_sound (M : Model) (env : Env) (f : PyForm) (prop : Bool) {v :
       intro n
       have hx : meaning M (env.set x (.vInt n)) (.LogicName x) = .vInt n := by simp [meaning, Env.set]
       simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq]
-      rw [meaning_op (by simp) (by simp) (by simp), meaning_op (by simp) (by simp) (by simp)]
+      rw [meaning_op (by simp), meaning_op (by simp)]
       simp only [List.map_cons, List.map_nil, hx, hlo, hhi, leanOp, order, isTrue_truth, mem_range]
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq]
@@ -1508,7 +1535,7 @@ theorem lower_form_sound (M : Model) (env : Env) (f : PyForm) (prop : Bool) {v :
       intro w
       have hx : meaning M (env.set x w) (.LogicName x) = w := by simp [meaning, Env.set]
       simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq]
-      rw [meaning_op (by simp) (by simp) (by simp)]
+      rw [meaning_op (by simp)]
       simp only [List.map_cons, List.map_nil, hx, hi, leanOp, member, isTrue_truth, Array.mem_toList_iff]
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq]
@@ -1586,7 +1613,7 @@ theorem lower_form_sound (M : Model) (env : Env) (f : PyForm) (prop : Bool) {v :
         Option.map_eq_some_iff, true_and]
       rintro r ⟨bs, hbs, hr⟩
       exact ⟨bs, hbs, ih _ _ hr⟩
-    | .FName _ | .FInt _ | .FBool _ | .FStr _ | .FNone | .FField _ _ | .FList _ | .FTuple _ | .FTupleGet _ _ _
+    | .FName _ | .FInt _ | .FBool _ | .FStr _ | .FNone | .FSome _ | .FField _ _ | .FList _ | .FTuple _ | .FTupleGet _ _ _
     | .FCompare _ _ _ | .FAnd _ | .FOr _ | .FNot _ | .FImplies _ _ | .FIff _ _ | .FIf _ _ _ | .FTotal _ _
     | .FCall _ _ _ | .FRange _ _ _ _ _ _ | .FEach _ _ _ _ _ | .FComp _ _ _ _ _ | .FSpan _ _ _ _ _ _ | .FQuant _ _ _
     | .FMatch _ _ => simp [evalArm]
@@ -1654,6 +1681,15 @@ private def successors : PyForm :=
 
 example : evalForm demo (withList [3, -1, 4]) successors = some (.vArray #[.vInt 4, .vInt 5]) := by
   simp [successors, evalForm, evalWith, withList, strict, pyComp, pyAnd, pyTotal, pyCompare, Env.set]
+
+/-- `[len("né"), None]`, where the list holds optionals -/
+private def lengths : PyForm := .FList #[.FSome (.FTotal "str_len" #[.FStr "né"]), .FNone]
+
+example : evalForm demo (withList []) lengths = some (.vArray #[.vInt 2, .vNone]) := by
+  simp [lengths, evalForm, evalWith, strict, pyTotal]
+  decide
+
+example : evalForm demo (withList []) (.FSome .FNone) = none := by simp [evalForm, evalWith]
 
 example : evalForm demo (withList [1, 2]) third = none := by
   simp [third, evalForm, evalWith, withList, strict, pyTotal]

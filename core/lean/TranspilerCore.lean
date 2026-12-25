@@ -141,6 +141,7 @@ inductive PyForm where
   | FBool (value : Bool)
   | FStr (value : String)
   | FNone
+  | FSome (item : PyForm)
   | FField (base : PyForm) (attr : String)
   | FList (items : Array (PyForm))
   | FTuple (items : Array (PyForm))
@@ -436,6 +437,8 @@ def lower_total_spec (name : String) (args : Array (LogicExpr)) : LogicExpr := I
     return (LogicExpr.LogicCall ("Int.fmod") (args))
   if ((name) == ("to_nat")) then
     return (LogicExpr.LogicCall ("Int.toNat") (args))
+  if ((name) == ("str_len")) then
+    return (LogicExpr.LogicOp ("int_cast") (#[(LogicExpr.LogicCall ("String.length") (args))]))
   if ((name) == ("str")) then
     return (LogicExpr.LogicCall ("toString") (args))
   if (((name) == ("min")) || ((name) == ("max"))) then
@@ -492,6 +495,8 @@ def lower_form_spec (f : PyForm) (prop : Bool) : LogicExpr := Id.run do
     return (LogicExpr.LogicStr (s))
   | PyForm.FNone =>
     return (LogicExpr.LogicOp ("none") (#[]))
+  | (PyForm.FSome (item)) =>
+    return (LogicExpr.LogicOp ("some") (#[(if (is_prop_form_spec (item)) then (LogicExpr.LogicCall ("decide") (#[(lower_form_spec (item) (false))])) else (lower_form_spec (item) (false)))]))
   | (PyForm.FField (base) (attr)) =>
     return (LogicExpr.LogicOp ("field") (#[(lower_form_spec (base) (false)), (LogicExpr.LogicName (attr))]))
   | (PyForm.FList (items)) =>

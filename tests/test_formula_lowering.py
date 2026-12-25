@@ -46,6 +46,23 @@ _ACCEPTED = [
     ("a: bool", "tuple[bool, bool]", "res == (a, not a)", "(a, (!(a)))"),
     # `p` in the comprehension is a list, not the tuple parameter it shadows.
     ("p: tuple[int, int], xs: list[list[int]]", "bool", "all(len(p) >= 0 for p in xs)", ".size : Int)"),
+    ("s: str", "int", "res == len(s)", "String.length (s)"),
+    ("ws: list[str]", "bool", "res == all(len(w) > 1 for w in ws)", "String.length (w)"),
+    # A plain value becomes `some` where Lean does not add it ...
+    ("a: int", "int | None", "res == -a", "(res) = ((some "),
+    ("a: int", "bool | None", "res == (a > 0)", "(some ((decide "),
+    ("a: int", "int | None", "res == (a if a > 0 else None)", "then (some (a)) else none"),
+    ("a: int", "int | None", "res == (None if a > 0 else -a)", "then none else (some "),
+    ("a: int", "list[int | None]", "res == [a, None]", "#[(some (a)), none]"),
+    ("a: int", "tuple[int, int | None]", "res == (a, a)", "(a, (some (a)))"),
+    ("a: int, xs: list[int | None]", "bool", "res == (a in xs)", "((some (a))) ∈ (xs)"),
+    ("a: int, xs: list[int | None]", "list[int | None]", "res == xs + [a]", "(xs) ++ (#[(some (a))])"),
+    ("a: int", "int", "res == len([None, a])", "#[none, (some (a))]"),
+    ("a: int", "bool", "res == ([None, a] != [None, a])", "#[none, (some (a))]"),
+    # ... and the text of contracts that Lean always accepted stays the same, because locked specs contain it.
+    ("a: int", "int | None", "res == a", "(res) = (a)"),
+    ("a: int", "int | None", "res == (None if a > 0 else a)", "then none else a)"),
+    ("a: int", "list[int | None]", "res == [None, a]", "(res) = (#[none, a])"),
 ]
 
 

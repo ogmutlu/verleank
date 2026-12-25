@@ -589,6 +589,21 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or design
   - `tests/test_checker_soundness.py` covers each rejected form in a body and in a contract, and checks that the replacements work.
   - **Known gap (fails safely in the lowering):** a lambda as an argument of `count_p`, `forall_in_range` or `exists_in_range` in a function body.
 
+## ADR-049: Optionals and String Lengths in Contracts Compile
+* **Context:** Lean does not always turn a plain value into an `Option` by itself. So `res == -a`, `res == (a if a > 0 else None)`, `res == [a, None]` and `a in xs` (for `xs: list[int | None]`) passed the checker, but the generated Lean did not compile. The same happened to `len(s)` for a `str`, in contracts and in function bodies, although `docs/pyspec_subset.md` lists it.
+* **Decision:**
+  - `ast_lower.py` passes the expected type down when it lowers a contract, as it already did for function bodies. Comparisons, `in`, `+` on lists, arguments, list and tuple elements and the branches of an `if` provide it.
+  - A plain value where an optional is expected becomes the new form `FSome`, printed as `some x`. A `Prop` inside it gets `decide`.
+  - `some` is left out where Lean adds it anyway (`_operand`), because locked specs contain the shorter text.
+  - The type of a list, of `xs + ys` and of a conditional expression now depends on all parts, not only on the first one.
+  - `len(s)` becomes `(String.length s : Int)`.
+* **Consequence:**
+  - `ContractProof.lean` covers both. `evalWith` gives `FSome` the value of its argument and no value to `some none`, which has no counterpart in Python.
+  - The random contracts now contain these forms, so they are compared with CPython. Six of the thirteen `xfail` tests are gone; one of them, `any(v is None for v in [None, a])` as an argument, had the same cause.
+  - The generated Lean of every existing spec and of 3,600 random contracts from the previous generator is byte-identical.
+  - **Known gaps (Lean does not compile, so nothing wrong can be proved):** the seven remaining `xfail` tests (six about a `Prop` where Lean needs a `Bool` or the other way round, one about alternatives inside a pattern); `len([None for x in xs])` and `None == None`, where nothing says what `None` is an option of; `[a, None]` in a body without an expected type (ADR-047); `-a` in a chained comparison with an optional.
+  - **CPython bug:** in 3.12 and 3.13, `[[a for a in [9]] for v in range(2) if all(a == 1 for z in range(1))]` raises a `NameError` if `a` is a parameter of the surrounding lambda. If a random test fails this way after a change to the generator, the contract is not at fault.
+
 <!-- Template for new entries:
 ## ADR-NNN: Short Title
 * **Context:** What problem, quirk, or trade-off came up?

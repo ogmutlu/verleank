@@ -727,6 +727,8 @@ def _print_logic(expr: LogicExpr, indent: int = 2) -> str:
             match kind:
                 case "none":
                     return "none"
+                case "some":
+                    return _print_primitive(PrimSome(), args)
                 case "field":
                     return f"({args[0]}).{args[1]}"
                 case "array":

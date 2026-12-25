@@ -135,7 +135,6 @@ class ContractGen:
         self.rng = rng
         self.fresh = 0
         self.quantifiers = True
-        self.option_loops = True
         self.helpers: list[str] = []
         # Also index lists anywhere, which the checker rejects because it can raise.
         self.unguarded = unguarded
@@ -176,30 +175,28 @@ class ContractGen:
         if ty == "str":
             return repr(rng.choice(("", "a", "-1", "é")))
         if ty in OPTIONS:
-            return "None" if rng.random() < 0.5 else e(ty.removesuffix(" | None")).removeprefix("-")
+            return "None" if rng.random() < 0.5 else e(ty.removesuffix(" | None"))
+        if ty == "list[int | None]" and self.body:
+            return f"[{self.option('int | None', env)}]"
         if ty == "list[int | None]":
-            return f"[{self.option('int | None', env)}{'' if self.body else ', None'}]"
+            items = [e("int"), rng.choice(("None", self.option("int | None", env))), *(e("int") for _ in range(rng.randint(0, 1)))]
+            return f"[{', '.join(rng.sample(items, len(items)))}]"
         if ty in LISTS:
             return f"[{', '.join(e(ty[5:-1]) for _ in range(rng.randint(1, 2)))}]"
         if ty in TUPLES:
             return f"({', '.join(self.expr(t, env, rng.randint(0, 1)) for t in _TUPLE_ITEMS[ty])})"
         if ty == "Pt":
-            return f"Pt({e('int')}, {self.argument(env, 1)})"
+            return f"Pt({e('int')}, {self.expr('bool', env, 1)})"
         if ty == "Row":
             return f"Row(pair={e('tuple[int, bool]')}, items={e('list[int]')})"
         if ty == "Box":
             return f"Box({e('int | None')}, {e('int')})"
         return rng.choice((f"Dot({e('int')})", f"Seg({e('Pt')}, {e('int')})", "Nil()"))
 
-    def argument(self, env: dict[str, str], depth: int) -> str:
-        """A `bool` argument of a class or function, where Lean cannot decide `all` and `any` over optionals."""
-        outer, self.option_loops = self.option_loops, False
-        value = self.expr("bool", env, depth)
-        self.option_loops = outer
-        return value
-
     def option(self, ty: str, env: dict[str, str]) -> str:
-        """An expression whose static type is the optional type `ty`, never a bare value or `None`."""
+        """An expression whose static type is the optional type `ty`, never a bare value or `None`.
+
+        `None == None` and `None is None` do not tell Lean the type of `None`."""
         names = [name for name, var_ty in env.items() if var_ty == ty]
         if names and self.rng.random() < 0.7:
             return self.rng.choice(names)
@@ -227,7 +224,7 @@ class ContractGen:
                 [infix("+", "int", "int"), infix("-", "int", "int"), infix("*", "int", "int")],
                 [lambda: f"(-{e('int')})", call("abs", "int"), call("min", "int", "int"), call("max", "int", "int")],
                 [call("fdiv", "int", "int"), call("fmod", "int", "int")],
-                [lambda ls=ls: f"len({e(ls)})" for ls in LISTS],
+                [lambda ls=ls: f"len({e(ls)})" for ls in (*LISTS, "str")],
                 [call("get_or", "list[int]", "int", "int"), call("sum_range", "list[int]", "int", "int")],
                 [] if self.body else [lambda: self.predicate_call("count_p", env, depth)],
                 [lambda: f"{self.leaf('list[int]', env)}[{e('int')}]"] if self.unguarded else [],
@@ -240,8 +237,9 @@ class ContractGen:
             elem = ty.removesuffix(" | None")
             groups: list[list[Callable[[], str]]] = [
                 [
-                    lambda: f"({self.option(ty, env)} if {e('bool')} else {self.option(ty, env)})",
-                    lambda: f"(None if {e('bool')} else {self.leaf(elem, env).removeprefix('-')})",
+                    lambda: f"({e(ty)} if {e('bool')} else {self.option(ty, env)})",
+                    lambda: f"(None if {e('bool')} else {e(elem)})",
+                    lambda: f"({e(elem)} if {e('bool')} else None)",
                 ],
                 [call("get_opt", f"list[{elem}]", "int")],
             ]
@@ -257,7 +255,7 @@ class ContractGen:
                 groups.append([lambda src=src: self.comprehension(ty, src, env, depth) for src in ("range", *LISTS)])
             return groups
         if ty == "Box":
-            return [choose, [lambda: f"Box({self.leaf('int', env).removeprefix('-')}, {e('int')})"]]
+            return [choose, [lambda: f"Box({e('int')}, {e('int')})"]]
         if ty == "tuple[int, int]":
             return [choose, [call("swap", ty)]]
         return [choose]
@@ -272,7 +270,9 @@ class ContractGen:
         else:
             items = self.expr(source, env, depth - 1)
         elem = ty[5:-1]
-        item = self.option(elem, inner) if elem in OPTIONS else self.expr(elem, inner, depth - 1)
+        item = self.expr(elem, inner, depth - 1)
+        if elem in OPTIONS and (self.body or item == "None"):  # Nothing tells Lean the type of `len([None for ...])`.
+            item = self.option(elem, inner)
         guard = f" if {self.expr('bool', inner, 1)}" if self.rng.random() < 0.4 else ""
         return f"[{item} for {v} in {items}{guard}]"
 
@@ -285,7 +285,8 @@ class ContractGen:
             return self.expr(t, env, depth - 1)
 
         def compare(ty: str, op: str) -> str:
-            return f"({self.option(ty, env) if ty in OPTIONS else e(ty)} {op} {e(ty)})"
+            left, right = self.option(ty, env) if ty in OPTIONS else e(ty), e(ty)
+            return f"({left} {op} {right})" if rng.random() < 0.5 else f"({right} {op} {left})"
 
         def chain(op: str) -> str:
             more = f" {rng.choice(('<', '<=', '>', '>=', '==', '!='))} {e('int')}" if rng.random() < 0.4 else ""
@@ -293,7 +294,7 @@ class ContractGen:
 
         def member(ty: str, op: str) -> str:
             elem = ty[5:-1]
-            item = self.option(elem, env) if elem in OPTIONS else self.leaf("bool", env) if elem == "bool" else e(elem)
+            item = self.leaf("bool", env) if elem == "bool" else e(elem)
             return f"({item} {op} {e(ty)})"
 
         def guard(inner: dict[str, str]) -> str:
@@ -336,7 +337,7 @@ class ContractGen:
                 for op in ("is", "is not")
             ],
             [
-                lambda: f"near({e('int')}, {self.argument(env, depth - 1)})",
+                lambda: f"near({e('int')}, {e('bool')})",
                 lambda: f"sorted_list({e('list[int]')})",
                 lambda: f"all_unique({e('list[int]')})",
                 lambda: f"perm({e('list[int]')}, {e('list[int]')})",
@@ -360,8 +361,7 @@ class ContractGen:
             groups.append([lambda: f"{self.match_helper('int | None')}({self.option('int | None', env)}, {e('int')})"])
         if self.quantifiers:
             groups.append([lambda n=n: quantified_range(n) for n in ("all", "any")])
-            loops = [t for t in LISTS if self.option_loops or t[5:-1] not in OPTIONS]
-            groups.append([lambda n=n, t=t: quantified_list(n, t) for n in ("all", "any") for t in loops])
+            groups.append([lambda n=n, t=t: quantified_list(n, t) for n in ("all", "any") for t in LISTS])
             groups.append([lambda n=n: f"{n}({e('list[bool]')})" for n in ("all", "any")])
             if "list[int]" in env.values():
                 groups.append([every_index, *([guarded_index] if "int" in env.values() and not self.body else [])])
