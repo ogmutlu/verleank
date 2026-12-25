@@ -135,11 +135,12 @@ Only the following decorators from `pyspec` are accepted on non-oracle functions
 
 ### 6.3 Allowed Builtins & Methods (Executable Code)
 - `len(xs)` → `(xs.size : Int)` (or `xs.length` for `str`)
-- `min(a, b)`, `max(a, b)` (2-argument `int`)
+- `min(a, b)`, `max(a, b)` (2-argument `int`). The one-argument forms are rejected (`E_PARTIAL`), because `max([])` raises: use `max_range(xs, 0, len(xs))` or `min_range(...)`, which return `None` for an empty list.
 - `abs(x)` → `(Int.natAbs x : Int)`
 - `all(p for x in xs if q)`, `any(p for i in range(lo, hi))` → one Lean loop that stops early; also `all([p for x in xs])` and `all(flags)` for a `list[bool]`. The values must be `bool` (`E_BOOL_INT` / `E_TYPE`). A recursive function may call itself on the elements if `match` binds the list: `case Tree(v, kids): return all(ok(k) for k in kids)`.
 - `str(x)` for `x` of type `int`, `bool`, or `str` (inside contracts only `str(<int>)`). Note: CPython refuses `str(n)` for integers above 4300 digits (`sys.set_int_max_str_digits`) — a Python-side runtime error, never a silent divergence.
-- `xs.copy()` → identity no-op (lists are immutable)
+- `xs.copy()` → identity no-op (lists are immutable). It is the only method call; all others are rejected. Instead of `xs.index(v)` use `first_index_of(xs, v)`, instead of `xs.count(v)` use `len([x for x in xs if x == v])`, and instead of `list(xs)` a comprehension.
+- `range(...)` takes one or two arguments and may only be what a `for` loop or comprehension iterates over.
 - Calls to top-level non-oracle functions in the module (positional arguments only; no keyword arguments on function calls; no `*args`/`**kwargs`)
 
 ### 6.4 Reserved Identifiers & Name Discipline

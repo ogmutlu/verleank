@@ -324,6 +324,12 @@ _LOGIC_COMPARE: dict[type[ast.cmpop], str] = {
 }
 
 
+def _where(expr: ast.expr) -> str:
+    """Line number (if known) and source text of `expr`, for error messages."""
+    line = getattr(expr, "lineno", None)
+    return f"{f' (line {line})' if line else ''}: {ast.unparse(expr)}"
+
+
 def _is_range_call(expr: ast.expr) -> bool:
     return isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "range"
 
@@ -934,7 +940,7 @@ class _Adapter:
                     )
                 if not self.strict:
                     return PECall(name, [self.expr(arg) for arg in args])
-        raise LowerError(f"Unsupported expression in PyIR: {ast.dump(expr)}")
+        raise LowerError(f"Unsupported expression in PyIR{_where(expr)}")
 
     def _pattern(
         self, pattern: ast.pattern, ty: PyType | None, *, narrow_option: bool = False
@@ -1428,6 +1434,10 @@ class _Adapter:
         returns_bool = name in self.functions and isinstance(
             lower_type_ast(self.functions[name].returns), PTBool
         )
+        if name not in self.functions and name not in rename and name not in self.locals:
+            # Lean would read the name as one of its own constants: `max(xs)` became the function `max xs`,
+            # so `max(xs) == max(ys)` compared two functions instead of the largest elements.
+            raise LowerError(f"Unknown function {name!r} with {len(args)} argument(s) inside a formula.")
         target = self._target_name(name) if name in self.functions else rename.get(name, name)
         return FCall(target, [self._logic(arg, rename) for arg in args], "bool" if returns_bool else "value")
 
@@ -1500,9 +1510,11 @@ class _Adapter:
                     "Inside a formula, a lambda is only allowed as an argument of forall, exists, count_p, "
                     "forall_in_range or exists_in_range."
                 )
+            case ast.Call(func=ast.Attribute(value=base, attr="copy"), args=[], keywords=[]):
+                return self._logic(base, rename)
             case ast.Call(func=ast.Name(id=name), args=args, keywords=keywords):
                 return self._logic_call(name, args, keywords, rename)
-        raise LowerError(f"Unsupported syntax inside a formula: {ast.dump(expr)}")
+        raise LowerError(f"Unsupported syntax inside a formula{_where(expr)}")
 
     def _logic_body(self, body: list[ast.stmt]) -> PyForm:
         suite = [

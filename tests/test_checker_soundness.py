@@ -7,9 +7,13 @@ Stage 2 must now reject every one of them.
 
 from __future__ import annotations
 
+import ast
+
 import pytest
 
+from pyspec.ast_lower import LowerError, lower_module_strict
 from pyspec.checker import check_ast, check_source
+from pyspec.transpiler import transpile_source
 
 _PRELUDE = (
     'from __future__ import annotations\n'
@@ -292,3 +296,89 @@ def clamp_len(xs: list[int], limit: int) -> int:
     ...
 '''
     assert check_source(src, run_stage1=False).ok
+
+
+# Builtin and method calls that Python accepts but the lowering does not translate (ADR-048):
+# (expression, result type, error code, text of the error message)
+_UNTRANSLATED_CALLS = [
+    ("max(xs)", "int", "E_PARTIAL", "max_range(xs, 0, len(xs))"),
+    ("min(xs)", "int", "E_PARTIAL", "min_range(xs, 0, len(xs))"),
+    ("max([x for x in xs])", "int", "E_PARTIAL", "max_range"),
+    ("max(x for x in xs)", "int", "E_PARTIAL", "max_range"),
+    ("max(xs, default=0)", "int", "E_PARTIAL", "max_range"),
+    ("max(a, b, 3)", "int", "E_SOUNDNESS", "max(a, max(b, c))"),
+    ("max(a, b, key=abs)", "int", "E_SOUNDNESS", "exactly 2"),
+    ("max(*xs, *xs)", "int", "E_SOUNDNESS", "exactly 2"),
+    ("str()", "str", "E_SOUNDNESS", "exactly 1"),
+    ("xs.index(a)", "int", "E_PARTIAL", "first_index_of(xs, v)"),
+    ("xs.count(a)", "int", "E_SOUNDNESS", "len([x for x in xs if x == v])"),
+    ("s.index(s)", "int", "E_SOUNDNESS", "'.index()' is not supported"),
+    ("s.count(s)", "int", "E_SOUNDNESS", "'.count()' is not supported"),
+    ("s.upper()", "str", "E_SOUNDNESS", "'.upper()' is not supported"),
+    ("a.bit_length()", "int", "E_SOUNDNESS", "'.bit_length()' is not supported"),
+    ("list(xs)", "list[int]", "E_SOUNDNESS", "[x for x in xs]"),
+    ("list(range(a))", "list[int]", "E_SOUNDNESS", "[x for x in xs]"),
+    ("len(range(a))", "int", "E_CONTROL_FLOW", "`for` loop or comprehension"),
+    ("a in range(b)", "bool", "E_CONTROL_FLOW", "`for` loop or comprehension"),
+    ("[i for i in range(0, a, 2)]", "list[int]", "E_CONTROL_FLOW", "no step"),
+]
+
+
+def _body_and_contract(expr: str, result: str) -> tuple[str, str]:
+    params = "xs: list[int], s: str, a: int, b: int"
+    body = f"{_PRELUDE}\n@target\ndef f({params}) -> {result}:\n    return {expr}\n"
+    contract = (
+        f"{_PRELUDE}\n@target\n@ensures(lambda xs, s, a, b, res: res == ({expr}))\n"
+        f"def f({params}) -> {result}:\n    ...\n"
+    )
+    return body, contract
+
+
+@pytest.mark.parametrize(("expr", "result", "code", "text"), _UNTRANSLATED_CALLS, ids=[c[0] for c in _UNTRANSLATED_CALLS])
+def test_calls_the_lowering_does_not_translate_are_rejected(expr: str, result: str, code: str, text: str) -> None:
+    for source in _body_and_contract(expr, result):
+        errors, _ = check_ast(source)
+        assert any(e.code == code and text in e.message and e.line > 0 for e in errors), errors
+
+
+def test_range_step_is_rejected_in_for_loops() -> None:
+    errors, _ = check_ast(
+        _PRELUDE + "\ndef f(n: int) -> int:\n    t: int = 0\n    for i in range(0, n, 2):\n        t = t + i\n    return t\n"
+    )
+    assert [e.code for e in errors] == ["E_CONTROL_FLOW"]
+
+
+@pytest.mark.parametrize(
+    ("expr", "result"),
+    [
+        ("max_range(xs, 0, len(xs))", "int | None"),
+        ("min_range(xs, 0, len(xs))", "int | None"),
+        ("first_index_of(xs, a)", "int | None"),
+        ("len([x for x in xs if x == a])", "int"),
+        ("max(a, max(b, 3))", "int"),
+        ("[x for x in xs]", "list[int]"),
+        ("xs.copy()", "list[int]"),
+    ],
+)
+def test_replacements_named_in_the_error_messages_work(expr: str, result: str) -> None:
+    for source in _body_and_contract(expr, result):
+        assert transpile_source(source)
+
+
+def test_lowering_itself_rejects_unknown_functions_in_formulas() -> None:
+    """Second line of defence: Lean reads `max xs` as a function, so this contract compiled but compared
+    `max xs` and `max ys` as functions, and `max(xs) != max(ys)` was provable for equal maxima."""
+    source = _PRELUDE + """
+@target
+@ensures(lambda xs, ys, res: max(xs) != max(ys))
+def f(xs: list[int], ys: list[int]) -> int:
+    ...
+"""
+    with pytest.raises(LowerError, match="Unknown function 'max' with 1 argument"):
+        lower_module_strict(ast.parse(source))
+
+
+def test_lowering_errors_name_the_line_and_the_source() -> None:
+    source = "def f(xs: list[int]) -> int:\n    return xs.index(3)\n"
+    with pytest.raises(LowerError, match=r"\(line 2\): xs\.index\(3\)"):
+        lower_module_strict(ast.parse(source))

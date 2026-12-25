@@ -576,6 +576,19 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or design
   - The generated Lean of every existing spec is unchanged.
   - **Known gaps (Lean does not compile, so nothing wrong can be proved):** `any(... for v in [None, a])` as an argument of a class or function in a contract; `[get_opt(xs, i), None]` in a body.
 
+## ADR-048: The Checker and the Lowering Accept the Same Calls
+* **Context:** The checker rejected mutating methods and unknown function names, and let every other call through. In function bodies the lowering then failed with an internal error (`xs.index(v)`, `max(xs)`, `list(xs)`). In contracts it wrote unknown calls into the Lean file unchanged, and one of them compiled with another meaning: `max(xs)` became `max xs`, a function. So `max(xs) == max(ys)` compared two functions, and `max(r) != max(xs)` could be proved for an implementation whose result has the same maximum. `ContractProof.lean` did not notice, because it gives such calls no meaning in Python and therefore states nothing about them.
+* **Decision:**
+  - The checker accepts only the calls that the lowering translates: `xs.copy()` as the only method, `len`, `abs`, `str`, `all` and `any` with one argument, `min` and `max` with two, and `range` with one or two arguments as what a loop or comprehension iterates over. The messages name a total replacement where there is one.
+  - The lowering rejects a function name in a formula that is neither a module function nor a local variable, so a future gap in the checker cannot reach Lean.
+  - "Unsupported" errors of the lowering show the line number and the source text instead of a syntax tree.
+  - `xs.copy()` now also works in contracts.
+* **Consequence:**
+  - The generated Lean is byte-identical for every spec in the repository, and none of them is rejected.
+  - Contracts that use `max(xs)` or `min(xs)` on a single list must be rewritten. Proofs about them did not show what the Python contract says.
+  - `tests/test_checker_soundness.py` covers each rejected form in a body and in a contract, and checks that the replacements work.
+  - **Known gap (fails safely in the lowering):** a lambda as an argument of `count_p`, `forall_in_range` or `exists_in_range` in a function body.
+
 <!-- Template for new entries:
 ## ADR-NNN: Short Title
 * **Context:** What problem, quirk, or trade-off came up?

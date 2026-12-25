@@ -479,6 +479,14 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 - `lean_verify` on `dump_correct`: `trust: "standard"`, axioms `[propext, Classical.choice, Quot.sound]`, `warnings: []`.
 - **Verification (2026-12-22):** `uv run pytest tests` (run in parallel groups): 388 passed, 3 skipped (need NumPy; they pass with `--with numpy`), 13 xfailed. `ty check --error-on-warning`: passed. `./scripts/verify_lean.sh`: exit 0. `verleank audit`: PASS for `yaml_dump_verified` (`6d92f45f…`), `yaml_verified_lean` and `sat_solver`; the three Rust projects were not audited again, because nothing they use has changed.
 
+## Checker and Lowering Accept the Same Calls (ADR-048 — COMPLETE)
+
+- [x] **Soundness fix:** `max(xs)` and `min(xs)` in a contract became the Lean functions `max xs` and `min xs`, so `max(r) != max(xs)` could be proved although Python says `False`. The checker now rejects these calls, and the lowering rejects every unknown function name in a formula. No spec in this repository used them.
+- [x] **Earlier errors:** calls that the lowering does not translate (`xs.index(v)`, `xs.count(v)`, `list(xs)`, `range` with a step, ...) are now rejected by the checker with a line number and a replacement.
+- [x] Generated Lean is byte-identical for every spec in the repository. 24 of the 30 new test cases in `tests/test_checker_soundness.py` fail without the fix.
+- **Do not run tests of `tests/test_rust_aeneas.py` in parallel, and do not kill them:** `test_e2e_lean_spec_full_lifecycle` fails while another audit has a `_bwrap_stage_verleank_*` folder in `aeneas/backends/lean/.lake`, and a killed audit leaves its folder behind.
+- **Verification (2026-12-25):** `uv run pytest tests` (run in parallel groups): 418 passed, 3 skipped (need NumPy; they pass with `--with numpy`), 13 xfailed; `test_e2e_lean_spec_full_lifecycle` failed in the parallel run for the reason above and passed when run alone. `ty check --error-on-warning`: passed. `./scripts/verify_lean.sh`: exit 0. `verleank audit`: PASS for `sat_solver`, `yaml_verified_lean` and `yaml_dump_verified`.
+
 ## Concrete Starting Task for Next Session
 
 1. Optional: `verleank eval` (batch runner over Verina / AlgoVeri), a verified `np.unpackbits`, and printing the spec fingerprint during `verleank sync`.

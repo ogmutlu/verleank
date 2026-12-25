@@ -208,10 +208,9 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # `__opt_x_0`, `_t3`, `__pyspec_*`); user identifiers of these shapes could capture them.
 _GENERATED_NAME_RE = re.compile(r"^(?:__.*|_.+_(?:lo|hi|idx|nat|off)|_t\d+)$")
 
-# Builtins the lowering understands as calls (anything else must be a module function or class).
-_CALLABLE_BUILTINS: frozenset[str] = frozenset(
-    {"len", "abs", "min", "max", "str", "range", "list", "all", "any"}
-)
+# Builtins the lowering understands as calls, with their number of arguments (anything else must be a
+# module function or class). `range` is not here: it may only be what a loop or comprehension iterates over.
+_BUILTIN_ARITY: dict[str, int] = {"len": 1, "abs": 1, "min": 2, "max": 2, "str": 1, "all": 1, "any": 1}
 
 _IGNORE_COMMENT_RE = re.compile(r"#\s*(?:ty|type|pyright|mypy)\s*:\s*ignore\b", re.IGNORECASE)
 
@@ -1833,7 +1832,7 @@ class _Stage2Analyzer:
             if not isinstance(stmt.target, ast.Name):
                 self._err("E_CONTROL_FLOW", "`for` loop target must be a single variable name.", stmt.target)
                 return
-            self._check_expr(stmt.iter, var_types, var_anns, bounds, in_contract=in_contract)
+            self._check_iterable(stmt.iter, var_types, var_anns, bounds, in_contract=in_contract)
             is_range = (
                 isinstance(stmt.iter, ast.Call)
                 and isinstance(stmt.iter.func, ast.Name)
@@ -2046,6 +2045,69 @@ class _Stage2Analyzer:
                 return True
         return False
 
+    def _reject_method(self, call: ast.Call, method: str, receiver: str) -> None:
+        """Report a method call; the lowering translates none of them except `xs.copy()`."""
+        if method == "index" and receiver == "list":
+            self._err(
+                "E_PARTIAL",
+                "`.index(v)` raises when `v` is missing; use total `first_index_of(xs, v)`, which returns "
+                "`None` instead.",
+                call,
+            )
+            return
+        hint = " Use `len([x for x in xs if x == v])`." if (method, receiver) == ("count", "list") else ""
+        self._err("E_SOUNDNESS", f"Method '.{method}()' is not supported in pyspec.{hint}", call)
+
+    def _check_builtin_call(self, call: ast.Call, name: str) -> None:
+        """Reject forms of a builtin that Python accepts but the lowering does not translate."""
+        if name == "range":
+            self._err(
+                "E_CONTROL_FLOW",
+                "`range(...)` may only be what a `for` loop or comprehension iterates over.",
+                call,
+            )
+            return
+        arity = _BUILTIN_ARITY.get(name)
+        if arity is None:
+            return
+        starred = any(isinstance(arg, ast.Starred) for arg in call.args)
+        if len(call.args) == arity and not call.keywords and not starred:
+            return
+        if name in {"min", "max"} and len(call.args) == 1:
+            self._err(
+                "E_PARTIAL",
+                f"`{name}(xs)` raises on an empty list; use total `{name}_range(xs, 0, len(xs))`, which returns "
+                "`None` instead.",
+                call,
+            )
+            return
+        hint = f" Nest the calls: `{name}(a, {name}(b, c))`." if name in {"min", "max"} and len(call.args) > 2 else ""
+        self._err(
+            "E_SOUNDNESS",
+            f"`{name}(...)` takes exactly {arity} positional argument{'s' if arity > 1 else ''} in pyspec.{hint}",
+            call,
+        )
+
+    def _check_iterable(
+        self,
+        expr: ast.expr,
+        var_types: dict[str, str],
+        var_anns: dict[str, ast.expr | None],
+        bounds: frozenset[tuple[str, str]],
+        *,
+        in_contract: bool,
+    ) -> None:
+        """Check what a `for` loop or comprehension iterates over: a list, or `range` of one or two bounds."""
+        if not (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "range"):
+            self._check_expr(expr, var_types, var_anns, bounds, in_contract=in_contract)
+            return
+        if len(expr.args) not in {1, 2} or expr.keywords or any(isinstance(a, ast.Starred) for a in expr.args):
+            self._err(
+                "E_CONTROL_FLOW", "`range` takes one or two positional arguments in pyspec (no step).", expr
+            )
+        for arg in expr.args:
+            self._check_expr(arg, var_types, var_anns, bounds, in_contract=in_contract)
+
     def _check_expr(
         self,
         expr: ast.expr,
@@ -2109,6 +2171,8 @@ class _Stage2Analyzer:
                         f"Mutating method '.{attr}()' is banned in pure immutable pyspec; use a list comprehension or pure concatenation instead.",
                         expr,
                     )
+                elif attr != "copy" or expr.args or expr.keywords:
+                    self._reject_method(expr, attr, self._infer_expr_type(expr.func.value, var_types))
                 self._check_expr(expr.func.value, var_types, var_anns, bounds, in_contract=in_contract)
             cname = _decorator_name(expr.func)
             if (
@@ -2119,16 +2183,18 @@ class _Stage2Analyzer:
                 and cname not in self.func_defs
                 and cname not in self.dataclasses
                 and cname not in PYSPEC_RESERVED_NAMES
-                and cname not in _CALLABLE_BUILTINS
+                and cname not in _BUILTIN_ARITY
+                and cname != "range"
             ):
-                # The lowering passes unknown names through to Lean verbatim inside formulas, where they
-                # would resolve to unrelated Lean constants (`id`, `hash`, ...).
+                hint = " Use a comprehension such as `[x for x in xs]`." if cname == "list" else ""
                 self._err(
                     "E_SOUNDNESS",
                     f"Call to unknown function '{cname}(...)'; only module functions, frozen dataclasses, "
-                    "pyspec helpers and `len`/`abs`/`min`/`max`/`str`/`range`/`list`/`all`/`any` are callable.",
+                    f"pyspec helpers and `len`/`abs`/`min`/`max`/`str`/`all`/`any` are callable.{hint}",
                     expr,
                 )
+            if isinstance(expr.func, ast.Name):
+                self._check_builtin_call(expr, expr.func.id)
             if (
                 cname == "str"
                 and in_contract
@@ -2350,7 +2416,7 @@ class _Stage2Analyzer:
                 self._err("E_CONTROL_FLOW", "List comprehension target must be a single variable name.", expr)
                 return
             self._check_comp_target_fresh(gen)
-            self._check_expr(gen.iter, var_types, var_anns, bounds, in_contract=in_contract)
+            self._check_iterable(gen.iter, var_types, var_anns, bounds, in_contract=in_contract)
             is_range = (
                 isinstance(gen.iter, ast.Call)
                 and isinstance(gen.iter.func, ast.Name)
@@ -2380,7 +2446,7 @@ class _Stage2Analyzer:
             anns = dict(var_anns)
             for gen in expr.generators:
                 self._check_comp_target_fresh(gen)
-                self._check_expr(gen.iter, env, anns, bounds, in_contract=in_contract)
+                self._check_iterable(gen.iter, env, anns, bounds, in_contract=in_contract)
                 outer_bounds = bounds
                 bounds = _drop_bounds_mentioning(bounds, _bound_names(gen.target))
                 if isinstance(gen.target, ast.Name):
