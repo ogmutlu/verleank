@@ -127,8 +127,8 @@ _SHAPES = {"Dot": {"n": "int"}, "Seg": {"a": "Pt", "b": "int"}, "Nil": {}}
 class ContractGen:
     """Draws well-typed contract expressions over the variables in scope.
 
-    The pseudo-type `formula` is a `bool` expression that may also use `Prop` helpers and compare unions.
-    The generator avoids the known gaps listed in `test_accepted_contract_compiles`.
+    The pseudo-type `formula` is a `bool` expression that may also use `Prop` helpers and compare unions. The front
+    end rejects those as part of a value (`test_values_that_lean_cannot_compute_are_rejected`).
     """
 
     def __init__(self, rng: random.Random, *, unguarded: bool = False, body: bool = False) -> None:
@@ -274,6 +274,8 @@ class ContractGen:
         if elem in OPTIONS and (self.body or item == "None"):  # Nothing tells Lean the type of `len([None for ...])`.
             item = self.option(elem, inner)
         guard = f" if {self.expr('bool', inner, 1)}" if self.rng.random() < 0.4 else ""
+        if self.body and "[" in items:  # See `test_index_loop_over_filtered_literal_compiles`.
+            guard = ""
         return f"[{item} for {v} in {items}{guard}]"
 
     def boolean_operations(self, env: dict[str, str], depth: int, kind: str) -> list[list[Callable[[], str]]]:
@@ -293,9 +295,7 @@ class ContractGen:
             return f"({e('int')} {op} {e('int')}{more})"
 
         def member(ty: str, op: str) -> str:
-            elem = ty[5:-1]
-            item = self.leaf("bool", env) if elem == "bool" else e(elem)
-            return f"({item} {op} {e(ty)})"
+            return f"({e(ty[5:-1])} {op} {e(ty)})"
 
         def guard(inner: dict[str, str]) -> str:
             return f" if {self.expr('bool', inner, 1)}" if rng.random() < 0.3 else ""
@@ -328,8 +328,9 @@ class ContractGen:
             [
                 lambda: f"({e(kind)} and {e(kind)})",
                 lambda: f"({e(kind)} or {e(kind)})",
-                lambda: f"(not {e('bool')})",
-                lambda: f"({e('bool')} if {e('bool')} else {e('bool')})",
+                lambda: f"(not {e(kind)})",
+                lambda: f"({e(kind)} if {e('bool')} else {e(kind)})",
+                lambda: f"({e(kind)} {rng.choice(('==', '!='))} {e(kind)})",
             ],
             [
                 lambda t=t, op=op: f"({self.option(t, env)} {op} None)"
@@ -357,6 +358,13 @@ class ContractGen:
             ]
         if kind == "formula":
             groups.append([lambda: f"holds({e('Shape')}, {e('int')})"])
+            # A branch that Lean can compute next to one that it cannot.
+            groups.append(
+                [
+                    lambda: f"({self.leaf('bool', env)} if {e('bool')} else holds({e('Shape')}, {e('int')}))",
+                    lambda: f"(({e('Shape')} == {e('Shape')}) if {e('bool')} else {e('bool')})",
+                ]
+            )
             groups.append([lambda t=t: f"{self.match_helper(t)}({e(t)}, {e('int')})" for t in MATCHED if t not in OPTIONS])
             groups.append([lambda: f"{self.match_helper('int | None')}({self.option('int | None', env)}, {e('int')})"])
         if self.quantifiers:
@@ -385,17 +393,25 @@ class ContractGen:
         """A pattern for a `ty` and the types of the variables that it binds."""
         rng = self.rng
         ty = ty.removesuffix(" | None") if top else ty
-        literals = {"int": ("0", "1", "-1", "1 | 2", "0 | -2 | 3"), "bool": ("True", "False"), "str": ("''", "'a'", "'a' | 'é'")}
+        literals = {
+            "int": ("0", "1", "-1", "1 | 2", "0 | -2 | 3"),
+            "bool": ("True", "False", "True | False"),
+            "str": ("''", "'a'", "'a' | 'é'"),
+        }
         if not top and rng.random() < 0.5:
             v, w = self.var(), self.var()
             return rng.choice([(v, {v: ty}), (v, {v: ty}), ("_", {}), (f"_ as {v}", {v: ty}), (f"{w} as {v}", {v: ty, w: ty})])
         if ty in literals:
-            return rng.choice([p for p in literals[ty] if top or "|" not in p]), {}
+            text = rng.choice(literals[ty])
+            v = self.var()
+            return rng.choice([(text, {}), (text, {}), (f"{text} as {v}", {v: ty})])
         if ty in OPTIONS:
             v = self.var()
-            return rng.choice([("None", {}), ("1", {}), ("-1", {}), (f"None as {v}", {v: ty}), (f"1 as {v}", {v: "int"})])
+            return rng.choice([("None", {}), ("1", {}), ("-1 | 2", {}), ("None | 1", {}), (f"None as {v}", {v: ty}), (f"1 as {v}", {v: "int"})])
         if ty not in ("Shape", "Pt", "Box"):
             return "_", {}
+        if ty == "Shape" and rng.random() < 0.2:
+            return "Dot(0 | 1) | Nil()", {}
         name = rng.choice(tuple(_SHAPES)) if ty == "Shape" else ty
         parts = {field: self.pattern(field_ty) for field, field_ty in (_SHAPES.get(name) or _FIELDS.get(name, {})).items()}
         keywords = rng.random() < 0.5
@@ -407,11 +423,8 @@ class ContractGen:
         return text, variables
 
     def predicate_call(self, name: str, env: dict[str, str], depth: int) -> str:
-        v = self.var()
-        ty = self.rng.choice([t for t in LISTS if (name, t) != ("count_p", "list[bool]")])
-        outer, self.quantifiers = self.quantifiers, self.quantifiers and name != "count_p"
+        v, ty = self.var(), self.rng.choice(LISTS)
         pred = f"lambda {v}: {self.expr('bool', {**env, v: ty[5:-1]}, max(depth - 1, 1))}"
-        self.quantifiers = outer
         xs, lo, hi = self.leaf(ty, env), self.leaf("int", env), self.leaf("int", env)
         return f"{name}({pred}, {xs}, {lo}, {hi})" if name == "count_p" else f"{name}({xs}, {lo}, {hi}, {pred})"
 

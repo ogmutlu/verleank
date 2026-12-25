@@ -7,8 +7,8 @@
 3. The generated Lean and Rust wrappers must reject a call exactly when `@requires` is false, whichever copy
    of the user's classes the caller passes.
 
-The random tests stay clear of the known gaps. Each gap has a strict `xfail` test, which starts to fail
-once the gap is closed; then remove the mark and let the generator produce that form again.
+The random tests stay clear of forms that Lean does not compile. A new one gets a strict `xfail` test, which starts
+to fail once the gap is closed; then remove the mark and let the generator produce that form again.
 """
 
 from __future__ import annotations
@@ -217,30 +217,75 @@ def test_random_function_bodies_mean_the_same_in_lean(tmp_path: Path, seed: int)
 
 
 @pytest.mark.skipif(shutil.which("lake") is None, reason="`lake` executable not found on PATH")
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="The checker accepts it, but the Lean does not compile")
+def test_mixed_bool_and_prop_contracts_compile(tmp_path: Path) -> None:
+    """Forms in which Lean needs a `bool` where the formula is a `Prop`, or the other way round."""
+    cases = [
+        (["int", "list[bool]"], "bool", "res == ((a0 > 0) in a1)"),
+        (["int", "list[bool]"], "bool", "iff(res, (a0 > 0 and a0 < 5) not in a1)"),
+        (["int", "list[bool]"], "int", "res == count_p(lambda v: v and a0 > 0, a1, 0, 3)"),
+        (["int", "list[bool]"], "int", "res == count_p(lambda v: v if v else a0 > 0, a1, 0, 3)"),
+        (["list[int]", "list[Pt]"], "int", "res == count_p(lambda v: any(x in a0 for x in [v.x]), a1, 0, 3)"),
+        (["list[int]", "list[int]"], "int", "res == count_p(lambda v: all(v <= x for x in a0), a1, 0, len(a1))"),
+        (["bool", "Shape"], "bool", "a0 if a0 else holds(a1, 0)"),
+        (["bool", "Shape"], "bool", "iff(res, a0 if a0 else holds(a1, 0))"),
+        (["bool", "Shape"], "bool", "iff(res, holds(a1, 0) if a0 else a0)"),
+        (["bool", "Shape"], "bool", "res == (True if a0 else holds(a1, 0))"),
+        (["bool", "Shape"], "bool", "res == (not a0 if a0 else a1 == Nil())"),
+        (["bool", "Shape"], "bool", "res == a0 == (not (a1 == Nil()))"),
+        (["Shape"], "bool", "res != (not (a0 == Nil()))"),
+        (["Shape"], "bool", "res == (a0 == Nil())"),
+        (["list[Shape]"], "bool", "res == exists_in_range(a0, 0, 3, lambda v: v == Nil())"),
+        # Lean can compare any value with `None` and `[]`.
+        (["list[Shape]"], "int", "res == (1 if a0 == [] else 0)"),
+        (["list[Shape]", "int"], "int", "res == (1 if get_opt(a0, a1) is None else 0)"),
+        (["Pt"], "int", "res == one_or_two(a0)"),
+    ]
+    source = PRELUDE + (
+        "@spec\ndef one_or_two(p: Pt) -> int:\n    match p:\n        case Pt(1 | 2, _):\n            return 1\n"
+        "        case Pt((3 | 4) as v, True | False):\n            return v\n        case _:\n            return 0\n\n\n"
+    )
+    for i, (params, ret, ensures) in enumerate(cases):
+        names = ", ".join(f"a{k}" for k in range(len(params)))
+        source += _target(f"f{i}", params, ret, [f"@ensures(lambda {names}, res: {ensures})"])
+    file = tmp_path / "Mixed.lean"
+    file.write_text(transpile_source(source, namespace="Mixed"), encoding="utf-8")
+    proc = subprocess.run(
+        ["lake", "env", "lean", str(file)], cwd=LEAN_DIR, capture_output=True, text=True, timeout=120, check=False
+    )
+    assert proc.returncode == 0, proc.stdout
+
+
 @pytest.mark.parametrize(
-    ("params", "ret", "ensures"),
+    ("params", "ret", "ensures", "culprit"),
     [
-        pytest.param(["int", "list[bool]"], "bool", "res == ((a0 > 0) in a1)", id="comparison-in-bool-list"),
-        pytest.param(["int", "Shape"], "Pt", "res == Pt(a0, a1 == Nil())", id="union-equality-as-argument"),
-        pytest.param(["int", "Shape"], "int", "res == (a0 if a1 == Nil() else 0)", id="union-equality-as-condition"),
-        pytest.param(["bool", "Shape"], "bool", "iff(res, a0 if a0 else holds(a1, 0))", id="conditional-prop-last"),
-        pytest.param(["int", "list[bool]"], "int", "res == count_p(lambda v: v and a0 > 0, a1, 0, 3)", id="count-bools"),
-        pytest.param(["Pt"], "bool", "res == one_or_two(a0)", id="nested-pattern-alternatives"),
-        pytest.param(
-            ["list[int]", "list[Pt]"],
-            "int",
-            "res == count_p(lambda v: any(x in a0 for x in [v.x]), a1, 0, 3)",
-            id="count-with-quantifier",
-        ),
+        (["int", "Shape"], "Pt", "res == Pt(a0, a1 == Nil())", "a1 == Nil()"),
+        (["int", "Shape"], "int", "res == (a0 if a1 == Nil() else 0)", "a1 == Nil()"),
+        (["int", "Shape"], "tuple[int, bool]", "res == (a0, a1 != Nil())", "a1 != Nil()"),
+        (["int", "Shape"], "bool", "res == near(a0, a1 == Nil())", "a1 == Nil()"),
+        (["Shape"], "bool", "iff(res, (a0 == Nil()) in [True])", "a0 == Nil()"),
+        (["int", "Shape"], "int", "res == (a0 if holds(a1, 0) else 0)", "holds(a1, 0)"),
+        (["list[Shape]"], "int", "res == count_p(lambda v: v == Nil(), a0, 0, 3)", "v == Nil()"),
+        (["list[Shape]"], "int", "res == count_p(lambda v: any(v == w for w in a0), a0, 0, 3)", "v == w"),
+        (["list[Shape]"], "int", "res == len([v for v in a0 if v == Nil()])", "v == Nil()"),
     ],
 )
-def test_accepted_contract_compiles(tmp_path: Path, params: list[str], ret: str, ensures: str) -> None:
-    names = ", ".join(f"a{i}" for i in range(len(params)))
-    helper = "@spec\ndef one_or_two(p: Pt) -> bool:\n    match p:\n        case Pt(1 | 2, _):\n            return True\n"
-    helper += "        case _:\n            return False\n\n\n"
-    source = PRELUDE + (helper if "one_or_two" in ensures else "")
-    source += _target("f", params, ret, [f"@ensures(lambda {names}, res: {ensures})"])
+def test_values_that_lean_cannot_compute_are_rejected(params: list[str], ret: str, ensures: str, culprit: str) -> None:
+    names = ", ".join(f"a{k}" for k in range(len(params)))
+    source = PRELUDE + _target("f", params, ret, [f"@ensures(lambda {names}, res: {ensures})"])
+    with pytest.raises(TranspileError) as caught:
+        transpile_source(source, namespace="Rejected")
+    assert "Lean cannot compute a comparison of union values" in str(caught.value)
+    assert re.search(rf"\(line \d+\): {re.escape(culprit)}$", str(caught.value))
+
+
+@pytest.mark.skipif(shutil.which("lake") is None, reason="`lake` executable not found on PATH")
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="`grind` runs out of time on the index proof")
+def test_index_loop_over_filtered_literal_compiles(tmp_path: Path) -> None:
+    """Only in a function body, and only if the outer list is a literal with a condition that is always true."""
+    source = PRELUDE + (
+        "@spec\ndef f(a: int, xs: list[int]) -> bool:\n"
+        "    return all(all(xs[i] <= a for i in range(len(xs))) for v in [b for b in [1, 2] if a >= a])\n"
+    )
     file = tmp_path / "Gap.lean"
     file.write_text(transpile_source(source, namespace="Gap"), encoding="utf-8")
     proc = subprocess.run(

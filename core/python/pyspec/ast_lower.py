@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from itertools import pairwise
+from itertools import pairwise, product
 
 from pyspec.checker import (
     FunctionEffects,
@@ -293,6 +293,43 @@ def _operand(term: PyForm) -> PyForm:
     return term
 
 
+def _bool_as_prop(term: PyForm) -> PyForm:
+    """`term == True` if `term` is a plain `bool` value. Lean converts the other branches of an `if` to the type of
+    the first one, and it cannot convert every `Prop` to a `bool`."""
+    if isinstance(term, FIf):
+        return FIf(term.test, _bool_as_prop(term.yes), term.no)
+    return FCompare("eq", term, FBool(True)) if isinstance(term, (FName, FField, FTupleGet, FTotal)) else term
+
+
+def _needs_prop(term: PyForm) -> bool:
+    """Whether `lower_form` turns `term` into a `bool` unless Lean expects a `Prop`."""
+    while isinstance(term, FIf):
+        term = term.yes
+    return isinstance(term, (FBool, FNot, FSpan)) or (isinstance(term, FCall) and term.result != "value")
+
+
+def _comparison(kind: str, left: tuple[PyForm, bool], right: tuple[PyForm, bool]) -> PyForm:
+    """`left kind right`. `==` becomes `iff` if a side has to be a `Prop`; only `bool` values can be one."""
+    if kind in {"eq", "ne"} and (left[1] or right[1]):
+        same = FIff(left[0], right[0])
+        return same if kind == "eq" else FNot(same)
+    return FCompare(kind, left[0], right[0])
+
+
+def _is_empty(expr: ast.expr) -> bool:
+    """Whether this is `None` or `[]`, with which Lean can compare everything."""
+    return (isinstance(expr, ast.Constant) and expr.value is None) or (isinstance(expr, ast.List) and not expr.elts)
+
+
+def _choices(pat: PyPattern) -> list[PyPattern]:
+    return pat.patterns if isinstance(pat, PatOr) else [pat]
+
+
+def _one_of(pats: list[PyPattern]) -> PyPattern:
+    """`p | q | ...`. Lean only allows alternatives outside of other patterns, so `C(1 | 2)` becomes `C(1) | C(2)`."""
+    return pats[0] if len(pats) == 1 else PatOr(pats)
+
+
 def _int_literal(expr: ast.expr) -> int | None:
     if isinstance(expr, ast.Constant) and type(expr.value) is int:
         return expr.value
@@ -490,6 +527,9 @@ class _Adapter:
         self.var_aliases: dict[str, str] = {}
         self.ret_ty: PyType = PTUnit()
         self.temp = 0
+        # Parts of formulas for which Lean cannot compute whether they hold: quantifiers over a whole type, `Prop`
+        # helpers and comparisons of unions (the generated types have no `DecidableEq`).
+        self.undecidable: list[ast.expr] = []
 
         for node in tree.body:
             if isinstance(node, ast.ClassDef):
@@ -986,7 +1026,8 @@ class _Adapter:
                 case ast.MatchAs(pattern=None, name=None):
                     return PatWildcard()
                 case ast.MatchOr(patterns=patterns):
-                    return PatOr([self._pattern(p, ty, narrow_option=narrow_option) for p in patterns])
+                    parts = [self._pattern(p, ty, narrow_option=narrow_option) for p in patterns]
+                    return _one_of([choice for part in parts for choice in _choices(part)])
                 case ast.MatchAs(pattern=None, name=name) if not narrow_option:
                     assert name is not None
                     self.locals[name] = ty
@@ -995,9 +1036,9 @@ class _Adapter:
                     sub is not None and name is not None and not narrow_option and _matches_none(sub)
                 ):
                     self.locals[name] = ty
-                    return PatAs(self._pattern(sub, ty), name)
+                    return _one_of([PatAs(c, name) for c in _choices(self._pattern(sub, ty))])
                 case _:
-                    return PatCtor("some", [self._pattern(pattern, ty.elem)])
+                    return _one_of([PatCtor("some", [c]) for c in _choices(self._pattern(pattern, ty.elem))])
         match pattern:
             case ast.MatchAs(pattern=None, name=None):
                 return PatWildcard()
@@ -1007,7 +1048,9 @@ class _Adapter:
                     return self._pattern(sub, ty)
                 if ty is not None:
                     self.locals[name] = ty
-                return PatCapture(name) if sub is None else PatAs(self._pattern(sub, ty), name)
+                if sub is None:
+                    return PatCapture(name)
+                return _one_of([PatAs(c, name) for c in _choices(self._pattern(sub, ty))])
             case ast.MatchSingleton(value=None):
                 return PatNone()
             case ast.MatchSingleton(value=value) if isinstance(value, bool):
@@ -1019,23 +1062,21 @@ class _Adapter:
                 if integer is not None:
                     return PatInt(integer)
             case ast.MatchOr(patterns=patterns):
-                return PatOr([self._pattern(p, ty) for p in patterns])
+                return _one_of([choice for p in patterns for choice in _choices(self._pattern(p, ty))])
             case ast.MatchClass(cls=ast.Name(id=name), patterns=pos, kwd_attrs=attrs, kwd_patterns=kw):
                 fields = self._fields(name)
                 if len(pos) > len(fields) or any(attr not in {f for f, _, _ in fields} for attr in attrs):
                     raise LowerError(f"Invalid pattern for class {name!r}.")
                 kw_patterns = dict(zip(attrs, kw, strict=True))
-                return PatCtor(
-                    self._ctor_name(name),
-                    [
-                        self._pattern(pos[i], fty)
-                        if i < len(pos)
-                        else self._pattern(kw_patterns[field], fty)
-                        if field in kw_patterns
-                        else PatWildcard()
-                        for i, (field, fty, _) in enumerate(fields)
-                    ],
-                )
+                parts = [
+                    self._pattern(pos[i], fty)
+                    if i < len(pos)
+                    else self._pattern(kw_patterns[field], fty)
+                    if field in kw_patterns
+                    else PatWildcard()
+                    for i, (field, fty, _) in enumerate(fields)
+                ]
+                return _one_of([PatCtor(self._ctor_name(name), list(p)) for p in product(*map(_choices, parts))])
         raise LowerError(f"Unsupported case pattern in PyIR: {ast.dump(pattern)}")
 
     def _let(self, name: str, value: ast.expr, annotation: PyType | None = None) -> PSLet:
@@ -1340,27 +1381,22 @@ class _Adapter:
             self.locals = saved
 
     def _logic_value(self, expr: ast.expr, rename: dict[str, str], expected: PyType | None = None) -> PyForm:
-        """Lower a tuple or list element, or a comprehension's condition; `lower_form` wraps a `Prop` in `decide`."""
+        """Lower an expression whose value Lean has to compute; `lower_form` wraps a `Prop` in `decide`."""
+        start = len(self.undecidable)
         term = self._logic(expr, rename, expected)
-        if not is_prop_form(term):
-            return term
-        for node in ast.walk(expr):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id in {"forall", "exists"}
-            ) or (
-                isinstance(node, ast.Compare)
-                and any(
-                    ty is not None and self._needs_beq(ty)
-                    for ty in map(self._type_of, (node.left, *node.comparators))
-                )
-            ):
-                raise LowerError(
-                    "`forall`, `exists` or a comparison of union values cannot be a tuple or list element, "
-                    "or part of a list comprehension, inside a formula; compute it in a @spec function."
-                )
+        if len(self.undecidable) > start:
+            raise LowerError(
+                "Lean cannot compute a comparison of union values, `forall`, `exists` or a `Prop` helper. So inside a "
+                "formula, it cannot be an argument, the condition of an `if`, a tuple or list element, or part of "
+                "`count_p` or a list comprehension. Use a @spec function that returns `bool`, for a union with `match`"
+                f"{_where(self.undecidable[start])}"
+            )
         return term
+
+    def _logic_if(self, test: PyForm, yes: Callable[[], PyForm], no: Callable[[], PyForm]) -> PyForm:
+        start = len(self.undecidable)
+        first, second = yes(), no()
+        return FIf(test, _bool_as_prop(first) if len(self.undecidable) > start else first, second)
 
     def _logic_loop(
         self,
@@ -1418,12 +1454,14 @@ class _Adapter:
             by_name = {kw.arg: kw.value for kw in keywords}
             if len(args) > len(fields) or set(by_name) - {n for n, _, _ in fields[len(args) :]}:
                 raise LowerError(f"Invalid record construction in a formula for {name!r}.")
-            values = [_operand(self._logic(arg, rename, ty)) for arg, (_, ty, _) in zip(args, fields, strict=False)]
+            values = [
+                _operand(self._logic_value(arg, rename, ty)) for arg, (_, ty, _) in zip(args, fields, strict=False)
+            ]
             for field, ty, default in fields[len(args) :]:
                 arg = by_name.get(field, default)
                 if arg is None:
                     raise LowerError(f"Missing field {field!r} in a formula.")
-                values.append(_operand(self._logic(arg, rename, ty)))
+                values.append(_operand(self._logic_value(arg, rename, ty)))
             return FCall(self._ctor_name(name), values, "value")
         if keywords:
             raise LowerError(f"Keyword arguments to {name!r} are unsupported inside a formula.")
@@ -1466,10 +1504,14 @@ class _Adapter:
                     if len(fn.args.args) != 1:
                         raise LowerError(f"The lambda of {name!r} must have one parameter.")
                     items, lo, hi = (self._logic(arg, rename) for arg in spanned)
-                    [param], inner = self._logic_params(fn.args.args, [PTUnit()], rename)
                     items_ty = self._type_of(spanned[0])
-                    with self._bound(fn.args.args, [items_ty.elem if isinstance(items_ty, PTList) else None]):
-                        return FSpan(name, items, lo, hi, param.name, self._logic(fn.body, inner))
+                    elem = items_ty.elem if isinstance(items_ty, PTList) else None
+                    [param], inner = self._logic_params(fn.args.args, [elem or PTUnit()], rename)
+                    # `CountP` takes the lambda before the list, so Lean does not know the type of its variable yet.
+                    typed = name == "count_p" and elem is not None
+                    lower = self._logic_value if name == "count_p" else self._logic
+                    with self._bound(fn.args.args, [elem]):
+                        return FSpan(name, items, lo, hi, param, typed, lower(fn.body, inner))
             values = [self._logic(arg, rename) for arg in args]
             for i in core.naturals:
                 values[i] = FTotal("to_nat", [values[i]])
@@ -1493,7 +1535,10 @@ class _Adapter:
             declared = [lower_type_ast(p.annotation) for p in fn.args.posonlyargs + fn.args.args]
             if len(declared) == len(args):
                 params = [*declared]
-        values = [_operand(self._logic(arg, rename, ty)) for arg, ty in zip(args, params, strict=True)]
+        values = [
+            _operand((self._logic if isinstance(ty, PTProp) else self._logic_value)(arg, rename, ty))
+            for arg, ty in zip(args, params, strict=True)
+        ]
         return FCall(target, values, "bool" if returns_bool else "value")
 
     def _logic(self, expr: ast.expr, rename: dict[str, str], expected: PyType | None = None) -> PyForm:
@@ -1536,12 +1581,15 @@ class _Adapter:
                 types = [_tuple_field(expected, i, len(items)) for i in range(len(items))]
                 return FTuple([self._logic_value(item, rename, ty) for item, ty in zip(items, types, strict=True)])
             case ast.Compare(left=left, ops=ops, comparators=rights):
+                for a, b in pairwise((left, *rights)):
+                    if any(ty is not None and self._needs_beq(ty) for ty in (self._type_of(a), self._type_of(b))):
+                        if not (_is_empty(a) or _is_empty(b)):
+                            self.undecidable.append(expr)
                 if len(ops) == 1:
                     return self._logic_comparison(ops[0], left, rights[0], rename)
-                terms = [self._logic(term, rename) for term in (left, *rights)]
-                return FAnd(
-                    [FCompare(_LOGIC_COMPARE[type(op)], a, b) for op, (a, b) in zip(ops, pairwise(terms), strict=True)]
-                )
+                sides = [self._logic_side(term, rename) for term in (left, *rights)]
+                pairs = zip(ops, pairwise(sides), strict=True)
+                return FAnd([_comparison(_LOGIC_COMPARE[type(op)], a, b) for op, (a, b) in pairs])
             case ast.BoolOp(op=op, values=values):
                 items = [self._logic(v, rename) for v in values]
                 return FAnd(items) if isinstance(op, ast.And) else FOr(items)
@@ -1564,8 +1612,10 @@ class _Adapter:
             case ast.UnaryOp(op=ast.UAdd(), operand=value):
                 return self._logic(value, rename)
             case ast.IfExp(test=test, body=yes, orelse=no):
-                return FIf(
-                    self._logic(test, rename), self._logic(yes, rename, expected), self._logic(no, rename, expected)
+                return self._logic_if(
+                    self._logic_value(test, rename),
+                    lambda: self._logic(yes, rename, expected),
+                    lambda: self._logic(no, rename, expected),
                 )
             case ast.Subscript(value=items, slice=index):
                 if isinstance(index, ast.Slice):
@@ -1589,6 +1639,8 @@ class _Adapter:
             case ast.Call(func=ast.Attribute(value=base, attr="copy"), args=[], keywords=[]):
                 return self._logic(base, rename, expected)
             case ast.Call(func=ast.Name(id=name), args=args, keywords=keywords):
+                if name in {"forall", "exists"} or isinstance(self._type_of(expr), PTProp):
+                    self.undecidable.append(expr)
                 return self._logic_call(name, args, keywords, rename, expected)
         raise LowerError(f"Unsupported syntax inside a formula{_where(expr)}")
 
@@ -1599,11 +1651,19 @@ class _Adapter:
         if kind in {"mem", "not_mem"}:
             items_ty = _common_type(PTList(left_ty) if left_ty is not None else None, right_ty)
             elem = items_ty.elem if isinstance(items_ty, PTList) else None
-            return FCompare(kind, self._logic(left, rename, elem), self._logic(right, rename, items_ty))
+            return FCompare(kind, self._logic_value(left, rename, elem), self._logic(right, rename, items_ty))
         both = _common_type(left_ty, right_ty) if kind in {"eq", "ne"} else None
-        a, b = self._logic(left, rename, both), self._logic(right, rename, both)
+        (a, prop_a), (b, prop_b) = self._logic_side(left, rename, both), self._logic_side(right, rename, both)
         # One side has to tell Lean the type, as in `[None, x] == [None, y]`.
-        return FCompare(kind, _operand(a), b if _operand(a) != a else _operand(b))
+        return _comparison(kind, (_operand(a), prop_a), (b if _operand(a) != a else _operand(b), prop_b))
+
+    def _logic_side(
+        self, expr: ast.expr, rename: dict[str, str], expected: PyType | None = None
+    ) -> tuple[PyForm, bool]:
+        """A side of a comparison, and whether it only compiles where Lean expects a `Prop`."""
+        start = len(self.undecidable)
+        term = self._logic(expr, rename, expected)
+        return term, len(self.undecidable) > start and _needs_prop(term)
 
     def _logic_body(self, body: list[ast.stmt]) -> PyForm:
         suite = [
@@ -1615,8 +1675,10 @@ class _Adapter:
         ]
         if suite and isinstance(suite[0], ast.If):
             stmt = suite[0]
-            other = stmt.orelse or suite[1:]
-            return FIf(self._logic(stmt.test, {}), self._logic_body(stmt.body), self._logic_body(other))
+            yes, no = stmt.body, stmt.orelse or suite[1:]
+            return self._logic_if(
+                self._logic_value(stmt.test, {}), lambda: self._logic_body(yes), lambda: self._logic_body(no)
+            )
         if len(suite) == 1 and isinstance(suite[0], ast.Return) and suite[0].value is not None:
             return self._logic(suite[0].value, {})
         if len(suite) == 1 and isinstance(suite[0], ast.Match):

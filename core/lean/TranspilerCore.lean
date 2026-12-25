@@ -158,7 +158,7 @@ inductive PyForm where
   | FRange (every : Bool) (var : String) (lo : PyForm) (hi : PyForm) (guards : Array (PyForm)) (body : PyForm)
   | FEach (every : Bool) (var : String) (items : PyForm) (guards : Array (PyForm)) (body : PyForm)
   | FComp (var : PyParam) (typed : Bool) (items : PyForm) (guards : Array (PyForm)) (body : PyForm)
-  | FSpan (name : String) (items : PyForm) (lo : PyForm) (hi : PyForm) (var : String) (body : PyForm)
+  | FSpan (name : String) (items : PyForm) (lo : PyForm) (hi : PyForm) (var : PyParam) (typed : Bool) (body : PyForm)
   | FQuant (every : Bool) (params : Array (PyParam)) (body : PyForm)
   | FMatch (subject : PyForm) (arms : Array (PyForm))
   | FArm (pattern : PyPattern) (body : PyForm)
@@ -506,6 +506,8 @@ def lower_form_spec (f : PyForm) (prop : Bool) : LogicExpr := Id.run do
   | (PyForm.FTupleGet (base) (index) (arity)) =>
     return (LogicExpr.LogicOp ("tuple_get") (#[(lower_form_spec (base) (false)), (LogicExpr.LogicInt (index)), (LogicExpr.LogicInt (arity))]))
   | (PyForm.FCompare (op) (left) (right)) =>
+    if ((((op) == ("mem")) || ((op) == ("not_mem"))) && (is_prop_form_spec (left))) then
+      return (LogicExpr.LogicOp (op) (#[(LogicExpr.LogicCall ("decide") (#[(lower_form_spec (left) (false))])), (lower_form_spec (right) (false))]))
     return (LogicExpr.LogicOp (op) (#[(lower_form_spec (left) (false)), (lower_form_spec (right) (false))]))
   | (PyForm.FAnd (items)) =>
     return (LogicExpr.LogicOp ("and") (((items).attach.map (fun ⟨item, _⟩ => (lower_form_spec (item) (true))))))
@@ -529,8 +531,8 @@ def lower_form_spec (f : PyForm) (prop : Bool) : LogicExpr := Id.run do
     return (LogicExpr.LogicBind ((if every then "forall" else "exists")) (#[(PyParam.mk (var) (PyType.PTInt))]) (false) ((lower_region_spec (every) (#[(LogicExpr.LogicOp ("mem") (#[(LogicExpr.LogicName (var)), (lower_form_spec (items) (false))]))]) (((guards).attach.map (fun ⟨guard, _⟩ => (lower_form_spec (guard) (true))))) ((lower_form_spec (body) (true))))))
   | (PyForm.FComp (var) (typed) (items) (guards) (body)) =>
     return (lower_comp_spec (var) (typed) ((lower_form_spec (items) (false))) (((guards).attach.map (fun ⟨guard, _⟩ => (lower_form_spec (guard) (true))))) ((if (is_prop_form_spec (body)) then (LogicExpr.LogicCall ("decide") (#[(lower_form_spec (body) (false))])) else (lower_form_spec (body) (false)))))
-  | (PyForm.FSpan (name) (items) (lo) (hi) (var) (body)) =>
-    return (lower_span_spec (name) ((lower_form_spec (items) (false))) ((lower_form_spec (lo) (false))) ((lower_form_spec (hi) (false))) ((LogicExpr.LogicBind ("lambda") (#[(PyParam.mk (var) (PyType.PTInt))]) (false) ((lower_form_spec (body) (((name) != ("count_p"))))))) (prop))
+  | (PyForm.FSpan (name) (items) (lo) (hi) (var) (typed) (body)) =>
+    return (lower_span_spec (name) ((lower_form_spec (items) (false))) ((lower_form_spec (lo) (false))) ((lower_form_spec (hi) (false))) ((LogicExpr.LogicBind ("lambda") (#[var]) (typed) ((lower_form_spec (body) (((name) != ("count_p"))))))) (prop))
   | (PyForm.FQuant (every) (params) (body)) =>
     return (LogicExpr.LogicBind ((if every then "forall" else "exists")) (params) (true) ((lower_form_spec (body) (true))))
   | (PyForm.FMatch (subject) (arms)) =>

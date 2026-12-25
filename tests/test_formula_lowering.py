@@ -15,7 +15,7 @@ from pyspec.transpiler import TranspileError, transpile_file_split, transpile_so
 _HEAD = """from __future__ import annotations
 from dataclasses import dataclass
 from typing import TypeAlias
-from pyspec import ensures, requires, target
+from pyspec import count_p, ensures, requires, target
 
 @dataclass(frozen=True)
 class Yes:
@@ -59,6 +59,8 @@ _ACCEPTED = [
     ("a: int, xs: list[int | None]", "list[int | None]", "res == xs + [a]", "(xs) ++ (#[(some (a))])"),
     ("a: int", "int", "res == len([None, a])", "#[none, (some (a))]"),
     ("a: int", "bool", "res == ([None, a] != [None, a])", "#[none, (some (a))]"),
+    ("a: int, bs: list[bool]", "bool", "res == ((a > 0) in bs)", "((decide (((a) > ((0 : Int)))))) ∈ (bs)"),
+    ("a: int, bs: list[bool]", "int", "res == count_p(lambda b: b and a > 0, bs, 0, 3)", "(fun (b : Bool) => "),
     # ... and the text of contracts that Lean always accepted stays the same, because locked specs contain it.
     ("a: int", "int | None", "res == a", "(res) = (a)"),
     ("a: int", "int | None", "res == (None if a > 0 else a)", "then none else a)"),

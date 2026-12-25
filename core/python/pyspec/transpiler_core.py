@@ -782,13 +782,16 @@ class FComp:
 
 @dataclass(frozen=True)
 class FSpan:
-    """`forall_in_range(items, lo, hi, lambda var: body)`; `name` may also be `exists_in_range` or `count_p`."""
+    """`forall_in_range(items, lo, hi, lambda var: body)`; `name` may also be `exists_in_range` or `count_p`.
+
+    `typed` tells whether the type of `var` is printed."""
 
     name: str
     items: PyForm
     lo: PyForm
     hi: PyForm
-    var: str
+    var: PyParam
+    typed: bool
     body: PyForm
 
 
@@ -1491,6 +1494,8 @@ def lower_form(f: PyForm, prop: bool) -> LogicExpr:
         case FTupleGet(base, index, arity):
             return LogicOp("tuple_get", [lower_form(base, False), LogicInt(index), LogicInt(arity)])
         case FCompare(op, left, right):
+            if (op == "mem" or op == "not_mem") and is_prop_form(left):
+                return LogicOp(op, [LogicCall("decide", [lower_form(left, False)]), lower_form(right, False)])
             return LogicOp(op, [lower_form(left, False), lower_form(right, False)])
         case FAnd(items):
             return LogicOp("and", [lower_form(item, True) for item in items])
@@ -1543,13 +1548,13 @@ def lower_form(f: PyForm, prop: bool) -> LogicExpr:
                 [lower_form(guard, True) for guard in guards],
                 LogicCall("decide", [lower_form(body, False)]) if is_prop_form(body) else lower_form(body, False),
             )
-        case FSpan(name, items, lo, hi, var, body):
+        case FSpan(name, items, lo, hi, var, typed, body):
             return lower_span(
                 name,
                 lower_form(items, False),
                 lower_form(lo, False),
                 lower_form(hi, False),
-                LogicBind("lambda", [PyParam(var, PTInt())], False, lower_form(body, name != "count_p")),
+                LogicBind("lambda", [var], typed, lower_form(body, name != "count_p")),
                 prop,
             )
         case FQuant(every, params, body):

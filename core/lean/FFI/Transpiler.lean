@@ -417,9 +417,10 @@ def dec_PyForm_go : Nat → FFI.Codec.Cursor → Option (TranspilerCore.PyForm �
       let (f1, c) ← (dec_PyForm_go fuel) c
       let (f2, c) ← (dec_PyForm_go fuel) c
       let (f3, c) ← (dec_PyForm_go fuel) c
-      let (f4, c) ← FFI.Codec.decString c
-      let (f5, c) ← (dec_PyForm_go fuel) c
-      pure (TranspilerCore.PyForm.FSpan f0 f1 f2 f3 f4 f5, c)
+      let (f4, c) ← dec_PyParam c
+      let (f5, c) ← FFI.Codec.decBool c
+      let (f6, c) ← (dec_PyForm_go fuel) c
+      pure (TranspilerCore.PyForm.FSpan f0 f1 f2 f3 f4 f5 f6, c)
     else if tag == 23 then
       let (f0, c) ← FFI.Codec.decBool c
       let (f1, c) ← (FFI.Codec.decArray dec_PyParam) c

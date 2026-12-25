@@ -318,7 +318,7 @@ def mentions (x : String) (f : PyForm) : Bool :=
       (guards.attach.map fun ⟨g, _⟩ => mentions x g).toList.any id || mentions x body
   | .FEach _ v items guards body | .FComp ⟨v, _⟩ _ items guards body =>
     x == v || mentions x items || (guards.attach.map fun ⟨g, _⟩ => mentions x g).toList.any id || mentions x body
-  | .FSpan _ items lo hi v body => x == v || mentions x items || mentions x lo || mentions x hi || mentions x body
+  | .FSpan _ items lo hi ⟨v, _⟩ _ body => x == v || mentions x items || mentions x lo || mentions x hi || mentions x body
   | .FQuant _ params body => (params.toList.map PyParam.name).contains x || mentions x body
   -- A `match` is a statement, so it is never inside an expression.
   | .FMatch _ _ | .FArm _ _ => true
@@ -417,7 +417,7 @@ def evalWith (quant : Bool → Array PyParam → (List Val → Option Val) → O
         (pyAnd (guards.attach.map fun ⟨g, _⟩ => evalWith quant M (env.set x v) g).toList,
           evalWith quant M (env.set x v) body))).map fun vs => .vArray vs.toArray
     | _ => none
-  | .FSpan name items lo hi x body =>
+  | .FSpan name items lo hi ⟨x, _⟩ _ body =>
     match evalWith quant M env items, evalWith quant M env lo, evalWith quant M env hi with
     | some (.vArray xs), some (.vInt l), some (.vInt h) =>
       pySpan name xs l h fun v => evalWith quant M (env.set x v) body
@@ -696,7 +696,7 @@ theorem evalWith_congr (q : Bool → Array PyParam → (List Val → Option Val)
     have hbs : ∀ vs, evalWith q M (bind params vs e) body = evalWith q M (bind params vs e') body :=
       fun vs => evalWith_congr q M (bindParams_agree _ vs h) body hf.2
     simp only [evalWith, hbs]
-  | .FSpan _ items lo hi v body =>
+  | .FSpan _ items lo hi ⟨v, _⟩ _ body =>
     simp only [mentions, Bool.or_eq_false_iff] at hf
     obtain ⟨⟨⟨⟨_, hi'⟩, hlo⟩, hhi⟩, hb⟩ := hf
     have hbs : ∀ w, evalWith q M (e.set v w) body = evalWith q M (e'.set v w) body :=
@@ -1024,16 +1024,17 @@ private theorem prop_call {M : Model} {env : Env} {name : String} {args : Array 
   cases prop <;> simp [Id.run, id_pure_eq, meaning_call, higherOrder, leanCall, single, h]
 
 /-- `count_p`, `forall_in_range` and `exists_in_range` agree with the `SpecCore` definitions. -/
-private theorem span_sound {M : Model} {env : Env} {name x : String} {items lo hi body : LogicExpr} {prop : Bool}
+private theorem span_sound {M : Model} {env : Env} {name x : String} {ty : PyType} {items lo hi body : LogicExpr}
+    {typed prop : Bool}
     {xs : Array Val} {l h : Int} {E : Val → Option Val} {v : Val} (hx : meaning M env items = .vArray xs)
     (hl : meaning M env lo = .vInt l) (hh : meaning M env hi = .vInt h)
     (hb : ∀ w r, E w = some r → meaning M (env.set x w) body = r) (hv : pySpan name xs l h E = some v) :
-    meaning M env (lower_span_spec name items lo hi (.LogicBind "lambda" #[.mk x .PTInt] false body) prop) = v := by
+    meaning M env (lower_span_spec name items lo hi (.LogicBind "lambda" #[.mk x ty] typed body) prop) = v := by
   have nat : ∀ (e : LogicExpr) (k : Int), meaning M env e = .vInt k →
       meaning M env (.LogicCall "Int.toNat" #[e]) = .vInt k.toNat := fun e k he => by
     rw [meaning_call (by simp [higherOrder])]
     simp only [List.map_cons, List.map_nil, he, leanCall, single, onInt]
-  have fn : asFun M env (.LogicBind "lambda" #[.mk x .PTInt] false body) = fun w => meaning M (env.set x w) body := by
+  have fn : asFun M env (.LogicBind "lambda" #[.mk x ty] typed body) = fun w => meaning M (env.set x w) body := by
     funext w; simp only [asFun]; rfl
   have loop : ∀ every : Bool, pyLoop every (((xs.toList.take h.toNat).drop l.toNat).map fun w => (some (.vBool true), E w)) = some v →
       v = truth (if every then ∀ w ∈ (xs.toList.take h.toNat).drop l.toNat, True → IsTrue (meaning M (env.set x w) body)
@@ -1062,7 +1063,7 @@ private theorem span_sound {M : Model} {env : Env} {name x : String} {items lo h
   · subst name
     rw [loop true hv]
     have : meaning M env (.LogicCall "SpecCore.ForallInRange" #[items, .LogicCall "Int.toNat" #[lo],
-        .LogicCall "Int.toNat" #[hi], .LogicBind "lambda" #[.mk x .PTInt] false body]) =
+        .LogicCall "Int.toNat" #[hi], .LogicBind "lambda" #[.mk x ty] typed body]) =
         truth (SpecCore.ForallInRange xs l.toNat h.toNat fun w => IsTrue (meaning M (env.set x w) body)) := by
       rw [call, nat _ _ hl, nat _ _ hh, hx, fn]
       simp only [leanCall, onSpan, Int.toNat_natCast]
@@ -1075,7 +1076,7 @@ private theorem span_sound {M : Model} {env : Env} {name x : String} {items lo h
   · subst name
     rw [loop false hv]
     have : meaning M env (.LogicCall "SpecCore.ExistsInRange" #[items, .LogicCall "Int.toNat" #[lo],
-        .LogicCall "Int.toNat" #[hi], .LogicBind "lambda" #[.mk x .PTInt] false body]) =
+        .LogicCall "Int.toNat" #[hi], .LogicBind "lambda" #[.mk x ty] typed body]) =
         truth (SpecCore.ExistsInRange xs l.toNat h.toNat fun w => IsTrue (meaning M (env.set x w) body)) := by
       rw [call, nat _ _ hl, nat _ _ hh, hx, fn]
       simp only [leanCall, onSpan, Int.toNat_natCast]
@@ -1211,7 +1212,7 @@ private theorem isProp_lower (f : PyForm) (h : is_prop_form_spec f = false) : is
   | .FNot _ | .FSome _ =>
     unfold lower_form_spec
     simp [Id.run, id_pure_eq, isProp]
-  | .FSpan _ _ _ _ _ _ =>
+  | .FSpan _ _ _ _ _ _ _ =>
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq, lower_span_spec, lower_call_spec]
     repeat' split
@@ -1389,10 +1390,12 @@ theorem lower_form_sound (M : Model) (env : Env) (f : PyForm) (prop : Bool) {v :
     split at h <;> try simp at h
     rename_i a b ha hb
     obtain ⟨hop, hv⟩ := compare_sound (M := M) h
+    have hl : meaning M env (.LogicCall "decide" #[lower_form_spec l false]) = a := by
+      simp [meaning_call, higherOrder, leanCall, single, lower_form_sound M env l false ha]
     unfold lower_form_spec
     simp only [Id.run, id_pure_eq]
-    rw [meaning_op hop]
-    simp only [List.map_cons, List.map_nil, lower_form_sound M env l false ha, lower_form_sound M env r false hb, hv]
+    split <;> rw [meaning_op hop] <;>
+      simp only [List.map_cons, List.map_nil, hl, lower_form_sound M env l false ha, lower_form_sound M env r false hb, hv]
   | .FAnd items =>
     simp only [evalForm, evalWith, attach_map_toList] at h
     have hv := and_sound (fun i hi v hv => lower_form_sound M env i true hv) h
@@ -1588,7 +1591,7 @@ theorem lower_form_sound (M : Model) (env : Env) (f : PyForm) (prop : Bool) {v :
       exact exists_congr fun vs => and_congr_right (key vs)
     · simp only [ite_true]
       exact forall_congr' fun vs => imp_congr_right (key vs)
-  | .FSpan name items lo hi x body =>
+  | .FSpan name items lo hi ⟨x, ty⟩ typed body =>
     simp only [evalForm, evalWith] at h
     split at h <;> try simp at h
     rename_i xs l u hi' hl hu
@@ -1615,7 +1618,7 @@ theorem lower_form_sound (M : Model) (env : Env) (f : PyForm) (prop : Bool) {v :
       exact ⟨bs, hbs, ih _ _ hr⟩
     | .FName _ | .FInt _ | .FBool _ | .FStr _ | .FNone | .FSome _ | .FField _ _ | .FList _ | .FTuple _ | .FTupleGet _ _ _
     | .FCompare _ _ _ | .FAnd _ | .FOr _ | .FNot _ | .FImplies _ _ | .FIff _ _ | .FIf _ _ _ | .FTotal _ _
-    | .FCall _ _ _ | .FRange _ _ _ _ _ _ | .FEach _ _ _ _ _ | .FComp _ _ _ _ _ | .FSpan _ _ _ _ _ _ | .FQuant _ _ _
+    | .FCall _ _ _ | .FRange _ _ _ _ _ _ | .FEach _ _ _ _ _ | .FComp _ _ _ _ _ | .FSpan _ _ _ _ _ _ _ | .FQuant _ _ _
     | .FMatch _ _ => simp [evalArm]
   | .FArm _ _ => simp [evalForm, evalWith] at h
 termination_by sizeOf f
@@ -1662,7 +1665,7 @@ private def guarded : PyForm :=
 
 /-- `count_p(lambda x: 0 <= x, xs, 0, 2)` -/
 private def nonnegs : PyForm :=
-  .FSpan "count_p" (.FName "xs") (.FInt 0) (.FInt 2) "x" (.FCompare "le" (.FInt 0) (.FName "x"))
+  .FSpan "count_p" (.FName "xs") (.FInt 0) (.FInt 2) ⟨"x", .PTInt⟩ true (.FCompare "le" (.FInt 0) (.FName "x"))
 
 /-- `match get_opt(xs, 2): case None: return False; case v: return v > 6` -/
 private def matched : PyForm :=

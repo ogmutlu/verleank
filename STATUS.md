@@ -496,6 +496,16 @@ $ uv run --project python --offline pytest -c python/pyproject.toml -v python/te
 - **Known issue:** seven contract forms still pass the checker but produce Lean that does not compile.
 - **Verification (2026-12-25):** `pytest` over all of `tests` in parallel groups: 418 passed, 3 skipped (need NumPy; they pass with `--with numpy`), 7 xfailed. `ty check --error-on-warning`: passed. `./scripts/verify_lean.sh`: exit 0. `verleank audit`: PASS for all six projects. Generated Lean is byte-identical for every existing spec.
 
+## Contracts That Mix `bool` and `Prop` (ADR-050 — COMPLETE)
+
+- [x] **Five of the seven remaining forms compile:** `(a > 0) in flags`, `b if c else holds(s, 0)`, `count_p(lambda v: v and a > 0, ...)`, `any` / `all` inside a `count_p` lambda, `case Pt(1 | 2, _)`.
+- [x] **The other two are rejected with the exact expression and its line:** a comparison of unions as an argument or as the condition of an `if`. The same rule covers `forall`, `exists` and `Prop` helpers. `res == (s == Nil())`, `x is None` and `xs == []` keep working.
+- [x] `ContractProof.lean` covers the changed forms. `#print axioms` on `lower_form_sound`, `contract_sound` and `lower_logic_decl_sound`: `[propext, Classical.choice, Quot.sound]`.
+- [x] The random contracts contain the new forms. The seven `xfail` tests are gone.
+- **Known issue (older than this change):** one strict `xfail` test, an index loop inside a loop over a literal list with an always-true condition, in a function body. `grind` runs out of time.
+- **Note:** contracts with a `count_p` lambda get a different Lean text. No spec in this repository has one.
+- **Verification (2026-12-25):** `pytest` over all of `tests` in parallel groups: 428 passed, 3 skipped (need NumPy; they pass with `--with numpy`), 1 xfailed. The first full run had 3 failures in `tests/test_contract_fuzz.py`, two from the changed generator and one from the known issue above; after the fix to the tests, that file was run again. `ty check --error-on-warning`: passed. `./scripts/verify_lean.sh`: exit 0. `verleank audit`: PASS for all six projects. Generated Lean is byte-identical for every existing spec.
+
 ## Concrete Starting Task for Next Session
 
 1. Optional: `verleank eval` (batch runner over Verina / AlgoVeri), a verified `np.unpackbits`, and printing the spec fingerprint during `verleank sync`.

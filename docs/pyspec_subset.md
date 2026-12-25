@@ -222,7 +222,8 @@ To use an `Optional[T]` / `T | None` value cleanly without unwrapping panics:
 - `exists(T1, ..., Tk, lambda x1, ..., xk: body)` (1–5 bound variables) → `∃ (x1 : T1) ..., body` *(non-executable `Prop`)*
 - `&`, `|`, `~` on `Prop` / `PropLike` → `∧`, `∨`, `¬`
 - `all(pred for i in range(lo, hi))`, `any(pred for x in xs)` (single-generator bounded quantification) → `∀` / `∃`; also `all([pred for x in xs])` and `all(flags)`
-- `[elt for x in xs if p]`, `[elt for i in range(lo, hi)]` → `Array.map` / `Array.filter`. `forall`, `exists` and comparisons of union values are not allowed inside; put them in a `@spec` function.
+- `[elt for x in xs if p]`, `[elt for i in range(lo, hi)]` → `Array.map` / `Array.filter`. `forall`, `exists` and comparisons of union values are not allowed inside (see the next item).
+- Lean cannot compute whether `forall`, `exists`, a `Prop` helper or a comparison of union values (`s == Nil()`) holds. They are fine as a formula (`iff(res, s == Nil())`, `res == (s == Nil())`, a branch of an `if`), but not as a value: an argument, the condition of an `if`, a tuple or list element, or part of `count_p` or a list comprehension. Write a `@spec` function that returns `bool` instead, for a union with `match`. Comparing with `None` or `[]` always works.
 - `x in xs`, `x not in xs` → array membership
 - Lambdas are allowed **only** inside contracts (`@requires`/`@ensures`) and higher-order predicates (`forall`, `exists`, `count_p`, `exists_in_range`, `forall_in_range`).
 - `~` is allowed only on `Prop` operands (on `bool` it is Python's integer bit-flip).

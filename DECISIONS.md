@@ -604,6 +604,23 @@ Record every non-obvious architectural choice, Lean 4.36.0 workaround, or design
   - **Known gaps (Lean does not compile, so nothing wrong can be proved):** the seven remaining `xfail` tests (six about a `Prop` where Lean needs a `Bool` or the other way round, one about alternatives inside a pattern); `len([None for x in xs])` and `None == None`, where nothing says what `None` is an option of; `[a, None]` in a body without an expected type (ADR-047); `-a` in a chained comparison with an optional.
   - **CPython bug:** in 3.12 and 3.13, `[[a for a in [9]] for v in range(2) if all(a == 1 for z in range(1))]` raises a `NameError` if `a` is a parameter of the surrounding lambda. If a random test fails this way after a change to the generator, the contract is not at fault.
 
+## ADR-050: Contracts That Mix `bool` and `Prop` Compile, or Are Rejected With a Reason
+* **Context:** Seven contract forms still passed the checker although their Lean did not compile (ADR-049). In six of them Lean needs a `bool` where the formula is a `Prop`, or the other way round. The seventh is `case Pt(1 | 2, _)`: Lean only allows alternatives outside of other patterns.
+* **Decision:**
+  - The left side of `in` gets `decide` if it is a `Prop`: `(a > 0) in flags`.
+  - The variable of a `count_p` lambda is printed with its type (`FSpan.typed`), because `CountP` takes the lambda before the list. That is enough for `lambda v: v and a > 0` and for `any` and `all` inside.
+  - Lean converts the branches of an `if` to the type of the first one. If some branch is a `Prop` that Lean cannot compute, a plain `bool` in the first one becomes `b = true`.
+  - `==` between `bool` values becomes `iff` if one side only compiles as a `Prop`, as in `res == (not (s == Nil()))`.
+  - `C(1 | 2)` becomes `C(1) | C(2)`, in contracts and in function bodies.
+  - A comparison of unions, `forall`, `exists` or a `Prop` helper is rejected where Lean has to compute a value. While it lowers a formula, `ast_lower.py` records these parts, so the error names the exact one and its line.
+* **Why not derive `DecidableEq` for unions:** Lean cannot derive it for a union that contains lists of itself, such as the YAML documents in `projects/`. It would also change the generated types, and with them the fingerprint of every locked spec that uses a union.
+* **Consequence:**
+  - The seven `xfail` tests are gone. The random contracts now contain all of these forms, so they are compared with CPython.
+  - `ContractProof.lean` covers the new `decide` and `FSpan.typed`. The other changes only choose between forms that it already covers.
+  - The generated Lean of every existing spec is byte-identical. Contracts with a `count_p` lambda get a different text (`fun (v : Int) => ...`), so a locked spec outside of this repository that uses one needs a new `verleank sync` and a new approval.
+  - Alternatives are multiplied out: `C(1 | 2, 3 | 4)` becomes four patterns.
+  - **Known gaps (Lean does not compile, so nothing wrong can be proved):** those of ADR-049 about optionals whose type nothing determines; an `int` as the condition of an `if` when it comes from a loop over a literal list, `x if v else y for v in [1, 2]`, which the checker should reject with `E_BOOL_INT`; and, found by the new random bodies but older than this change, an index loop inside a loop over a literal list with a condition that is always true, `all(all(xs[i] <= a for i in range(len(xs))) for v in [b for b in [1, 2] if a >= a])` in a function body, where `grind` runs out of time (strict `xfail` test).
+
 <!-- Template for new entries:
 ## ADR-NNN: Short Title
 * **Context:** What problem, quirk, or trade-off came up?
